@@ -1,0 +1,2227 @@
+using System;
+using System.Collections.Generic;
+using System.IO;
+using BepInEx;
+using GameNetcodeStuff;
+using HarmonyLib;
+using UnityEngine;
+using UnityEngine.InputSystem;
+using Y4NGZInteractions.InteractionAnimationApi;
+
+namespace Y4NGZUpgrades.Weapons
+{
+    [HarmonyPatch]
+    public static class WeaponFirstPersonAnimation
+    {
+        /// <summary>Everything about one weapon's FP interaction that used to be HeavyShotgun
+        /// consts, plus the per-pack runtime state (registration + finger-pose cache) so weapons
+        /// don't clobber each other's lazy loads. Only one weapon is held at a time, so the rest
+        /// of the class keeps its single-active-state statics and reads them through
+        /// <see cref="_activeProfile"/>.</summary>
+        private sealed class FpWeaponProfile
+        {
+            public string ConfigId;
+            public string PackId;
+            public string InteractionId;
+            public string ManifestFileName;
+            public string PackDisplayName;
+            public string ArmsFireTrigger;
+            public string ArmsReloadTrigger;
+            /// <summary>Separate empty-magazine reload, for weapons whose source authors two
+            /// distinct takes. Empty = this weapon has one reload animation and
+            /// <see cref="ArmsReloadTrigger"/> covers both cases, which is every weapon but the
+            /// M1911. Selected from the same <c>wasEmpty</c> the reload audio already switches on.</summary>
+            public string ArmsReloadEmptyTrigger = string.Empty;
+            public string ArmsReloadRoundsTriggerPrefix = string.Empty;
+            public string ArmsDrawTrigger;
+            public string ArmsFiringBool = string.Empty;
+            public string PropNameSubstring;
+            public string PropFireTrigger;
+            public string PropFireEmptyTrigger = string.Empty;
+            public string PropReloadTrigger;
+            public string PropReloadEmptyTrigger = string.Empty;
+            public string PropReloadRoundsTriggerPrefix = string.Empty;
+            public string PropDrawTrigger;
+            public string PropFiringBool = string.Empty;
+            public float EquipDrawChance;
+            /// <summary>Prop child the left hand anchors to (shotgun pump). Null = the left hand
+            /// never grips the prop; the runtime left-target re-anchor stays off and the authored
+            /// clip owns the left arm entirely.</summary>
+            public string LeftHandAnchorChildName;
+            public string FingerPosesFileName;
+            /// <summary>World-model material re-applied to the FP prop (keeps FP and held gun
+            /// identical). Null = keep the bundle-authored prop material.</summary>
+            public Func<Material> PropMaterial;
+            /// <summary>Multi-slot variant of <see cref="PropMaterial"/>, for a prop whose renderer
+            /// carries more than one material. Collapsing those slots onto a single material would
+            /// paint the whole weapon one colour — the M1911 is one mesh with three (finish, chromed,
+            /// wood). Takes precedence over <see cref="PropMaterial"/> when both are set; slots are
+            /// filled in order and any the source does not cover are left alone.</summary>
+            public Func<Material[]> PropMaterials;
+
+            // Per-pack runtime state.
+            public bool PackRegistered;
+            public bool ManifestMissingPermanent;
+            public bool MissingManifestLogged;
+            public bool RegistrationFailureLogged;
+            public bool FingerPosesLoadAttempted;
+            public StaticFingerPose[] FingerPoses;
+            public bool FingerPosesAdditive;
+        }
+
+        private static readonly FpWeaponProfile HeavyShotgunFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.HeavyShotgunId,
+            PackId = "y4ngz.upgrades.heavyshotgun.fp",
+            InteractionId = "y4ngz.heavy_shotgun.livebody",
+            ManifestFileName = "y4ngz-interactions-heavyshotgun-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Heavy Shotgun First Person",
+            ArmsFireTrigger = "Y4NGZ_HeavyShotgun_Fire",
+            ArmsReloadTrigger = "Y4NGZ_HeavyShotgun_Reload",
+            PropNameSubstring = "Y4NGZ_FPSHeavyShotgunProp",
+            PropFireTrigger = "Y4NGZ_HeavyShotgunProp_Fire",
+            PropReloadTrigger = "Y4NGZ_HeavyShotgunProp_Reload",
+            LeftHandAnchorChildName = "pump",
+            FingerPosesFileName = "y4ngz-heavyshotgun-fp-finger-poses.json",
+            PropMaterial = WeaponVisuals.GetHeavyShotgunMaterial,
+        };
+
+        private static readonly FpWeaponProfile RevolverFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.RevolverId,
+            PackId = "y4ngz.upgrades.revolver.fp",
+            InteractionId = "y4ngz.revolver.livebody",
+            ManifestFileName = "y4ngz-interactions-revolver-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Revolver First Person",
+            ArmsFireTrigger = "Y4NGZ_Revolver_Fire",
+            ArmsReloadTrigger = "Y4NGZ_Revolver_Reload",
+            ArmsDrawTrigger = "Y4NGZ_Revolver_Draw",
+            PropNameSubstring = "Y4NGZ_FPSRevolverProp",
+            PropFireTrigger = "Y4NGZ_RevolverProp_Fire",
+            PropReloadTrigger = "Y4NGZ_RevolverProp_Reload",
+            PropDrawTrigger = "Y4NGZ_RevolverProp_Draw",
+            EquipDrawChance = 0.5f,
+            LeftHandAnchorChildName = null, // right hand owns the grip; left hand rides the authored clip
+            FingerPosesFileName = "y4ngz-revolver-fp-finger-poses.json",
+            PropMaterial = () => WeaponVisuals.GetMaterial(WeaponCatalog.RevolverId),
+        };
+
+        private static readonly FpWeaponProfile FlamethrowerFpProfile = new FpWeaponProfile
+        {
+            ConfigId = "flame_thrower",
+            PackId = "y4ngz.upgrades.flamethrower.fp",
+            InteractionId = "y4ngz.flamethrower.livebody",
+            ManifestFileName = "y4ngz-interactions-flamethrower-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Flamethrower First Person",
+            ArmsReloadTrigger = "Y4NGZ_Flamethrower_Reload",
+            ArmsFiringBool = "Y4NGZ_Flamethrower_Firing",
+            PropNameSubstring = "Y4NGZ_FPSFlamethrowerProp",
+            PropReloadTrigger = "Y4NGZ_FlamethrowerProp_Reload",
+            PropFiringBool = "Y4NGZ_FlamethrowerProp_Firing",
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "y4ngz-flamethrower-fp-finger-poses.json",
+            PropMaterial = FlamethrowerContentAssets.LoadRuntimeWeaponMaterial,
+        };
+
+        // CrossbowFpProfile removed with the weapon on 2026-08-04 (#150).
+
+        private static readonly FpWeaponProfile GrenadeLauncherFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.GrenadeLauncherId,
+            PackId = "y4ngz.upgrades.grenadelauncher.fp",
+            InteractionId = "y4ngz.grenade_launcher.livebody",
+            ManifestFileName = "y4ngz-interactions-grenadelauncher-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Grenade Launcher First Person",
+            ArmsFireTrigger = "Y4NGZ_GrenadeLauncher_Fire",
+            ArmsReloadTrigger = "Y4NGZ_GrenadeLauncher_Reload",
+            ArmsDrawTrigger = "Y4NGZ_GrenadeLauncher_Draw",
+            PropNameSubstring = "Y4NGZ_FPSGrenadeLauncherProp",
+            PropFireTrigger = "Y4NGZ_GrenadeLauncherProp_Fire",
+            PropReloadTrigger = "Y4NGZ_GrenadeLauncherProp_Reload",
+            PropDrawTrigger = "Y4NGZ_GrenadeLauncherProp_Draw",
+            EquipDrawChance = 1f,
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "y4ngz-grenadelauncher-fp-finger-poses.json",
+            PropMaterial = GrenadeLauncherContentAssets.LoadRuntimeWeaponMaterial,
+        };
+
+        // Heavy Pistol profile removed 2026-07-10 (weapon scrapped — workflow doc §5).
+        // M1911 profile removed 2026-07-29 (weapon scrapped by verdict: LC glove geometry cannot
+        // read as holding it; ledger m1911-live-composition-grip.md is resolved). Its pattern —
+        // Fire slot pointing at the Hold clip because the pack authors no FP fire take, a separate
+        // ReloadEmpty slot selected by the weapon's own wasEmpty — carries forward to the MX16A4.
+
+        /// <summary>
+        /// MX16A4 — the native rifle, second FPSAnimationPack weapon through this path and the
+        /// M1911's structural successor: two authored reload takes (hence
+        /// <see cref="FpWeaponProfile.ArmsReloadEmptyTrigger"/>), no Draw and no first-person Fire
+        /// clip — the manifest points the Fire slot at the Hold clip and the shot is carried by
+        /// the prop's bolt cycle, the camera kick and the muzzle flash.
+        /// <see cref="FpWeaponProfile.ArmsFireTrigger"/> is still set because the prop trigger
+        /// rides the same call.
+        /// </summary>
+        private static readonly FpWeaponProfile MX16A4FpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.MX16A4Id,
+            PackId = "y4ngz.upgrades.mx16a4.fp",
+            InteractionId = "y4ngz.mx16a4.livebody",
+            ManifestFileName = "y4ngz-upgrades-mx16a4-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ MX16A4 First Person",
+            ArmsFireTrigger = "Y4NGZ_MX16A4_Fire",
+            ArmsReloadTrigger = "Y4NGZ_MX16A4_Reload",
+            ArmsReloadEmptyTrigger = "Y4NGZ_MX16A4_ReloadEmpty",
+            PropNameSubstring = "Y4NGZ_FPSMX16A4Prop",
+            PropFireTrigger = "Y4NGZ_MX16A4Prop_Fire",
+            PropReloadTrigger = "Y4NGZ_MX16A4Prop_Reload",
+            PropReloadEmptyTrigger = "Y4NGZ_MX16A4Prop_ReloadEmpty",
+            // The authored hold is a REAL fore-end support grip (hands 0.337 m apart), but the
+            // fore-end is not a named prop child and no support landmark was measured, so the
+            // baked clip owns the left arm outright — same rule as the M1911 and Revolver.
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "y4ngz-mx16a4-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.MX16A4Id),
+        };
+
+        private static readonly FpWeaponProfile Kar98KFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.Kar98KId,
+            PackId = "y4ngz.upgrades.kar98k.fp",
+            InteractionId = "y4ngz.kar98k.livebody",
+            ManifestFileName = "y4ngz-upgrades-kar98k-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Kar98K First Person",
+            ArmsFireTrigger = "Y4NGZ_Kar98K_Fire",
+            ArmsReloadTrigger = "Y4NGZ_Kar98K_Reload1",
+            ArmsReloadEmptyTrigger = "Y4NGZ_Kar98K_ReloadEmpty",
+            ArmsReloadRoundsTriggerPrefix = "Y4NGZ_Kar98K_Reload",
+            PropNameSubstring = "Y4NGZ_FPSKar98KProp",
+            PropFireTrigger = "Y4NGZ_Kar98KProp_Fire",
+            PropReloadTrigger = "Y4NGZ_Kar98KProp_Reload1",
+            PropReloadEmptyTrigger = "Y4NGZ_Kar98KProp_ReloadEmpty",
+            PropReloadRoundsTriggerPrefix = "Y4NGZ_Kar98KProp_Reload",
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "y4ngz-kar98k-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.Kar98KId),
+        };
+
+        private static readonly FpWeaponProfile X18FpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.X18Id,
+            PackId = "y4ngz.upgrades.x18.fp",
+            InteractionId = "y4ngz.x18.livebody",
+            ManifestFileName = "y4ngz-upgrades-x18-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ X18 First Person",
+            ArmsFireTrigger = "Y4NGZ_X18_Fire",
+            ArmsReloadTrigger = "Y4NGZ_X18_Reload",
+            ArmsReloadEmptyTrigger = "Y4NGZ_X18_ReloadEmpty",
+            PropNameSubstring = "Y4NGZ_FPSX18Prop",
+            PropFireTrigger = "Y4NGZ_X18Prop_Fire",
+            PropFireEmptyTrigger = "Y4NGZ_X18Prop_FireEmpty",
+            PropReloadTrigger = "Y4NGZ_X18Prop_Reload",
+            PropReloadEmptyTrigger = "Y4NGZ_X18Prop_ReloadEmpty",
+            // Stacked support-hand contact is authored into the validated arm clips. It is not a
+            // moving pump/fore-end anchor, so the clip remains the sole owner of both hands.
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "y4ngz-x18-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.X18Id),
+        };
+
+        private static readonly FpWeaponProfile[] FpProfiles =
+            {
+                HeavyShotgunFpProfile,
+                RevolverFpProfile,
+                FlamethrowerFpProfile,
+                GrenadeLauncherFpProfile,
+                MX16A4FpProfile,
+                Kar98KFpProfile,
+                X18FpProfile,
+            };
+        private static FpWeaponProfile _activeProfile = HeavyShotgunFpProfile;
+
+        private static FpWeaponProfile ProfileFor(IY4NGZFpWeapon weapon)
+        {
+            string configId = IsAlive(weapon) ? weapon.FpConfigId : null;
+
+            // The M1911's shotgun-borrow scaffold was deleted 2026-07-27 along with its config, now
+            // that y4ngz-interactions-m1911-* ships. It existed to isolate "does the native item
+            // drive the InteractionsAPI at all" from "are the M1911's own clips any good", and it
+            // answered the first: the native item drove the whole path on the borrowed pack.
+
+            foreach (FpWeaponProfile profile in FpProfiles)
+            {
+                if (string.Equals(profile.ConfigId, configId, StringComparison.Ordinal))
+                    return profile;
+            }
+
+            return HeavyShotgunFpProfile;
+        }
+
+        /// <summary>
+        /// True while the animation API owns this player's body — ours or any other consumer's.
+        ///
+        /// Callers use it to hold back vanilla animator parameters. The runtime wiring contract in
+        /// `WORKFLOW_FP_ANIMATION_RETARGET.md` is explicit: never fire fallback vanilla states or
+        /// triggers into an externally owned custom controller. A native weapon that keeps setting
+        /// <c>ShootShotgun</c> while an interaction is live is doing exactly that.
+        /// </summary>
+        internal static bool ApiOwnsPlayerBody(PlayerControllerB player)
+        {
+            return player != null &&
+                (LCInteractionAnimationAPI.TryGetActiveInteraction(
+                     player,
+                     InteractionAnimationPresentationKind.BodyWorld,
+                     out _) ||
+                 LCInteractionAnimationAPI.TryGetActiveInteraction(
+                     player,
+                     InteractionAnimationPresentationKind.DedicatedLocalViewmodel,
+                     out _));
+        }
+
+        /// <summary>
+        /// Null check that respects Unity object lifetime. <see cref="IY4NGZFpWeapon"/> is an
+        /// interface, so <c>weapon != null</c> on it is plain reference comparison and reports a
+        /// DESTROYED weapon as alive. Every liveness test in this file goes through here.
+        /// </summary>
+        private static bool IsAlive(IY4NGZFpWeapon weapon)
+        {
+            return weapon != null && weapon.FpGrabbable != null;
+        }
+
+        /// <summary>Identity test with the same Unity semantics, for the same reason.</summary>
+        private static bool SameWeapon(IY4NGZFpWeapon a, IY4NGZFpWeapon b)
+        {
+            if (!IsAlive(a) || !IsAlive(b))
+                return false;
+
+            return a.FpGrabbable == b.FpGrabbable;
+        }
+
+        internal static void PreloadPacks()
+        {
+            FpWeaponProfile previous = _activeProfile;
+            try
+            {
+                foreach (FpWeaponProfile profile in FpProfiles)
+                {
+                    _activeProfile = profile;
+                    if (!EnsurePackRegistered())
+                        continue;
+
+                    if (!LCInteractionAnimationAPI.TryPreloadInteractionAssets(
+                            profile.PackId, profile.InteractionId, out string reason))
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZWeapons.FP] preload failed ({profile.ConfigId}): {reason}");
+                    }
+                }
+            }
+            finally
+            {
+                _activeProfile = previous;
+            }
+        }
+
+        private const string LeftArmTargetPath = "metarig/spine.003/RigArms/LeftArm/ArmsLeftArm_target";
+        private const string RightArmTargetPath = "metarig/spine.003/RigArms/RightArm/ArmsRightArm_target";
+        private const string LeftArmUpperPath = "metarig/spine.003/shoulder.L/arm.L_upper";
+        private const string LeftArmLowerPath = "metarig/spine.003/shoulder.L/arm.L_upper/arm.L_lower";
+        private const string LeftHandPath = "metarig/spine.003/shoulder.L/arm.L_upper/arm.L_lower/hand.L";
+        private const string RightHandPath = "metarig/spine.003/shoulder.R/arm.R_upper/arm.R_lower/hand.R";
+        private const float LeftHandGunAnchorDiagIntervalSeconds = 2f;
+
+        /// <summary>
+        /// Gates the periodic finger-curl log (#237). Off by default: it fired every two seconds for
+        /// every held weapon, which is bench noise in a normal session. Set from the
+        /// "Weapons / Finger Curl Diagnostics" config key.
+        /// </summary>
+        internal static bool FingerCurlDiagnostics;
+        // 0 since round 11b: arm-span normalization in the baker makes the authored pump
+        // contact reachable — the pull was a reach-clamp workaround and now only over-pulls.
+        private const float LeftHandPumpPullMeters = 0f;
+        /// <summary>Per-axis slack when checking a resolved FP prop against its landmark extents.
+        /// Matches the tolerance <c>NativeWeaponRegistry</c> uses for the same question on the world
+        /// model, so both generations agree on what "this is the authored model" means.</summary>
+        private const float PropLandmarkFrameToleranceMeters = 0.005f;
+
+        private static readonly Dictionary<Renderer, bool> HiddenRendererStates = new Dictionary<Renderer, bool>();
+
+        public static Vector3 PropPosDeltaLive { get; set; } = Vector3.zero;
+        public static Vector3 PropRotDeltaLive { get; set; } = Vector3.zero;
+        public static float PropScaleMultLive { get; set; } = 1f;
+        public static bool PropTuningLiveOverride { get; set; }
+
+        private static bool _startFailureLogged;
+        private static bool _exitRequested;
+        private static InteractionAnimationHandle _activeHandle = InteractionAnimationHandle.Empty;
+        private static IY4NGZFpWeapon _activeWeapon;
+        private static Animator _propAnimator;
+        private static Transform _propRoot;
+        private static Vector3 _propBaseLocalPosition;
+        private static Quaternion _propBaseLocalRotation = Quaternion.identity;
+        private static Vector3 _propBaseLocalScale = Vector3.one;
+        private static Vector3 _propMuzzleLocal;
+        private static bool _hasPropMuzzleLocal;
+        /// <summary>True when the resolved FP prop's own extents reproduce its landmark entry, which
+        /// is what licenses <see cref="TryGetFirstPersonBore"/> to push authored landmark values
+        /// through this transform. Measured once per prop resolve, never on the per-shot path.</summary>
+        private static bool _propRootIsLandmarkFrame;
+        private static Transform _muzzleParticleTransform;
+        private static Vector3 _muzzleParticleOriginalLocalPosition;
+        private static Quaternion _muzzleParticleOriginalLocalRotation = Quaternion.identity;
+        private static bool _muzzleParticleOriginalCaptured;
+        private static Transform _leftHandGunAnchorCachedPropRoot;
+        private static Transform _leftArmIkTarget;
+        private static Transform _rightArmIkTarget;
+        private static Transform _leftArmUpperBone;
+        private static Transform _leftArmLowerBone;
+        private static Transform _leftHandBone;
+        private static Transform _rightHandBone;
+        private static Transform _pumpTransform;
+        private static bool _leftHandGunAnchorResolveAttempted;
+        private static bool _leftHandGunAnchorResolved;
+        private static bool _leftHandGunAnchorMissingLogged;
+        private static bool _leftHandGunAnchorTickFailureLogged;
+        private static float _nextLeftHandGunAnchorDiagTime;
+
+        internal static void OnWeaponFired(
+            IY4NGZFpWeapon weapon,
+            PlayerControllerB firedBy,
+            bool magazineNowEmpty = false)
+        {
+            if (!IsEnabled() || !IsAlive(weapon) || !IsLocalPlayer(firedBy))
+                return;
+
+            if (!HasActiveInteractionFor(weapon, firedBy))
+                return;
+
+            LCInteractionAnimationAPI.TryFireInteractionTrigger(_activeHandle, _activeProfile.ArmsFireTrigger);
+            string propTrigger = magazineNowEmpty
+                && !string.IsNullOrWhiteSpace(_activeProfile.PropFireEmptyTrigger)
+                    ? _activeProfile.PropFireEmptyTrigger
+                    : _activeProfile.PropFireTrigger;
+            FirePropTrigger(firedBy, propTrigger);
+        }
+
+        /// <summary>
+        /// <paramref name="wasEmpty"/> selects the empty-magazine reload on weapons that author one,
+        /// and is ignored by every weapon that does not. It is the same flag the reload audio already
+        /// switches on one line later in <c>Y4NGZWeaponBase.ReloadRoutine</c>; taking it as a
+        /// parameter rather than re-deriving it here keeps one source of truth for "was the slide
+        /// locked back", and the two can never disagree about which reload is playing.
+        /// </summary>
+        internal static void OnWeaponReloadStarted(
+            IY4NGZFpWeapon weapon,
+            PlayerControllerB reloadedBy,
+            bool wasEmpty = false,
+            int roundsDrawn = 1)
+        {
+            if (!IsEnabled() || !IsAlive(weapon) || !IsLocalPlayer(reloadedBy))
+                return;
+
+            if (!HasActiveInteractionFor(weapon, reloadedBy))
+                return;
+
+            bool empty = wasEmpty && !string.IsNullOrWhiteSpace(_activeProfile.ArmsReloadEmptyTrigger);
+            string armsTrigger = empty
+                ? _activeProfile.ArmsReloadEmptyTrigger
+                : _activeProfile.ArmsReloadTrigger;
+            string propTrigger = empty && !string.IsNullOrWhiteSpace(_activeProfile.PropReloadEmptyTrigger)
+                ? _activeProfile.PropReloadEmptyTrigger
+                : _activeProfile.PropReloadTrigger;
+            if (!empty && !string.IsNullOrWhiteSpace(_activeProfile.ArmsReloadRoundsTriggerPrefix))
+            {
+                int count = Mathf.Clamp(roundsDrawn, 1, 4);
+                armsTrigger = _activeProfile.ArmsReloadRoundsTriggerPrefix + count;
+            }
+            if (!empty && !string.IsNullOrWhiteSpace(_activeProfile.PropReloadRoundsTriggerPrefix))
+            {
+                int count = Mathf.Clamp(roundsDrawn, 1, 4);
+                propTrigger = _activeProfile.PropReloadRoundsTriggerPrefix + count;
+            }
+
+            LCInteractionAnimationAPI.TryFireInteractionTrigger(_activeHandle, armsTrigger);
+            FirePropTrigger(reloadedBy, propTrigger);
+        }
+
+        /// <summary>
+        /// Optional continuous-fire path. Trigger-only profiles leave both bool names empty and
+        /// retain their existing behavior. Stream weapons drive the LC arms through the public
+        /// interaction API and the consumer prop animator through the matching bool.
+        /// </summary>
+        internal static void SetContinuousFiring(
+            IY4NGZFpWeapon weapon,
+            PlayerControllerB firedBy,
+            bool firing)
+        {
+            if (!IsEnabled() || !IsAlive(weapon) || !IsLocalPlayer(firedBy))
+                return;
+
+            if (!HasActiveInteractionFor(weapon, firedBy))
+                return;
+
+            if (!string.IsNullOrWhiteSpace(_activeProfile.ArmsFiringBool))
+            {
+                LCInteractionAnimationAPI.TrySetInteractionBool(
+                    _activeHandle,
+                    _activeProfile.ArmsFiringBool,
+                    firing);
+            }
+
+            if (!string.IsNullOrWhiteSpace(_activeProfile.PropFiringBool))
+            {
+                Animator animator = ResolvePropAnimator(firedBy);
+                if (animator != null)
+                    animator.SetBool(_activeProfile.PropFiringBool, firing);
+            }
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "Update")]
+        [HarmonyPostfix]
+        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        {
+            if (!IsLocalPlayer(__instance))
+                return;
+
+            TickLocalPlayer(__instance);
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
+        [HarmonyPostfix]
+        private static void PostPlayerLateUpdate(PlayerControllerB __instance)
+        {
+            try
+            {
+                if (!IsLocalPlayer(__instance))
+                    return;
+
+                TickLocalPlayerLateUpdate(__instance);
+            }
+            catch (Exception e)
+            {
+                if (!_leftHandGunAnchorTickFailureLogged)
+                {
+                    _leftHandGunAnchorTickFailureLogged = true;
+                    Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] left-hand gun anchor tick failed: " + e.Message);
+                }
+            }
+        }
+
+        [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.EquipItem))]
+        [HarmonyPostfix]
+        private static void EquipItem_Postfix(GrabbableObject __instance)
+        {
+            try
+            {
+                if (!TryGetWeapon(__instance, out IY4NGZFpWeapon weapon))
+                    return;
+
+                PlayerControllerB player = __instance.playerHeldBy;
+                if (!IsLocalPlayer(player))
+                    return;
+                if (WeaponThirdPersonAnimation.ShouldUseLocalThirdPerson(
+                        player,
+                        weapon.FpConfigId))
+                {
+                    return;
+                }
+
+                TryStartInteraction(weapon, player);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogError($"[Y4NGZWeapons.FP] EquipItem postfix threw: {e}");
+            }
+        }
+
+        [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.PocketItem))]
+        [HarmonyPostfix]
+        private static void PocketItem_Postfix(GrabbableObject __instance)
+        {
+            try
+            {
+                if (!TryGetWeapon(__instance, out IY4NGZFpWeapon weapon))
+                    return;
+
+                PlayerControllerB player = __instance.playerHeldBy;
+                if (!IsLocalPlayer(player) && !SameWeapon(weapon, _activeWeapon))
+                    return;
+
+                BeginInteractionExit(weapon);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogError($"[Y4NGZWeapons.FP] PocketItem postfix threw: {e}");
+            }
+        }
+
+        [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.DiscardItem))]
+        [HarmonyPostfix]
+        private static void DiscardItem_Postfix(GrabbableObject __instance)
+        {
+            try
+            {
+                if (!TryGetWeapon(__instance, out IY4NGZFpWeapon weapon))
+                    return;
+
+                PlayerControllerB player = __instance.playerHeldBy;
+                if (!IsLocalPlayer(player) && !SameWeapon(weapon, _activeWeapon))
+                    return;
+
+                BeginInteractionExit(weapon);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogError($"[Y4NGZWeapons.FP] DiscardItem postfix threw: {e}");
+            }
+        }
+
+        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
+        [HarmonyPostfix]
+        private static void PostDisconnect()
+        {
+            StopInteractionImmediate(InteractionAnimationStopReason.Requested);
+            foreach (FpWeaponProfile profile in FpProfiles)
+                profile.PackRegistered = false;
+        }
+
+        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
+        [HarmonyPostfix]
+        private static void PostEndOfGame()
+        {
+            StopInteractionImmediate(InteractionAnimationStopReason.Requested);
+        }
+
+        private static void TickLocalPlayer(PlayerControllerB player)
+        {
+            IY4NGZFpWeapon heldWeapon = null;
+            GrabbableObject heldObject = player != null
+                ? player.currentlyHeldObjectServer
+                : null;
+            if (heldObject != null)
+                TryGetWeapon(heldObject, out heldWeapon);
+
+            bool useThirdPerson = IsAlive(heldWeapon) &&
+                WeaponThirdPersonAnimation.ShouldUseLocalThirdPerson(
+                    player,
+                    heldWeapon.FpConfigId);
+            if (useThirdPerson)
+            {
+                if (_activeHandle.IsValid)
+                {
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZWeapons.FP] yielding {heldWeapon.FpConfigId} body ownership to local " +
+                        "third-person presentation.");
+                    StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
+                }
+                return;
+            }
+
+            if (!_activeHandle.IsValid)
+            {
+                // A third-person camera can return to first person without another EquipItem call.
+                // Self-heal native weapons whose session was auto-stopped (special interacts, the
+                // camera-displacement guard) here; other weapon generations retain their
+                // established equip-driven lifecycle. While the debug third-person camera is
+                // active the restart is deferred — weapons with a local TP profile already
+                // yielded above, and weapons without one (MX16A4) would otherwise churn
+                // start/stop against the displacement guard every tick.
+                // ...and never DURING a special interact (#287). A ladder climb whose stow did not
+                // take — a declined stow, a weapon picked up mid-climb — leaves a held, unpocketed
+                // weapon with no session, which is exactly the shape this self-heal fires on. It
+                // then restarts the viewmodel every tick underneath vanilla's ladder camera, which
+                // is the one-handed camera glitch. The falling edge restarts it once, cleanly.
+                if (IsAlive(heldWeapon) &&
+                    ShouldSelfHealFirstPersonSession(heldWeapon.FpConfigId) &&
+                    heldObject != null &&
+                    !heldObject.isPocketed &&
+                    !player.isClimbingLadder &&
+                    !player.inSpecialInteractAnimation &&
+                    !BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive())
+                {
+                    TryStartInteraction(heldWeapon, player);
+                }
+                return;
+            }
+
+            if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+            {
+                ClearInteractionState();
+                return;
+            }
+
+            if (!IsEnabled() || player == null || player.isPlayerDead)
+            {
+                StopInteractionImmediate(InteractionAnimationStopReason.Requested);
+                return;
+            }
+
+            if (!IsAlive(_activeWeapon))
+            {
+                StopInteractionImmediate(InteractionAnimationStopReason.Requested);
+                return;
+            }
+
+            if (!_exitRequested)
+            {
+                GrabbableObject grabbable = _activeWeapon.FpGrabbable;
+                if (grabbable == null
+                    || grabbable.playerHeldBy != player
+                    || grabbable.isPocketed
+                    || player.currentlyHeldObjectServer != grabbable)
+                {
+                    BeginInteractionExit(_activeWeapon);
+                    return;
+                }
+            }
+
+            Transform propRoot = ResolvePropRoot(player);
+            if (propRoot != null)
+            {
+                ApplyPropTuning(propRoot);
+                UpdateMuzzleParticlePose(propRoot);
+            }
+
+            if (_exitRequested)
+                return;
+
+            TickGloveBisect(player);
+            HideHeldVisuals(_activeWeapon);
+        }
+
+        /// <summary>
+        /// Weapons whose FP session is re-acquired by <see cref="TickLocalPlayer"/> after an
+        /// auto-stop, instead of waiting for the next EquipItem. Superset of the local
+        /// third-person weapons in <see cref="WeaponThirdPersonAnimation.ShouldUseLocalThirdPerson"/>:
+        /// MX16A4 has no local TP profile but still needs its session re-seated after
+        /// special-interact or camera-displacement stops.
+        ///
+        /// The clone-generation weapons joined once the held-item stow began stopping this
+        /// session outright: the stow's re-equip can land while the ability's own interaction
+        /// still owns the body, and an EquipItem rejected as busy is the only thing that would
+        /// have restarted them.
+        /// </summary>
+        private static bool ShouldSelfHealFirstPersonSession(string configId)
+        {
+            return string.Equals(
+                       configId,
+                       WeaponCatalog.HeavyShotgunId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.Kar98KId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.X18Id,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.MX16A4Id,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.RevolverId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.FlameThrowerId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.GrenadeLauncherId,
+                       StringComparison.Ordinal);
+        }
+
+        private static void TickLocalPlayerLateUpdate(PlayerControllerB player)
+        {
+            if (!IsEnabled())
+                return;
+
+            if (!_activeHandle.IsValid || !LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+                return;
+
+            if (player == null || player.isPlayerDead)
+                return;
+
+            Transform propRoot = ResolvePropRoot(player);
+            if (propRoot == null)
+                return;
+
+            // Profiles without a left-hand anchor child (revolver: the left hand never grips
+            // the gun) keep the authored left-arm trajectory untouched.
+            if (IsLeftHandGunAnchorEnabled() && !string.IsNullOrEmpty(_activeProfile.LeftHandAnchorChildName))
+                ApplyLeftHandGunAnchor(player, propRoot);
+
+            ApplyStaticFingerPoses(player, propRoot);
+        }
+
+        // ---- Static finger-grip enforcement (round 8, 2026-07-08) ----
+        // The baked clips carry finger curves with paths identical to vanilla clips, the
+        // targets/arm FK from the SAME clips demonstrably animate in game, yet the in-game
+        // fingers stay in the vanilla open pose (verified across opposite-sign curl bakes).
+        // Until that animator mystery is solved, the grip pose is enforced directly here in
+        // LateUpdate — the same post-animator glue pattern as PayloadCartController. The pose
+        // data is exported by the baker (weapon-fp-finger-poses.json) and deployed alongside
+        // the bundles.
+
+        [Serializable]
+        private sealed class StaticFingerPose
+        {
+            // Populated by JsonUtility from the baker's export.
+            public string hand = string.Empty;
+            public string relativePath = string.Empty;
+            public Quaternion localRotation = Quaternion.identity;
+            // Sign-resolved bone-local curl axis (post-multiply convention); zero on old exports.
+            public Vector3 curlAxis = Vector3.zero;
+        }
+
+        private struct FingerBinding
+        {
+            public Transform Bone;
+            public Quaternion LocalRotation;
+            public Vector3 CurlAxis;
+            public bool IsLeft;
+            public bool IsTip;
+            public bool IsThumb;
+        }
+
+        [Serializable]
+        private sealed class StaticFingerPoseFile
+        {
+            // "absolute" (default; static grip enforcement) or "additive" (ClosureMatch bakes:
+            // the animated clip curves own the fingers, we only add the live slider deltas).
+            public string mode = string.Empty;
+            public StaticFingerPose[] poses = null;
+        }
+
+        private static readonly List<FingerBinding> _fingerPoseBindings = new List<FingerBinding>();
+        // Final rotations computed in LateUpdate; onBeforeRender re-writes these (idempotent)
+        // so additive deltas are never double-applied within a frame.
+        private static readonly List<Quaternion> _fingerPoseFinal = new List<Quaternion>();
+
+        // Live finger tuning (degrees, additive about each bone's exported curl axis; Guns
+        // debug tab binds these via reflection like the prop deltas). Positive = more curl.
+        public static float FingerCurlDeltaLeftLive { get; set; }
+        public static float FingerTipCurlDeltaLeftLive { get; set; }
+        public static float ThumbCurlDeltaLeftLive { get; set; }
+        public static float FingerCurlDeltaRightLive { get; set; }
+        public static float FingerTipCurlDeltaRightLive { get; set; }
+        public static float ThumbCurlDeltaRightLive { get; set; }
+
+        private static Quaternion LiveCurlDelta(in FingerBinding binding)
+        {
+            if (binding.CurlAxis.sqrMagnitude < 0.5f)
+                return Quaternion.identity;
+
+            float delta = binding.IsThumb
+                ? (binding.IsLeft ? ThumbCurlDeltaLeftLive : ThumbCurlDeltaRightLive)
+                : binding.IsTip
+                    ? (binding.IsLeft ? FingerTipCurlDeltaLeftLive : FingerTipCurlDeltaRightLive)
+                    : (binding.IsLeft ? FingerCurlDeltaLeftLive : FingerCurlDeltaRightLive);
+
+            return delta == 0f ? Quaternion.identity : Quaternion.AngleAxis(delta, binding.CurlAxis);
+        }
+
+        private static Quaternion ResolveEnforcedRotation(in FingerBinding binding)
+        {
+            // Additive (ClosureMatch): the animator's clip curves own the fingers; only the
+            // live slider deltas ride on top of whatever the animator wrote this frame.
+            return _activeProfile.FingerPosesAdditive
+                ? binding.Bone.localRotation * LiveCurlDelta(binding)
+                : binding.LocalRotation * LiveCurlDelta(binding);
+        }
+        private static Transform _fingerPoseCachedLeftHand;
+        private static Transform _fingerPoseCachedRightHand;
+        private static float _nextFingerDiagTime;
+        private static bool _onBeforeRenderHooked;
+        private static bool _onBeforeRenderFireLogged;
+
+        /// <summary>Re-applies the grip right before rendering: emote/bone-mapper mods (a
+        /// scavEmoteSkeleton bone mapper is present in this profile) copy their own skeleton
+        /// onto the player's bones in LateUpdate and can land after our LateUpdate write.
+        /// onBeforeRender runs after every script LateUpdate, so this write is final.</summary>
+        private static void OnBeforeRenderEnforceFingerPoses()
+        {
+            // The API may restore vanilla after PlayerControllerB.Update but before this render
+            // callback. Never write a cached custom grip after the session has stopped.
+            if (!_activeHandle.IsValid ||
+                !LCInteractionAnimationAPI.IsInteractionActive(_activeHandle) ||
+                _fingerPoseBindings.Count == 0)
+                return;
+
+            if (!_onBeforeRenderFireLogged)
+            {
+                _onBeforeRenderFireLogged = true;
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeapons.FP] onBeforeRender finger enforcement IS firing (bindings={_fingerPoseBindings.Count}).");
+            }
+
+            // Write the LateUpdate-computed finals (idempotent — additive deltas must not be
+            // re-applied on top of an already-adjusted rotation).
+            for (int i = 0; i < _fingerPoseBindings.Count && i < _fingerPoseFinal.Count; i++)
+            {
+                FingerBinding binding = _fingerPoseBindings[i];
+                if (binding.Bone != null)
+                    binding.Bone.localRotation = _fingerPoseFinal[i];
+            }
+        }
+
+        private static void ApplyStaticFingerPoses(PlayerControllerB player, Transform propRoot)
+        {
+            if (!TryEnsureLeftHandGunAnchorCache(player, propRoot))
+                return;
+
+            EnsureFingerPosesLoaded();
+            if (_activeProfile.FingerPoses == null || _activeProfile.FingerPoses.Length == 0)
+                return;
+
+            if (_fingerPoseCachedLeftHand != _leftHandBone || _fingerPoseCachedRightHand != _rightHandBone)
+            {
+                RebuildFingerPoseBindings(player);
+                LogFingerSkinningDiagnostics(player);
+            }
+
+            if (!_onBeforeRenderHooked)
+            {
+                _onBeforeRenderHooked = true;
+                Application.onBeforeRender += OnBeforeRenderEnforceFingerPoses;
+            }
+
+            bool diag = FingerCurlDiagnostics && Time.time >= _nextFingerDiagTime;
+            if (diag)
+                _nextFingerDiagTime = Time.time + LeftHandGunAnchorDiagIntervalSeconds;
+
+            if (diag)
+                Plugin.Log?.LogInfo(
+                    "[Y4NGZWeapons.FP] finger-curl-live: " +
+                    $"L curl={FingerCurlDeltaLeftLive:0.#} tip={FingerTipCurlDeltaLeftLive:0.#} thumb={ThumbCurlDeltaLeftLive:0.#} | " +
+                    $"R curl={FingerCurlDeltaRightLive:0.#} tip={FingerTipCurlDeltaRightLive:0.#} thumb={ThumbCurlDeltaRightLive:0.#}");
+
+            while (_fingerPoseFinal.Count < _fingerPoseBindings.Count)
+                _fingerPoseFinal.Add(Quaternion.identity);
+
+            for (int i = 0; i < _fingerPoseBindings.Count; i++)
+            {
+                FingerBinding binding = _fingerPoseBindings[i];
+                if (binding.Bone == null)
+                    continue;
+
+                Quaternion final = ResolveEnforcedRotation(binding);
+                _fingerPoseFinal[i] = final;
+                binding.Bone.localRotation = final;
+            }
+        }
+
+        private static void EnsureFingerPosesLoaded()
+        {
+            FpWeaponProfile profile = _activeProfile;
+            if (profile.FingerPosesLoadAttempted)
+                return;
+
+            profile.FingerPosesLoadAttempted = true;
+            try
+            {
+                string path = Path.Combine(GetConsumerAssetRoot(), profile.FingerPosesFileName);
+                if (!File.Exists(path))
+                {
+                    Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] finger poses file not found (grip enforcement disabled): " + path);
+                    return;
+                }
+
+                StaticFingerPoseFile file = JsonUtility.FromJson<StaticFingerPoseFile>(File.ReadAllText(path));
+                profile.FingerPoses = file?.poses;
+                profile.FingerPosesAdditive = string.Equals(file?.mode, "additive", StringComparison.OrdinalIgnoreCase);
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeapons.FP] finger poses loaded ({profile.ConfigId}): {(profile.FingerPoses?.Length ?? 0)} mode={(profile.FingerPosesAdditive ? "additive" : "absolute")}");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] finger poses load failed: " + ex.Message);
+                profile.FingerPoses = null;
+            }
+        }
+
+        private static void RebuildFingerPoseBindings(PlayerControllerB player)
+        {
+            _fingerPoseBindings.Clear();
+            _fingerPoseFinal.Clear();
+            _fingerPoseCachedLeftHand = _leftHandBone;
+            _fingerPoseCachedRightHand = _rightHandBone;
+
+            // Only touch bones used by the local first-person renderer. Matching names across
+            // the whole player used to write the grip into the third-person body, humanoid,
+            // and emote skeletons (80 bindings for a 20-bone pose), corrupting vanilla poses.
+            Transform[] firstPersonBones = player != null && player.thisPlayerModelArms != null
+                ? player.thisPlayerModelArms.bones
+                : Array.Empty<Transform>();
+
+            foreach (StaticFingerPose pose in _activeProfile.FingerPoses)
+            {
+                if (pose == null || string.IsNullOrEmpty(pose.relativePath))
+                    continue;
+
+                int slash = pose.relativePath.LastIndexOf('/');
+                string leafName = slash >= 0 ? pose.relativePath.Substring(slash + 1) : pose.relativePath;
+
+                foreach (Transform candidate in firstPersonBones)
+                {
+                    if (candidate != null && string.Equals(candidate.name, leafName, StringComparison.Ordinal))
+                        _fingerPoseBindings.Add(new FingerBinding
+                        {
+                            Bone = candidate,
+                            LocalRotation = pose.localRotation,
+                            CurlAxis = pose.curlAxis,
+                            IsLeft = string.Equals(pose.hand, "hand.L", StringComparison.Ordinal),
+                            IsTip = leafName.EndsWith(".001", StringComparison.Ordinal),
+                            IsThumb = pose.relativePath.StartsWith("finger1", StringComparison.Ordinal),
+                        });
+                }
+            }
+
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeapons.FP] finger pose bindings resolved: {_fingerPoseBindings.Count} transforms " +
+                $"from {_activeProfile.FingerPoses.Length} poses (local FP renderer bones only).");
+        }
+
+        /// <summary>One-shot root-cause evidence: which SkinnedMeshRenderers reference a
+        /// finger2.R bone, and WHICH instance — tells us what skeleton the visible FP glove
+        /// is actually skinned to.</summary>
+        private static void LogFingerSkinningDiagnostics(PlayerControllerB player)
+        {
+            if (player == null)
+                return;
+
+            try
+            {
+                foreach (SkinnedMeshRenderer smr in player.gameObject.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                {
+                    Transform[] bones = smr.bones;
+                    if (bones == null)
+                        continue;
+                    for (int i = 0; i < bones.Length; i++)
+                    {
+                        Transform bone = bones[i];
+                        if (bone == null || !string.Equals(bone.name, "finger2.R", StringComparison.Ordinal))
+                            continue;
+                        Plugin.Log?.LogInfo(
+                            "[Y4NGZWeapons.FP] finger-skin-diag: smr=" + BuildPathUnder(player.transform, smr.transform) +
+                            " enabled=" + smr.enabled + " boneInstance=" + bone.GetInstanceID() +
+                            " bonePath=" + BuildPathUnder(player.transform, bone));
+                    }
+                }
+
+                foreach (FingerBinding binding in _fingerPoseBindings)
+                {
+                    if (binding.Bone != null && string.Equals(binding.Bone.name, "finger2.R", StringComparison.Ordinal))
+                        Plugin.Log?.LogInfo(
+                            "[Y4NGZWeapons.FP] finger-skin-diag: ENFORCING instance=" + binding.Bone.GetInstanceID() +
+                            " path=" + BuildPathUnder(player.transform, binding.Bone));
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] finger-skin-diag failed: " + ex.Message);
+            }
+        }
+
+        private static string BuildPathUnder(Transform root, Transform node)
+        {
+            if (node == null)
+                return "(null)";
+            var segments = new List<string>();
+            Transform current = node;
+            while (current != null && current != root)
+            {
+                segments.Add(current.name);
+                current = current.parent;
+            }
+            segments.Reverse();
+            return string.Join("/", segments);
+        }
+
+        // ---- Floating-glove renderer bisection (TEMPORARY debug, 2026-07-08) ----
+        // The open glove floating mid-frame has been position-invariant across every
+        // composition/finger/body-clip change (rounds 5-9), so it is not driven by anything
+        // we bake. Candidates: vanilla body LOD1/LOD2 (vanilla only shadow-hides LOD0 for
+        // the local player — the panic-slide mantle work already caught LOD1 drawing at the
+        // camera), the emote mod's scavEmoteSkeleton clone, or the FP arms Circle mesh.
+        // Pressing Insert while holding the weapon cycles disabling each candidate; whichever
+        // step makes the glove vanish names the mesh. Everything restores on drop/cycle-end.
+
+        private static int _gloveBisectStep;
+        private static readonly List<Renderer> _gloveBisectDisabled = new List<Renderer>();
+        private static bool _gloveBisectCandidatesLogged;
+
+        private static void TickGloveBisect(PlayerControllerB player)
+        {
+            Keyboard keyboard = Keyboard.current;
+            if (keyboard == null || !keyboard[Key.Insert].wasPressedThisFrame)
+                return;
+
+            if (!_gloveBisectCandidatesLogged)
+            {
+                _gloveBisectCandidatesLogged = true;
+                LogGloveBisectCandidates(player);
+            }
+
+            RestoreGloveBisect(logRestore: false);
+            _gloveBisectStep = (_gloveBisectStep + 1) % 4;
+
+            switch (_gloveBisectStep)
+            {
+                case 1:
+                    // thisPlayerModel included: the candidates dump showed it enabled with
+                    // shadows=On (camera-visible) — vanilla should have it ShadowsOnly locally.
+                    DisableForBisect(player.thisPlayerModel);
+                    DisableForBisect(player.thisPlayerModelLOD1);
+                    DisableForBisect(player.thisPlayerModelLOD2);
+                    break;
+                case 2:
+                    foreach (Transform t in player.gameObject.GetComponentsInChildren<Transform>(true))
+                    {
+                        if (t != null && t.name.IndexOf("scavEmoteSkeleton", StringComparison.OrdinalIgnoreCase) >= 0)
+                        {
+                            foreach (Renderer r in t.GetComponentsInChildren<Renderer>(true))
+                                DisableForBisect(r);
+                        }
+                    }
+                    break;
+                case 3:
+                    DisableForBisect(player.thisPlayerModelArms);
+                    break;
+            }
+
+            string what = _gloveBisectStep switch
+            {
+                1 => "vanilla body LOD1+LOD2",
+                2 => "emote-clone (scavEmoteSkeleton) renderers",
+                3 => "FP arms (thisPlayerModelArms / Circle)",
+                _ => "nothing (all restored — baseline)"
+            };
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeapons.FP] glove-bisect step {_gloveBisectStep}: disabled {what} " +
+                $"({_gloveBisectDisabled.Count} renderer(s)). Screenshot now, then press Insert for the next step.");
+        }
+
+        private static void DisableForBisect(Renderer renderer)
+        {
+            if (renderer == null || !renderer.enabled)
+                return;
+            renderer.enabled = false;
+            _gloveBisectDisabled.Add(renderer);
+        }
+
+        private static void RestoreGloveBisect(bool logRestore = true)
+        {
+            foreach (Renderer renderer in _gloveBisectDisabled)
+            {
+                if (renderer != null)
+                    renderer.enabled = true;
+            }
+
+            if (logRestore && _gloveBisectDisabled.Count > 0)
+                Plugin.Log?.LogInfo($"[Y4NGZWeapons.FP] glove-bisect: restored {_gloveBisectDisabled.Count} renderer(s).");
+
+            _gloveBisectDisabled.Clear();
+            if (logRestore)
+                _gloveBisectStep = 0;
+        }
+
+        /// <summary>One-shot dump of every glove candidate's visibility state. If body
+        /// LOD1/LOD2 report enabled with shadowCastingMode=On, they are camera-visible for
+        /// the local player (vanilla only shadow-hides LOD0) — likely H2 without any toggling.</summary>
+        private static void LogGloveBisectCandidates(PlayerControllerB player)
+        {
+            try
+            {
+                void Dump(string label, Renderer r)
+                {
+                    if (r == null)
+                    {
+                        Plugin.Log?.LogInfo($"[Y4NGZWeapons.FP] glove-candidates: {label}=(null)");
+                        return;
+                    }
+                    Plugin.Log?.LogInfo(
+                        $"[Y4NGZWeapons.FP] glove-candidates: {label} path={BuildPathUnder(player.transform, r.transform)} " +
+                        $"enabled={r.enabled} shadows={r.shadowCastingMode}");
+                }
+
+                Dump("bodyLOD0", player.thisPlayerModel);
+                Dump("bodyLOD1", player.thisPlayerModelLOD1);
+                Dump("bodyLOD2", player.thisPlayerModelLOD2);
+                Dump("fpArms", player.thisPlayerModelArms);
+
+                foreach (Transform t in player.gameObject.GetComponentsInChildren<Transform>(true))
+                {
+                    if (t != null && t.name.IndexOf("scavEmoteSkeleton", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        foreach (Renderer r in t.GetComponentsInChildren<Renderer>(true))
+                            Dump("emoteClone", r);
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] glove-candidates dump failed: " + ex.Message);
+            }
+        }
+
+        private static bool HasActiveInteractionFor(IY4NGZFpWeapon weapon, PlayerControllerB player)
+        {
+            if (!_activeHandle.IsValid)
+                return false;
+
+            if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+            {
+                ClearInteractionState();
+                return false;
+            }
+
+            return !_exitRequested && SameWeapon(_activeWeapon, weapon) && IsLocalPlayer(player);
+        }
+
+        private static void TryStartInteraction(IY4NGZFpWeapon weapon, PlayerControllerB player)
+        {
+            if (!IsEnabled() || !IsAlive(weapon) || player == null || player.isPlayerDead)
+                return;
+
+            if (_activeHandle.IsValid)
+            {
+                if (LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+                {
+                    if (!_exitRequested && SameWeapon(_activeWeapon, weapon))
+                    {
+                        HideHeldVisuals(weapon);
+                        return;
+                    }
+
+                    // Hotbar away/back can re-equip inside the old interaction's 0.3 s
+                    // graceful-exit window. Ignoring EquipItem here leaves that old session
+                    // free to restore vanilla/open-hand state over the newly equipped gun.
+                    // Stop and clear synchronously, then start the requested weapon below;
+                    // both operations occur in the same postfix, before another render.
+                    StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
+                }
+                else
+                {
+                    ClearInteractionState();
+                }
+            }
+
+            _activeProfile = ProfileFor(weapon);
+
+            if (!EnsurePackRegistered())
+                return;
+
+            var request = new InteractionAnimationRequest
+            {
+                Player = player,
+                PackId = _activeProfile.PackId,
+                InteractionId = _activeProfile.InteractionId,
+            };
+
+            if (!LCInteractionAnimationAPI.TryStartInteraction(request, out InteractionAnimationHandle handle, out string reason))
+            {
+                if (!_startFailureLogged)
+                {
+                    _startFailureLogged = true;
+                    Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] start rejected: " + reason);
+                }
+
+                return;
+            }
+
+            Plugin.ReloadWeaponFpPropConfig();
+            _activeHandle = handle;
+            _activeWeapon = weapon;
+            RestoreMuzzleParticleTransform();
+            ResetPropAttachState();
+            ResetLeftHandGunAnchorState();
+            _startFailureLogged = false;
+            HideHeldVisuals(weapon);
+            TryPlayEquipDraw(player);
+        }
+
+        private static void TryPlayEquipDraw(PlayerControllerB player)
+        {
+            FpWeaponProfile profile = _activeProfile;
+            if (profile == null || profile.EquipDrawChance <= 0f ||
+                string.IsNullOrWhiteSpace(profile.ArmsDrawTrigger))
+                return;
+
+            bool playDraw = UnityEngine.Random.value < Mathf.Clamp01(profile.EquipDrawChance);
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeapons.FP] equip draw roll ({profile.ConfigId}): " +
+                $"{(playDraw ? "DRAW" : "hold")} chance={profile.EquipDrawChance:0.##}");
+            if (!playDraw)
+                return;
+
+            LCInteractionAnimationAPI.TryFireInteractionTrigger(_activeHandle, profile.ArmsDrawTrigger);
+            if (!string.IsNullOrWhiteSpace(profile.PropDrawTrigger))
+                FirePropTrigger(player, profile.PropDrawTrigger);
+        }
+
+        private static void BeginInteractionExit(IY4NGZFpWeapon weapon)
+        {
+            if (!SameWeapon(weapon, _activeWeapon) || !_activeHandle.IsValid)
+                return;
+
+            if (_exitRequested)
+                return;
+
+            if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+            {
+                ClearInteractionState();
+                return;
+            }
+
+            if (!LCInteractionAnimationAPI.TryBeginInteractionExit(_activeHandle, out string reason))
+            {
+                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] graceful exit rejected: " + reason);
+                LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, InteractionAnimationStopReason.Requested);
+                ClearInteractionState();
+            }
+            else
+            {
+                _exitRequested = true;
+            }
+        }
+
+        /// <summary>
+        /// Drops this player's first-person session at once so a held-item stow hands the body
+        /// straight back to vanilla.
+        ///
+        /// <see cref="PocketItem_Postfix"/> alone is not enough: it starts the GRACEFUL exit, so
+        /// the session stays active for its blend and keeps holding the API's body-animator and
+        /// local-arms leases. An ability that stows and then starts its own interaction in the
+        /// same frame is rejected as busy by those leases and falls back to vanilla animator
+        /// triggers on the weapon's shell controller.
+        /// </summary>
+        internal static void StopForHeldItemStow(PlayerControllerB player)
+        {
+            if (!_activeHandle.IsValid || !IsLocalPlayer(player))
+                return;
+
+            StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
+        }
+
+        private static void StopInteractionImmediate(InteractionAnimationStopReason reason)
+        {
+            if (_activeHandle.IsValid)
+                LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, reason);
+
+            ClearInteractionState();
+        }
+
+        private static void ClearInteractionState()
+        {
+            RestoreGloveBisect();
+            RestoreHeldVisuals();
+            RestoreMuzzleParticleTransform();
+            _activeHandle = InteractionAnimationHandle.Empty;
+            _activeWeapon = null;
+            ResetPropAttachState();
+            ResetLeftHandGunAnchorState();
+            _exitRequested = false;
+        }
+
+        private static bool EnsurePackRegistered()
+        {
+            FpWeaponProfile profile = _activeProfile;
+            if (profile.PackRegistered)
+                return true;
+
+            if (profile.ManifestMissingPermanent)
+                return false;
+
+            string assetRootPath = GetConsumerAssetRoot();
+            string manifestPath = Path.Combine(assetRootPath, profile.ManifestFileName);
+            if (!File.Exists(manifestPath))
+            {
+                profile.ManifestMissingPermanent = true;
+                if (!profile.MissingManifestLogged)
+                {
+                    profile.MissingManifestLogged = true;
+                    Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] manifest not found: " + manifestPath);
+                }
+
+                return false;
+            }
+
+            string manifestJson;
+            try
+            {
+                manifestJson = File.ReadAllText(manifestPath);
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] manifest read failed: " + ex.Message);
+                return false;
+            }
+
+            var pack = new InteractionAnimationPackDefinition
+            {
+                PackId = profile.PackId,
+                Version = Plugin.Version,
+                AssetRootPath = assetRootPath,
+                Interactions = new[]
+                {
+                    new InteractionAnimationDefinition
+                    {
+                        InteractionId = profile.InteractionId,
+                        PresentationKind = InteractionAnimationPresentationKind.BodyWorld,
+                        ManifestJson = manifestJson
+                    }
+                }
+            };
+
+            if (!LCInteractionAnimationAPI.TryRegisterInteractionPack(pack, out string reason))
+            {
+                if (string.Equals(reason, "pack_already_registered", StringComparison.OrdinalIgnoreCase))
+                {
+                    profile.PackRegistered = true;
+                    return true;
+                }
+
+                if (!profile.RegistrationFailureLogged)
+                {
+                    profile.RegistrationFailureLogged = true;
+                    Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] pack registration failed: " + reason);
+                }
+
+                return false;
+            }
+
+            profile.PackRegistered = true;
+            profile.RegistrationFailureLogged = false;
+            Plugin.Log?.LogInfo($"[Y4NGZWeapons.FP] registered {profile.PackDisplayName} animation pack.");
+            return true;
+        }
+
+        private static string GetConsumerAssetRoot()
+        {
+            return Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
+        }
+
+        private static void FirePropTrigger(PlayerControllerB player, string triggerName)
+        {
+            Animator animator = ResolvePropAnimator(player);
+            if (animator == null)
+                return;
+
+            animator.SetTrigger(triggerName);
+        }
+
+        private static Animator ResolvePropAnimator(PlayerControllerB player)
+        {
+            Transform propRoot = ResolvePropRoot(player);
+            if (propRoot == null)
+                return null;
+
+            if (_propAnimator == null)
+                _propAnimator = propRoot.GetComponentInChildren<Animator>(true);
+
+            return _propAnimator;
+        }
+
+        public static string GetPropTuningSummary()
+        {
+            GetEffectivePropTuning(out Vector3 posDelta, out Vector3 rotDelta, out float scaleMult);
+            return "pos=" + WeaponFirstPersonAnimationLogFormat.Vector(posDelta)
+                + " rot=" + WeaponFirstPersonAnimationLogFormat.Vector(rotDelta)
+                + " scale=" + WeaponFirstPersonAnimationLogFormat.Float(scaleMult);
+        }
+
+        public static void PersistLiveTuningToConfig()
+        {
+            if (Plugin.WeaponsFpPropPosDelta != null)
+                Plugin.WeaponsFpPropPosDelta.Value = WeaponFirstPersonAnimationLogFormat.VectorCsv(PropPosDeltaLive);
+            if (Plugin.WeaponsFpPropRotDelta != null)
+                Plugin.WeaponsFpPropRotDelta.Value = WeaponFirstPersonAnimationLogFormat.VectorCsv(PropRotDeltaLive);
+            if (Plugin.WeaponsFpPropScaleMult != null)
+                Plugin.WeaponsFpPropScaleMult.Value = PropScaleMultLive;
+
+            Plugin.ReloadWeaponFpPropConfig();
+            Plugin.Log?.LogInfo(
+                "[Y4NGZWeapons.FP] persisted live prop tuning: pos="
+                + WeaponFirstPersonAnimationLogFormat.Vector(PropPosDeltaLive)
+                + " rot="
+                + WeaponFirstPersonAnimationLogFormat.Vector(PropRotDeltaLive)
+                + " scale="
+                + WeaponFirstPersonAnimationLogFormat.Float(PropScaleMultLive));
+        }
+
+        private static void GetEffectivePropTuning(out Vector3 posDelta, out Vector3 rotDelta, out float scaleMult)
+        {
+            if (PropTuningLiveOverride)
+            {
+                posDelta = PropPosDeltaLive;
+                rotDelta = PropRotDeltaLive;
+                scaleMult = PropScaleMultLive;
+                return;
+            }
+
+            posDelta = Plugin.WeaponsFpPropPosDeltaValue;
+            rotDelta = Plugin.WeaponsFpPropRotDeltaValue;
+            scaleMult = Plugin.WeaponsFpPropScaleMultValue;
+        }
+
+        private static void ApplyPropTuning(Transform propRoot)
+        {
+            if (propRoot == null)
+                return;
+
+            GetEffectivePropTuning(out Vector3 posDelta, out Vector3 rotDelta, out float scaleMult);
+            propRoot.localPosition = _propBaseLocalPosition + posDelta;
+            propRoot.localRotation = _propBaseLocalRotation * Quaternion.Euler(rotDelta);
+            propRoot.localScale = _propBaseLocalScale * scaleMult;
+        }
+
+        private static Transform ResolvePropRoot(PlayerControllerB player)
+        {
+            if (_propRoot != null)
+                return _propRoot;
+
+            Transform arms = player != null ? player.localArmsTransform : null;
+            Transform propRoot = FindChildByNameSubstring(arms, _activeProfile.PropNameSubstring);
+            if (propRoot == null && player != null)
+                propRoot = FindChildByNameSubstring(player.transform, _activeProfile.PropNameSubstring);
+
+            if (propRoot == null)
+                return null;
+
+            _propRoot = propRoot;
+            _propAnimator = propRoot.GetComponentInChildren<Animator>(true);
+            InitializeResolvedProp(propRoot);
+            return _propRoot;
+        }
+
+        private static void InitializeResolvedProp(Transform propRoot)
+        {
+            if (propRoot == null)
+                return;
+
+            _propBaseLocalPosition = propRoot.localPosition;
+            _propBaseLocalRotation = propRoot.localRotation;
+            _propBaseLocalScale = propRoot.localScale;
+
+            _hasPropMuzzleLocal = TryComputeMuzzleLocal(propRoot, out _propMuzzleLocal);
+            if (!_hasPropMuzzleLocal)
+                _propMuzzleLocal = Vector3.zero;
+
+            _propRootIsLandmarkFrame = PropRootMatchesLandmarkFrame(
+                propRoot, out Vector3 measuredSize, out Vector3 expectedSize);
+
+            ApplyPropTuning(propRoot);
+            GetEffectivePropTuning(out Vector3 posDelta, out Vector3 rotDelta, out float scaleMult);
+
+            Material[] materials = _activeProfile.PropMaterials != null ? _activeProfile.PropMaterials() : null;
+            if (materials != null && materials.Length > 0)
+            {
+                ApplyMaterialsToPropRenderers(propRoot, materials);
+            }
+            else
+            {
+                Material material = _activeProfile.PropMaterial != null ? _activeProfile.PropMaterial() : null;
+                if (material != null)
+                    ApplyMaterialToPropRenderers(propRoot, material);
+            }
+
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeapons.FP] prop tuned: posDelta={WeaponFirstPersonAnimationLogFormat.Vector(posDelta)} " +
+                $"rotDelta={WeaponFirstPersonAnimationLogFormat.Vector(rotDelta)} " +
+                $"scaleMult={WeaponFirstPersonAnimationLogFormat.Float(scaleMult)} " +
+                $"muzzleLocal={WeaponFirstPersonAnimationLogFormat.Vector(_propMuzzleLocal)} " +
+                $"landmarkFrame={_propRootIsLandmarkFrame} " +
+                $"measuredSize={WeaponFirstPersonAnimationLogFormat.Vector(measuredSize)} " +
+                // The number measuredSize was compared AGAINST. Without it a landmarkFrame=False
+                // line names the symptom and withholds the input: reading the expected size out of
+                // WeaponLandmarks by hand needs the source, and the per-axis residual — the thing
+                // that says whether a row is 0.2 mm stale or describes a different node entirely —
+                // could not be computed from the log at all. Emitted on the pass too, so an
+                // accepted weapon's line records the margin its row actually clears.
+                $"expectedSize={WeaponFirstPersonAnimationLogFormat.Vector(expectedSize)} " +
+                // In MILLIMETRES, and deliberately not through the shared Vector formatter: that one
+                // rounds to 0.001 m, which is the same order as the residual it would be reporting.
+                // A landmark row is judged at 5 mm, so a residual printed at 1 mm granularity cannot
+                // distinguish "0.2 mm of rounding" from "0.9 mm and drifting".
+                $"sizeResidualMm={FormatMillimetres(measuredSize - expectedSize)} " +
+                $"frameToleranceMm={(PropLandmarkFrameToleranceMeters * 1000f).ToString("0.##", System.Globalization.CultureInfo.InvariantCulture)}");
+        }
+
+        /// <summary>A metre-valued per-axis residual rendered in millimetres to two decimals, for the
+        /// landmark-frame diagnostic only. Nothing on a per-frame or per-shot path calls this.</summary>
+        private static string FormatMillimetres(Vector3 metres)
+        {
+            // Scaled into a LOCAL first. Reading `metres.x * 1000f` inline trips the Harmony
+            // analyzer's Harmony003 on this [HarmonyPatch] class — it reads member access on a
+            // parameter of a struct type as a write to a non-ref patch parameter — and this repo
+            // builds at zero warnings.
+            Vector3 millimetres = metres * 1000f;
+            return "("
+                + millimetres.x.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ","
+                + millimetres.y.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ","
+                + millimetres.z.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ")";
+        }
+
+        /// <summary>
+        /// Does this prop root's own geometry reproduce the weapon's landmark entry?
+        ///
+        /// The first-person muzzle flash pushes authored landmark values through this transform, and
+        /// that is only meaningful if the transform is the frame those values were measured in. For
+        /// the M1911 it is — verified 2026-07-27 against the shipped <c>Y4NGZ_FPSM1911Prop</c>, whose
+        /// prop-root-local extents reproduce <c>WeaponLandmarks.M1911.ModelBounds</c> to 1e-5 — but
+        /// that is a property of how the bundle builder nests the prop, not a law. A future prop that
+        /// nests one node differently would put every landmark somewhere plausible and wrong, so this
+        /// is checked rather than assumed, and the flash falls back to the world model when it fails.
+        ///
+        /// Measured in prop-LOCAL units, so the shipped 1.2373 prop scale divides out and this keeps
+        /// passing at any <c>FP Prop Scale Mult</c> — the same property that makes the equivalent
+        /// world-model check scale-invariant.
+        /// </summary>
+        private static bool PropRootMatchesLandmarkFrame(
+            Transform propRoot, out Vector3 measuredSize, out Vector3 expectedSize)
+        {
+            measuredSize = Vector3.zero;
+            expectedSize = Vector3.zero;
+
+            WeaponLandmarks landmarks = ActiveLandmarks();
+            if (landmarks == null || propRoot == null)
+                return false;
+
+            expectedSize = landmarks.ModelBounds.size;
+
+            if (!TryComputePropLocalBounds(propRoot, out Bounds bounds))
+                return false;
+
+            measuredSize = bounds.size;
+            return Mathf.Abs(measuredSize.x - expectedSize.x) <= PropLandmarkFrameToleranceMeters
+                && Mathf.Abs(measuredSize.y - expectedSize.y) <= PropLandmarkFrameToleranceMeters
+                && Mathf.Abs(measuredSize.z - expectedSize.z) <= PropLandmarkFrameToleranceMeters;
+        }
+
+        private static WeaponLandmarks ActiveLandmarks()
+        {
+            return IsAlive(_activeWeapon) ? WeaponLandmarkCatalog.ById(_activeWeapon.FpConfigId) : null;
+        }
+
+        /// <summary>
+        /// World-space bore of the model the LOCAL PLAYER IS ACTUALLY LOOKING AT, when that is the
+        /// first-person prop rather than the world-model item.
+        ///
+        /// <b>The fault this closes.</b> <see cref="WeaponMuzzleFlash.Play"/> resolved its origin off
+        /// the networked item, which in first person sits at the third-person held-item transform —
+        /// down and to the left of the viewmodel. REJECTED IN GAME 2026-07-27: the burst appeared
+        /// below-left of the fist. The flash went exactly where it was told; it was told the wrong
+        /// place. The existing authoritative-host guard could not catch it, because it asks whether
+        /// the landmarks resolve against the right object, not whether the right object is on screen.
+        ///
+        /// <b>Muzzle from the landmark, not from bounds.</b> <see cref="_propMuzzleLocal"/> derives a
+        /// muzzle from <c>bounds.max.z</c> for the vanilla shotgun's particle. Measured on the shipped
+        /// M1911 prop that lands 5.29 cm off <c>MuzzlePosition</c> — the bounds centroid is not the
+        /// bore axis — which at viewmodel distance is a flash visibly off the barrel. This path takes
+        /// the authored value instead.
+        ///
+        /// Returns false for every remote client, for the local player without an active interaction,
+        /// and for any prop whose frame did not verify — all of which correctly keep the world model.
+        /// Nothing here allocates, so it is safe on the per-shot path.
+        /// </summary>
+        internal static bool TryGetFirstPersonBore(
+            IY4NGZFpWeapon weapon,
+            PlayerControllerB heldBy,
+            WeaponLandmarks landmarks,
+            out Vector3 origin,
+            out Vector3 direction,
+            out Transform host)
+        {
+            origin = Vector3.zero;
+            direction = Vector3.forward;
+            host = null;
+
+            if (landmarks == null || !IsEnabled() || !IsAlive(weapon) || !IsLocalPlayer(heldBy))
+                return false;
+
+            if (!HasActiveInteractionFor(weapon, heldBy))
+                return false;
+
+            Transform propRoot = _propRoot;
+            if (propRoot == null || !_propRootIsLandmarkFrame)
+                return false;
+
+            origin = propRoot.TransformPoint(landmarks.MuzzlePosition);
+
+            Vector3 forward = landmarks.MuzzleForward;
+            Vector3 world = forward.sqrMagnitude < 1e-8f
+                ? propRoot.forward
+                : propRoot.TransformDirection(forward.normalized);
+            direction = world.sqrMagnitude < 1e-8f ? propRoot.forward : world.normalized;
+
+            host = propRoot;
+            return true;
+        }
+
+        private static void ApplyMaterialToPropRenderers(Transform propRoot, Material material)
+        {
+            if (propRoot == null || material == null)
+                return;
+
+            foreach (MeshRenderer renderer in propRoot.GetComponentsInChildren<MeshRenderer>(true))
+                AssignSharedMaterial(renderer, material);
+
+            foreach (SkinnedMeshRenderer renderer in propRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                AssignSharedMaterial(renderer, material);
+        }
+
+        /// <summary>
+        /// Slot-preserving variant. Every renderer under the prop takes the source array positionally,
+        /// so a mesh authored with distinct materials keeps them: the M1911 is one SkinnedMeshRenderer
+        /// with finish/chromed/wood, and the world model this array comes from was built from the same
+        /// FBX with the same name-matched remap, so slot i means the same thing on both.
+        ///
+        /// A renderer with more slots than the source provides keeps its own material in the extra
+        /// slots rather than repeating the last one, which would silently recolour geometry the source
+        /// says nothing about.
+        /// </summary>
+        private static void ApplyMaterialsToPropRenderers(Transform propRoot, Material[] materials)
+        {
+            if (propRoot == null || materials == null || materials.Length == 0)
+                return;
+
+            foreach (Renderer renderer in propRoot.GetComponentsInChildren<Renderer>(true))
+            {
+                if (renderer == null || (!(renderer is MeshRenderer) && !(renderer is SkinnedMeshRenderer)))
+                    continue;
+
+                Material[] slots = renderer.sharedMaterials;
+                if (slots == null || slots.Length == 0)
+                {
+                    renderer.sharedMaterial = materials[0];
+                    continue;
+                }
+
+                int assigned = Mathf.Min(slots.Length, materials.Length);
+                for (int i = 0; i < assigned; i++)
+                {
+                    if (materials[i] != null)
+                        slots[i] = materials[i];
+                }
+                renderer.sharedMaterials = slots;
+            }
+        }
+
+        private static void AssignSharedMaterial(Renderer renderer, Material material)
+        {
+            if (renderer == null || material == null)
+                return;
+
+            Material[] slots = renderer.sharedMaterials;
+            if (slots != null && slots.Length > 0)
+            {
+                for (int i = 0; i < slots.Length; i++)
+                    slots[i] = material;
+                renderer.sharedMaterials = slots;
+            }
+            else
+            {
+                renderer.sharedMaterial = material;
+            }
+        }
+
+        private static bool TryComputeMuzzleLocal(Transform propRoot, out Vector3 muzzleLocal)
+        {
+            muzzleLocal = Vector3.zero;
+
+            if (!TryComputePropLocalBounds(propRoot, out Bounds bounds))
+                return false;
+
+            muzzleLocal = new Vector3(bounds.center.x, bounds.center.y, bounds.max.z);
+            return true;
+        }
+
+        private static bool TryComputePropLocalBounds(Transform propRoot, out Bounds bounds)
+        {
+            bounds = default(Bounds);
+            if (propRoot == null)
+                return false;
+
+            bool hasBounds = false;
+
+            foreach (MeshRenderer renderer in propRoot.GetComponentsInChildren<MeshRenderer>(true))
+                EncapsulateRendererBounds(propRoot, renderer, ref bounds, ref hasBounds);
+
+            foreach (SkinnedMeshRenderer renderer in propRoot.GetComponentsInChildren<SkinnedMeshRenderer>(true))
+                EncapsulateRendererBounds(propRoot, renderer, ref bounds, ref hasBounds);
+
+            return hasBounds;
+        }
+
+        private static void EncapsulateRendererBounds(Transform propRoot, Renderer renderer, ref Bounds bounds, ref bool hasBounds)
+        {
+            if (propRoot == null || renderer == null)
+                return;
+
+            if (!TryGetRendererLocalBounds(renderer, out Bounds localBounds))
+                return;
+
+            Vector3 min = localBounds.min;
+            Vector3 max = localBounds.max;
+            for (int x = 0; x < 2; x++)
+            {
+                for (int y = 0; y < 2; y++)
+                {
+                    for (int z = 0; z < 2; z++)
+                    {
+                        Vector3 rendererLocal = new Vector3(
+                            x == 0 ? min.x : max.x,
+                            y == 0 ? min.y : max.y,
+                            z == 0 ? min.z : max.z);
+                        Vector3 propLocal = propRoot.InverseTransformPoint(renderer.transform.TransformPoint(rendererLocal));
+                        if (!hasBounds)
+                        {
+                            bounds = new Bounds(propLocal, Vector3.zero);
+                            hasBounds = true;
+                        }
+                        else
+                        {
+                            bounds.Encapsulate(propLocal);
+                        }
+                    }
+                }
+            }
+        }
+
+        private static bool TryGetRendererLocalBounds(Renderer renderer, out Bounds bounds)
+        {
+            bounds = default(Bounds);
+            if (renderer == null)
+                return false;
+
+            SkinnedMeshRenderer skinned = renderer as SkinnedMeshRenderer;
+            if (skinned != null && skinned.sharedMesh != null)
+            {
+                bounds = skinned.sharedMesh.bounds;
+                return true;
+            }
+
+            MeshFilter filter = renderer.GetComponent<MeshFilter>();
+            if (filter != null && filter.sharedMesh != null)
+            {
+                bounds = filter.sharedMesh.bounds;
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void UpdateMuzzleParticlePose(Transform propRoot)
+        {
+            if (propRoot == null || !_hasPropMuzzleLocal || !IsAlive(_activeWeapon))
+                return;
+
+            // Null for a native weapon: it has no vanilla gunShootParticle to re-pose, and
+            // WeaponMuzzleFlash owns its flash instead.
+            ShotgunItem shotgun = _activeWeapon.FpLegacyShotgun;
+            ParticleSystem particle = shotgun != null ? shotgun.gunShootParticle : null;
+            Transform particleTransform = particle != null ? particle.transform : null;
+            if (particleTransform == null)
+                return;
+
+            if (!_muzzleParticleOriginalCaptured || _muzzleParticleTransform != particleTransform)
+            {
+                if (_muzzleParticleOriginalCaptured)
+                    RestoreMuzzleParticleTransform();
+
+                _muzzleParticleTransform = particleTransform;
+                _muzzleParticleOriginalLocalPosition = particleTransform.localPosition;
+                _muzzleParticleOriginalLocalRotation = particleTransform.localRotation;
+                _muzzleParticleOriginalCaptured = true;
+            }
+
+            particleTransform.position = propRoot.TransformPoint(_propMuzzleLocal);
+            particleTransform.rotation = propRoot.rotation;
+        }
+
+        private static void RestoreMuzzleParticleTransform()
+        {
+            if (_muzzleParticleOriginalCaptured && _muzzleParticleTransform != null)
+            {
+                _muzzleParticleTransform.localPosition = _muzzleParticleOriginalLocalPosition;
+                _muzzleParticleTransform.localRotation = _muzzleParticleOriginalLocalRotation;
+            }
+
+            _muzzleParticleTransform = null;
+            _muzzleParticleOriginalLocalPosition = Vector3.zero;
+            _muzzleParticleOriginalLocalRotation = Quaternion.identity;
+            _muzzleParticleOriginalCaptured = false;
+        }
+
+        private static void ResetPropAttachState()
+        {
+            _propAnimator = null;
+            _propRoot = null;
+            _propBaseLocalPosition = Vector3.zero;
+            _propBaseLocalRotation = Quaternion.identity;
+            _propBaseLocalScale = Vector3.one;
+            _propMuzzleLocal = Vector3.zero;
+            _hasPropMuzzleLocal = false;
+            _propRootIsLandmarkFrame = false;
+        }
+
+        private static void ApplyLeftHandGunAnchor(PlayerControllerB player, Transform propRoot)
+        {
+            if (player == null || propRoot == null || !TryEnsureLeftHandGunAnchorCache(player, propRoot))
+                return;
+
+            Vector3 animatedLeftTargetPosition = _leftArmIkTarget.position;
+            Quaternion animatedLeftTargetRotation = _leftArmIkTarget.rotation;
+
+            Vector3 impliedGunPosition = _rightArmIkTarget.position + (_rightArmIkTarget.rotation * _propBaseLocalPosition);
+            Quaternion impliedGunRotation = _rightArmIkTarget.rotation * _propBaseLocalRotation;
+            Quaternion inverseImpliedGunRotation = Quaternion.Inverse(impliedGunRotation);
+
+            Vector3 leftTargetInGunPosition = inverseImpliedGunRotation * (animatedLeftTargetPosition - impliedGunPosition);
+            Quaternion leftTargetInGunRotation = inverseImpliedGunRotation * animatedLeftTargetRotation;
+
+            Vector3 correctedPosition = propRoot.position + (propRoot.rotation * leftTargetInGunPosition);
+            Quaternion correctedRotation = propRoot.rotation * leftTargetInGunRotation;
+
+            // Pump pull (rounds 6-7, 2026-07-08): at the authored wrist-to-pump offset (0.107 m)
+            // the LC glove's palm floats off the forend — the source hand's proportions reach
+            // it, LC's do not. Pull the corrected target toward the pump node; 0.09 m
+            // (= 0.08 preview units x 1.122 arms scale) tuned against the in-editor grip sweep
+            // (debug_grip_sweep.png); the 97% reach clamp below bounds the effective travel.
+            if (_pumpTransform != null)
+            {
+                Vector3 towardPump = _pumpTransform.position - correctedPosition;
+                float towardPumpDistance = towardPump.magnitude;
+                if (towardPumpDistance > 1e-4f)
+                    correctedPosition += towardPump / towardPumpDistance *
+                                         Mathf.Min(LeftHandPumpPullMeters, towardPumpDistance);
+            }
+
+            // Reach clamp: a target beyond the arm chain's length makes FABRIK clamp at full
+            // extension and the hand stops visibly short of the gun (measured 2026-07-08:
+            // targetDist 0.871 vs chainLen 0.778). Pull the target toward the shoulder to
+            // 97% of chain length so the solver always lands on it; a 1-3 cm slide along the
+            // shoulder line is invisible next to a reach-clamp gap.
+            Vector3 shoulderPos = _leftArmUpperBone.position;
+            float chainLength = Vector3.Distance(_leftArmUpperBone.position, _leftArmLowerBone.position)
+                + Vector3.Distance(_leftArmLowerBone.position, _leftHandBone.position);
+            float maxReach = chainLength * 0.97f;
+            Vector3 shoulderToTarget = correctedPosition - shoulderPos;
+            if (maxReach > 1e-4f && shoulderToTarget.magnitude > maxReach)
+                correctedPosition = shoulderPos + shoulderToTarget.normalized * maxReach;
+
+            float correctionMagnitude = (correctedPosition - animatedLeftTargetPosition).magnitude;
+
+            _leftArmIkTarget.position = correctedPosition;
+            _leftArmIkTarget.rotation = correctedRotation;
+
+            LogLeftHandGunAnchorDiagnostics(player, correctedPosition, correctionMagnitude);
+        }
+
+        private static bool TryEnsureLeftHandGunAnchorCache(PlayerControllerB player, Transform propRoot)
+        {
+            if (_leftHandGunAnchorCachedPropRoot == propRoot && _leftHandGunAnchorResolveAttempted)
+                return _leftHandGunAnchorResolved;
+
+            ResetLeftHandGunAnchorState();
+            _leftHandGunAnchorCachedPropRoot = propRoot;
+            _leftHandGunAnchorResolveAttempted = true;
+            _nextLeftHandGunAnchorDiagTime = Time.time;
+
+            Transform searchRoot = ResolveArmsRigSearchRoot(player);
+            _leftArmIkTarget = FindRigTransform(searchRoot, LeftArmTargetPath, "ArmsLeftArm_target");
+            _rightArmIkTarget = FindRigTransform(searchRoot, RightArmTargetPath, "ArmsRightArm_target");
+            _leftArmUpperBone = FindRigTransform(searchRoot, LeftArmUpperPath, "arm.L_upper");
+            _leftArmLowerBone = FindRigTransform(searchRoot, LeftArmLowerPath, "arm.L_lower");
+            _leftHandBone = FindRigTransform(searchRoot, LeftHandPath, "hand.L");
+            _rightHandBone = FindRigTransform(searchRoot, RightHandPath, "hand.R");
+            bool anchorChildRequired = !string.IsNullOrEmpty(_activeProfile.LeftHandAnchorChildName);
+            _pumpTransform = anchorChildRequired
+                ? FindChildByExactName(propRoot, _activeProfile.LeftHandAnchorChildName)
+                : null;
+
+            _leftHandGunAnchorResolved =
+                searchRoot != null &&
+                _leftArmIkTarget != null &&
+                _rightArmIkTarget != null &&
+                _leftArmUpperBone != null &&
+                _leftArmLowerBone != null &&
+                _leftHandBone != null &&
+                _rightHandBone != null &&
+                (!anchorChildRequired || _pumpTransform != null);
+
+            if (!_leftHandGunAnchorResolved && !_leftHandGunAnchorMissingLogged)
+            {
+                _leftHandGunAnchorMissingLogged = true;
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.FP] left-hand gun anchor disabled for this attach; missing rig piece(s): " +
+                    $"armsRoot={(searchRoot != null)} " +
+                    $"leftTarget={(_leftArmIkTarget != null)} rightTarget={(_rightArmIkTarget != null)} " +
+                    $"leftUpper={(_leftArmUpperBone != null)} leftLower={(_leftArmLowerBone != null)} " +
+                    $"leftHand={(_leftHandBone != null)} rightHand={(_rightHandBone != null)} " +
+                    $"pump={(_pumpTransform != null)}.");
+            }
+
+            return _leftHandGunAnchorResolved;
+        }
+
+        private static Transform ResolveArmsRigSearchRoot(PlayerControllerB player)
+        {
+            if (player == null)
+                return null;
+
+            try
+            {
+                if (player.localArmsTransform != null)
+                    return player.localArmsTransform;
+            }
+            catch { }
+
+            try
+            {
+                if (player.playerModelArmsMetarig != null)
+                    return player.playerModelArmsMetarig;
+            }
+            catch { }
+
+            return null;
+        }
+
+        private static Transform FindRigTransform(Transform root, string relativePath, string fallbackName)
+        {
+            Transform found = FindChildByRelativePath(root, relativePath);
+            if (found != null)
+                return found;
+
+            const string metarigPrefix = "metarig/";
+            if (!string.IsNullOrEmpty(relativePath) && relativePath.StartsWith(metarigPrefix, StringComparison.Ordinal))
+            {
+                found = FindChildByRelativePath(root, relativePath.Substring(metarigPrefix.Length));
+                if (found != null)
+                    return found;
+            }
+
+            const string spinePrefix = "metarig/spine.003/";
+            if (!string.IsNullOrEmpty(relativePath) && relativePath.StartsWith(spinePrefix, StringComparison.Ordinal))
+            {
+                found = FindChildByRelativePath(root, relativePath.Substring(spinePrefix.Length));
+                if (found != null)
+                    return found;
+            }
+
+            return FindChildByExactName(root, fallbackName);
+        }
+
+        private static Transform FindChildByRelativePath(Transform root, string relativePath)
+        {
+            if (root == null || string.IsNullOrWhiteSpace(relativePath))
+                return null;
+
+            string[] segments = relativePath.Split('/');
+            Transform current = root;
+            int segmentIndex = segments.Length > 0 && string.Equals(current.name, segments[0], StringComparison.Ordinal)
+                ? 1
+                : 0;
+
+            for (int i = segmentIndex; i < segments.Length; i++)
+            {
+                string segment = segments[i];
+                if (string.IsNullOrEmpty(segment))
+                    return null;
+
+                current = FindDirectChildByExactName(current, segment);
+                if (current == null)
+                    return null;
+            }
+
+            return current;
+        }
+
+        private static Transform FindDirectChildByExactName(Transform root, string childName)
+        {
+            if (root == null || string.IsNullOrEmpty(childName))
+                return null;
+
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform child = root.GetChild(i);
+                if (child != null && string.Equals(child.name, childName, StringComparison.Ordinal))
+                    return child;
+            }
+
+            return null;
+        }
+
+        private static Transform FindChildByExactName(Transform root, string childName)
+        {
+            if (root == null || string.IsNullOrEmpty(childName))
+                return null;
+
+            if (string.Equals(root.name, childName, StringComparison.Ordinal))
+                return root;
+
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform found = FindChildByExactName(root.GetChild(i), childName);
+                if (found != null)
+                    return found;
+            }
+
+            return null;
+        }
+
+        private static void LogLeftHandGunAnchorDiagnostics(PlayerControllerB player, Vector3 targetWorldPosition, float correctionMagnitude)
+        {
+            if (Time.time < _nextLeftHandGunAnchorDiagTime)
+                return;
+
+            _nextLeftHandGunAnchorDiagTime = Time.time + LeftHandGunAnchorDiagIntervalSeconds;
+
+            Camera camera = null;
+            try { camera = player != null ? player.gameplayCamera : null; } catch { }
+            Transform cameraTransform = camera != null ? camera.transform : null;
+            if (cameraTransform == null || _leftArmUpperBone == null || _leftArmLowerBone == null || _leftHandBone == null || _pumpTransform == null)
+                return;
+
+            Vector3 targetCameraLocal = cameraTransform.InverseTransformPoint(targetWorldPosition);
+            Vector3 solvedWristCameraLocal = cameraTransform.InverseTransformPoint(_leftHandBone.position);
+            Vector3 pumpCameraLocal = cameraTransform.InverseTransformPoint(_pumpTransform.position);
+            float targetDist = Vector3.Distance(_leftArmUpperBone.position, targetWorldPosition);
+            float chainLen = Vector3.Distance(_leftArmUpperBone.position, _leftArmLowerBone.position)
+                + Vector3.Distance(_leftArmLowerBone.position, _leftHandBone.position);
+
+            Plugin.Log?.LogInfo(
+                "[Y4NGZWeapons.FP] lh-diag: " +
+                $"target={WeaponFirstPersonAnimationLogFormat.Vector(targetCameraLocal)} " +
+                $"solvedWrist={WeaponFirstPersonAnimationLogFormat.Vector(solvedWristCameraLocal)} " +
+                $"pump={WeaponFirstPersonAnimationLogFormat.Vector(pumpCameraLocal)} " +
+                $"targetDist={WeaponFirstPersonAnimationLogFormat.Float(targetDist)} " +
+                $"chainLen={WeaponFirstPersonAnimationLogFormat.Float(chainLen)} " +
+                $"corr={WeaponFirstPersonAnimationLogFormat.Float(correctionMagnitude)}");
+        }
+
+        private static void ResetLeftHandGunAnchorState()
+        {
+            _fingerPoseBindings.Clear();
+            _fingerPoseFinal.Clear();
+            _fingerPoseCachedLeftHand = null;
+            _fingerPoseCachedRightHand = null;
+            _leftHandGunAnchorCachedPropRoot = null;
+            _leftArmIkTarget = null;
+            _rightArmIkTarget = null;
+            _leftArmUpperBone = null;
+            _leftArmLowerBone = null;
+            _leftHandBone = null;
+            _rightHandBone = null;
+            _pumpTransform = null;
+            _leftHandGunAnchorResolveAttempted = false;
+            _leftHandGunAnchorResolved = false;
+            _leftHandGunAnchorMissingLogged = false;
+            _leftHandGunAnchorTickFailureLogged = false;
+            _nextLeftHandGunAnchorDiagTime = 0f;
+        }
+
+        private static Transform FindChildByNameSubstring(Transform root, string substring)
+        {
+            if (root == null || string.IsNullOrEmpty(substring))
+                return null;
+
+            if (root.name != null && root.name.IndexOf(substring, StringComparison.OrdinalIgnoreCase) >= 0)
+                return root;
+
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform found = FindChildByNameSubstring(root.GetChild(i), substring);
+                if (found != null)
+                    return found;
+            }
+
+            return null;
+        }
+
+        private static void HideHeldVisuals(IY4NGZFpWeapon weapon)
+        {
+            if (!IsAlive(weapon))
+                return;
+
+            Renderer[] renderers = WeaponVisuals.GetVisualRenderers(weapon.FpGrabbable.gameObject);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (renderer == null)
+                    continue;
+
+                if (!HiddenRendererStates.ContainsKey(renderer))
+                    HiddenRendererStates[renderer] = renderer.enabled;
+
+                renderer.enabled = false;
+            }
+        }
+
+        private static void RestoreHeldVisuals()
+        {
+            GrabbableObject grabbable = IsAlive(_activeWeapon) ? _activeWeapon.FpGrabbable : null;
+            bool keepHidden = grabbable != null && grabbable.isPocketed;
+
+            foreach (KeyValuePair<Renderer, bool> pair in HiddenRendererStates)
+            {
+                if (pair.Key != null)
+                    pair.Key.enabled = keepHidden ? false : pair.Value;
+            }
+
+            HiddenRendererStates.Clear();
+        }
+
+        /// <summary>
+        /// Resolves either weapon generation off the held item: the cloned generation's
+        /// <see cref="Y4NGZWeaponItem"/> marker rides alongside a vanilla <c>ShotgunItem</c>, and the
+        /// native generation IS the <c>GrabbableObject</c>. Both are components on the same
+        /// GameObject, so one <c>GetComponent</c> against the interface covers them.
+        /// </summary>
+        private static bool TryGetWeapon(GrabbableObject grabbable, out IY4NGZFpWeapon weapon)
+        {
+            weapon = grabbable != null ? grabbable.GetComponent<IY4NGZFpWeapon>() : null;
+            return IsAlive(weapon);
+        }
+
+        private static bool IsEnabled()
+        {
+            return Plugin.WeaponsHeavyShotgunFpAnimation == null || Plugin.WeaponsHeavyShotgunFpAnimation.Value;
+        }
+
+        private static bool IsLeftHandGunAnchorEnabled()
+        {
+            return Plugin.WeaponsFpLeftHandGunAnchor == null || Plugin.WeaponsFpLeftHandGunAnchor.Value;
+        }
+
+        private static bool IsLocalPlayer(PlayerControllerB player)
+        {
+            if (player == null)
+                return false;
+
+            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
+                ?? StartOfRound.Instance?.localPlayerController;
+            return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
+        }
+    }
+
+    internal static class WeaponFirstPersonAnimationLogFormat
+    {
+        internal static string Vector(Vector3 vector)
+        {
+            return "(" + Float(vector.x) + "," + Float(vector.y) + "," + Float(vector.z) + ")";
+        }
+
+        internal static string VectorCsv(Vector3 vector)
+        {
+            return Float(vector.x) + "," + Float(vector.y) + "," + Float(vector.z);
+        }
+
+        internal static string Float(float number)
+        {
+            return number.ToString("0.###", System.Globalization.CultureInfo.InvariantCulture);
+        }
+    }
+}
