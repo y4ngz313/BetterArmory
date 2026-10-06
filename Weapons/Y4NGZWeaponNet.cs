@@ -35,26 +35,36 @@ namespace Y4NGZUpgrades.Weapons
         // the name: a v1 client reading a v2 payload would take the spread float as part of the
         // direction vector and trace a shot into the floor. A mismatched name resolves no handler,
         // which is a clean failure instead.
-        private const string ShotMessage = "Y4NGZ_Weapon_Shot_v2";
+        // v3 adds the shooter's Late Game Upgrades modifiers (#443): range and damage multipliers
+        // and a flag byte. A v2 client would read them as the next message's bytes, so the name
+        // bump is mandatory; mixed Better Armory versions in one lobby drop each other's shots.
+        private const string ShotMessage = "Y4NGZ_Weapon_Shot_v3";
         // v2 carries the authoritative flag (see PublishState). A v1 client reading a v2 payload
         // would run off the end of the buffer, so the name bump is mandatory, not cosmetic.
         private const string StateMessage = "Y4NGZ_Weapon_State_v2";
-        private const string ReloadMessage = "Y4NGZ_Weapon_Reload_v1";
+        // v2 adds Sleight of Hand's reload duration scale (#443); same reasoning as the shot.
+        private const string ReloadMessage = "Y4NGZ_Weapon_Reload_v2";
 
-        private const int ShotPayloadBytes = sizeof(ulong) + sizeof(uint) + sizeof(float) * 7;
+        private const int ShotPayloadBytes = sizeof(ulong) + sizeof(uint) + sizeof(float) * 9 + sizeof(byte);
         private const int StatePayloadBytes = sizeof(ulong) + sizeof(int) + sizeof(byte) * 3;
-        private const int ReloadPayloadBytes = sizeof(ulong) + sizeof(byte) + sizeof(int);
+        private const int ReloadPayloadBytes = sizeof(ulong) + sizeof(byte) + sizeof(int) + sizeof(float);
 
-        private static bool _handlersRegistered;
+        /// <summary>
+        /// The messaging manager the handlers are bound to (#475 M3). Netcode builds a new
+        /// <see cref="CustomMessagingManager"/> on every StartHost/StartClient while the
+        /// NetworkManager itself survives, so a plain "registered" flag could stay set across a
+        /// session whose handlers hang off the dead object — the flamethrower's #390 failure.
+        /// Compared by identity, as <c>FlamethrowerStreamDriver.RegisterNetworkHandlers</c> does.
+        /// </summary>
+        private static CustomMessagingManager _registeredMessaging;
+
+        private static float _nextSenderRejectionLog;
 
         /// <summary>Idempotent. Safe to call from any hook; no-ops until a NetworkManager exists.</summary>
         internal static void RegisterHandlers()
         {
-            if (_handlersRegistered)
-                return;
-
             CustomMessagingManager messaging = NetworkManager.Singleton?.CustomMessagingManager;
-            if (messaging == null)
+            if (messaging == null || messaging == _registeredMessaging)
                 return;
 
             try
@@ -62,8 +72,11 @@ namespace Y4NGZUpgrades.Weapons
                 messaging.RegisterNamedMessageHandler(ShotMessage, OnShotMessage);
                 messaging.RegisterNamedMessageHandler(StateMessage, OnStateMessage);
                 messaging.RegisterNamedMessageHandler(ReloadMessage, OnReloadMessage);
-                _handlersRegistered = true;
-                Plugin.Log?.LogInfo("[Y4NGZNative] Weapon named-message handlers registered.");
+                bool rebound = _registeredMessaging != null;
+                _registeredMessaging = messaging;
+                Plugin.Log?.LogInfo(rebound
+                    ? "[Y4NGZNative] Weapon named-message handlers re-registered on a new session's messaging manager."
+                    : "[Y4NGZNative] Weapon named-message handlers registered.");
             }
             catch (Exception e)
             {
@@ -71,11 +84,50 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        /// <summary>Called on disconnect. The next session re-registers against a fresh
-        /// NetworkManager; leaving the flag set would skip that and silently drop every message.</summary>
+        /// <summary>Called on disconnect. Forgets the bound messaging manager so the next session
+        /// re-registers against whatever Netcode builds next; the identity guard would catch a
+        /// replaced manager on its own, and the reset keeps a reused one from reading as bound.</summary>
         internal static void Reset()
         {
-            _handlersRegistered = false;
+            _registeredMessaging = null;
+        }
+
+        /// <summary>
+        /// Server-side sender authority (#475 H3). A client may speak only for a weapon it owns:
+        /// every publisher of these three messages is gated on the weapon's Netcode ownership
+        /// (<c>IsOwner</c> in <see cref="Y4NGZWeaponBase"/>), and vanilla's grab moves that ownership
+        /// to the grabber, so the server holds the same fact the sender acted on. Before this any
+        /// client could fire, reload or restate the magazine of any weapon id, and the server both
+        /// applied it and relayed it to everyone.
+        ///
+        /// Ownership, not the holder: it survives the drop, so the last holder's closing publishes
+        /// (a reload cancelled by <c>DiscardItem</c>) still land, and it moves only when someone
+        /// else grabs, which is exactly when the old owner's word should stop counting.
+        ///
+        /// Clients hear only the server, and the server's own loopback is its own authority —
+        /// that includes its authoritative grab-time state for a weapon a client now owns.
+        /// </summary>
+        private static bool ServerRejectsSender(
+            NetworkManager manager, ulong senderClientId, ulong weaponNetworkObjectId, string message)
+        {
+            if (manager == null || !manager.IsServer || senderClientId == manager.LocalClientId)
+                return false;
+
+            NetworkObject networkObject = null;
+            if (manager.SpawnManager != null)
+                manager.SpawnManager.SpawnedObjects.TryGetValue(weaponNetworkObjectId, out networkObject);
+            if (networkObject != null && networkObject.OwnerClientId == senderClientId)
+                return false;
+
+            if (Time.unscaledTime >= _nextSenderRejectionLog)
+            {
+                _nextSenderRejectionLog = Time.unscaledTime + 2f;
+                Plugin.Log?.LogMessage(
+                    $"[ArmoryOwnership] rejected {message} sender={senderClientId} weapon={weaponNetworkObjectId} " +
+                    $"owner={(networkObject != null ? networkObject.OwnerClientId.ToString() : "none")}");
+            }
+
+            return true;
         }
 
         // -----------------------------------------------------------------------------------------
@@ -93,10 +145,14 @@ namespace Y4NGZUpgrades.Weapons
         /// sides must agree. The seed can be rebuilt from ids, but the cone cannot — it depends on
         /// the shooter's movement, stance and live recoil (#113), none of which a remote client can
         /// observe. So the seed is derived and the cone is carried.
+        ///
+        /// <paramref name="lgu"/> travels for the same reason as the cone (#443): only the
+        /// shooter's client knows its Late Game Upgrades rank, and the host needs it to apply
+        /// damage while every client needs the range to trace the same shot.
         /// </summary>
         internal static void PublishShot(
             ulong weaponNetworkObjectId, uint shotId, Vector3 origin, Vector3 forward,
-            float spreadDegrees)
+            float spreadDegrees, LguShotModifiers lgu)
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager?.CustomMessagingManager;
@@ -115,6 +171,9 @@ namespace Y4NGZUpgrades.Weapons
                 writer.WriteValueSafe(forward.y);
                 writer.WriteValueSafe(forward.z);
                 writer.WriteValueSafe(spreadDegrees);
+                writer.WriteValueSafe(lgu.RangeMultiplier);
+                writer.WriteValueSafe(lgu.DamageMultiplier);
+                writer.WriteValueSafe(lgu.Flags);
                 // Only the server may broadcast; a client owner hands the shot to the server and the
                 // server relays it (including back to nobody in particular — the sender filters
                 // itself out on receipt by shot id).
@@ -143,11 +202,25 @@ namespace Y4NGZUpgrades.Weapons
                 reader.ReadValueSafe(out float fy);
                 reader.ReadValueSafe(out float fz);
                 reader.ReadValueSafe(out float spreadDegrees);
+                reader.ReadValueSafe(out float rangeMultiplier);
+                reader.ReadValueSafe(out float damageMultiplier);
+                reader.ReadValueSafe(out byte lguFlags);
+
+                NetworkManager manager = NetworkManager.Singleton;
+                if (ServerRejectsSender(manager, senderClientId, weaponNetworkObjectId, "shot"))
+                    return;
 
                 var origin = new Vector3(ox, oy, oz);
                 var forward = new Vector3(fx, fy, fz);
+                // Clamped on receipt, before relay, so no machine ever acts on an out-of-range
+                // value whatever the sender wrote.
+                LguShotModifiers lgu = new LguShotModifiers
+                {
+                    RangeMultiplier = rangeMultiplier,
+                    DamageMultiplier = damageMultiplier,
+                    Flags = lguFlags,
+                }.Sanitized();
 
-                NetworkManager manager = NetworkManager.Singleton;
                 if (manager != null && manager.IsServer && senderClientId != manager.LocalClientId)
                 {
                     // A client owner's shot reached the server. Relay it to everyone else, then fall
@@ -163,12 +236,15 @@ namespace Y4NGZUpgrades.Weapons
                         writer.WriteValueSafe(fy);
                         writer.WriteValueSafe(fz);
                         writer.WriteValueSafe(spreadDegrees);
+                        writer.WriteValueSafe(lgu.RangeMultiplier);
+                        writer.WriteValueSafe(lgu.DamageMultiplier);
+                        writer.WriteValueSafe(lgu.Flags);
                     }, excludeClientId: senderClientId);
                 }
 
                 Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (weapon != null)
-                    weapon.OnRemoteShot(shotId, origin, forward, spreadDegrees);
+                    weapon.OnRemoteShot(shotId, origin, forward, spreadDegrees, lgu);
             }
             catch (Exception e)
             {
@@ -244,6 +320,9 @@ namespace Y4NGZUpgrades.Weapons
                 reader.ReadValueSafe(out byte authoritative);
 
                 NetworkManager manager = NetworkManager.Singleton;
+                if (ServerRejectsSender(manager, senderClientId, weaponNetworkObjectId, "state"))
+                    return;
+
                 if (manager != null && manager.IsServer && senderClientId != manager.LocalClientId)
                 {
                     // A client can never legitimately send an authoritative state; strip the bit on
@@ -288,8 +367,11 @@ namespace Y4NGZUpgrades.Weapons
         // -----------------------------------------------------------------------------------------
 
         /// <summary>Reload start/finish, so remote clients play the animation and audio in step.
-        /// <paramref name="magazineAfter"/> is meaningful only on the finish message.</summary>
-        internal static void PublishReload(ulong weaponNetworkObjectId, bool starting, int magazineAfter)
+        /// <paramref name="magazineAfter"/> is meaningful only on the finish message.
+        /// <paramref name="durationScale"/> is the owner's Sleight of Hand scale (#443), fixed for
+        /// the whole reload, so remote audio and animation run on the owner's timing.</summary>
+        internal static void PublishReload(
+            ulong weaponNetworkObjectId, bool starting, int magazineAfter, float durationScale)
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager?.CustomMessagingManager;
@@ -302,6 +384,7 @@ namespace Y4NGZUpgrades.Weapons
                 writer.WriteValueSafe(weaponNetworkObjectId);
                 writer.WriteValueSafe((byte)(starting ? 1 : 0));
                 writer.WriteValueSafe(magazineAfter);
+                writer.WriteValueSafe(durationScale);
                 Send(messaging, manager, ReloadMessage, writer);
             }
             catch (Exception e)
@@ -321,8 +404,13 @@ namespace Y4NGZUpgrades.Weapons
                 reader.ReadValueSafe(out ulong weaponNetworkObjectId);
                 reader.ReadValueSafe(out byte starting);
                 reader.ReadValueSafe(out int magazineAfter);
+                reader.ReadValueSafe(out float durationScale);
+                durationScale = LguFirearmMath.SanitizeDurationScale(durationScale);
 
                 NetworkManager manager = NetworkManager.Singleton;
+                if (ServerRejectsSender(manager, senderClientId, weaponNetworkObjectId, "reload"))
+                    return;
+
                 if (manager != null && manager.IsServer && senderClientId != manager.LocalClientId)
                 {
                     Relay(manager, ReloadMessage, ReloadPayloadBytes, writer =>
@@ -330,12 +418,13 @@ namespace Y4NGZUpgrades.Weapons
                         writer.WriteValueSafe(weaponNetworkObjectId);
                         writer.WriteValueSafe(starting);
                         writer.WriteValueSafe(magazineAfter);
+                        writer.WriteValueSafe(durationScale);
                     }, excludeClientId: senderClientId);
                 }
 
                 Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (weapon != null)
-                    weapon.OnRemoteReload(starting != 0, magazineAfter);
+                    weapon.OnRemoteReload(starting != 0, magazineAfter, durationScale);
             }
             catch (Exception e)
             {

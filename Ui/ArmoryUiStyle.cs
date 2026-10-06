@@ -5,23 +5,22 @@ using UnityEngine;
 namespace BetterArmory.Ui
 {
     /// <summary>
-    /// Better Armory's stand-in for <c>Y4NGZCompany.Experience.UITheme</c> (#266).
+    /// Better Armory's optional bridge to Y4NGZUI's shared theme/visibility/motion surfaces.
     ///
-    /// The weapon HUD and the weapon crosshair used to read Company's theme and gameplay-UI
-    /// visibility directly. This assembly deliberately holds NO compile-time reference to
-    /// Y4NGZCompany, so the values arrive one of two ways:
+    /// This assembly deliberately holds no compile-time reference to Y4NGZUI or Y4NGZCompany, so
+    /// the values arrive one of two ways:
     ///
     /// <list type="number">
     /// <item>Hardcoded defaults that reproduce the shipped look exactly — the Orange preset that
     /// has been the out-of-the-box palette since UI theming shipped.</item>
-    /// <item>A cached, name-only reflection read of the live Company types when that plugin is
-    /// installed, so a player who picked Blue or Green still gets a matching ammo counter and the
-    /// HUD still hides itself when Company hides the gameplay UI.</item>
+    /// <item>A cached, name-only reflection read of Y4NGZUI when installed, then the legacy
+    /// Contracted facade, so a selected Blue or Green theme still reaches the ammo counter and the
+    /// HUD follows the shared gameplay visibility gate.</item>
     /// </list>
     ///
     /// Theme and visibility are polled by their consumers on their own tick, which is what they
     /// already did in-process. HUD parallax is the one value that must be pushed, so
-    /// <see cref="SubscribeHudMotion"/> binds Company's event by name and fans it out (#267).
+    /// <see cref="SubscribeHudMotion"/> binds the shared event by name and fans it out (#267).
     /// </summary>
     internal static class ArmoryUiStyle
     {
@@ -31,9 +30,21 @@ namespace BetterArmory.Ui
         /// </summary>
         private static readonly Color FallbackAccent = new Color(1f, 0.4266f, 0.06f, 1f);
 
-        private const string UiThemeTypeName = "Y4NGZCompany.Experience.UITheme.UiTheme";
-        private const string VisibilityTypeName = "Y4NGZCompany.Experience.UITheme.GameplayUiVisibility";
-        private const string HudMotionTypeName = "Y4NGZCompany.Experience.UITheme.GameplayHudMotion";
+        private static readonly string[] UiThemeTypeNames =
+        {
+            "Y4NGZUI.UiTheme",
+            "Y4NGZCompany.Experience.UITheme.UiTheme",
+        };
+        private static readonly string[] VisibilityTypeNames =
+        {
+            "Y4NGZUI.GameplayUiVisibility",
+            "Y4NGZCompany.Experience.UITheme.GameplayUiVisibility",
+        };
+        private static readonly string[] HudMotionTypeNames =
+        {
+            "Y4NGZUI.GameplayHudMotion",
+            "Y4NGZCompany.Experience.UITheme.GameplayHudMotion",
+        };
 
         private static bool _resolved;
         private static PropertyInfo _accentProperty;
@@ -55,7 +66,7 @@ namespace BetterArmory.Ui
             }
         }
 
-        /// <summary>Panel rule colour. Company derives it as the accent at 0.6 alpha.</summary>
+        /// <summary>Panel rule colour. The shared palette derives it as the accent at 0.6 alpha.</summary>
         internal static Color BorderColor
         {
             get
@@ -67,8 +78,8 @@ namespace BetterArmory.Ui
         }
 
         /// <summary>
-        /// Whether the gameplay HUD should be presenting at all. Defaults to true when Company is
-        /// absent, which is the same answer the vanilla HUD gives.
+        /// Whether the gameplay HUD should be presenting at all. Defaults to true when neither
+        /// shared surface is installed, which is the same answer the vanilla HUD gives.
         /// </summary>
         internal static bool GameplayUiVisible
         {
@@ -95,13 +106,13 @@ namespace BetterArmory.Ui
         private static bool _motionSubscribed;
 
         /// <summary>
-        /// Subscribes <paramref name="listener"/> to Company's HUD parallax (#267). Company owns the
-        /// sampling and pushes an offset to its subscribers; this binds that event by name once and
-        /// fans it out, so a HUD element here parallaxes with the rest of the gameplay HUD instead
-        /// of sitting still while everything around it moves.
+        /// Subscribes <paramref name="listener"/> to Y4NGZUI's HUD parallax (#267), using the
+        /// legacy facade only as a fallback. The shared owner samples and pushes an offset; this
+        /// binds that event by name once and fans it out, so a HUD element here parallaxes with the
+        /// rest of the gameplay HUD instead of sitting still while everything around it moves.
         ///
-        /// Called from the consumer's own build path rather than at plugin load: Company's type may
-        /// not exist yet at load, and a HUD that never builds should not subscribe at all. Safe to
+        /// Called from the consumer's own build path rather than at plugin load: the shared type may
+        /// not exist, and a HUD that never builds should not subscribe at all. Safe to
         /// call repeatedly — the reflective hook is installed once.
         /// </summary>
         internal static void SubscribeHudMotion(Action<Vector2> listener)
@@ -122,7 +133,7 @@ namespace BetterArmory.Ui
 
             try
             {
-                Type motion = FindType(HudMotionTypeName);
+                Type motion = FindFirstType(HudMotionTypeNames);
                 EventInfo sampled = motion?.GetEvent(
                     "MotionSampled", BindingFlags.Public | BindingFlags.Static);
                 if (sampled == null)
@@ -161,13 +172,25 @@ namespace BetterArmory.Ui
                 return;
             _resolved = true;
 
-            Type uiTheme = FindType(UiThemeTypeName);
+            Type uiTheme = FindFirstType(UiThemeTypeNames);
             if (uiTheme != null)
                 _accentProperty = uiTheme.GetProperty("Accent", BindingFlags.Public | BindingFlags.Static);
 
-            Type visibility = FindType(VisibilityTypeName);
+            Type visibility = FindFirstType(VisibilityTypeNames);
             if (visibility != null)
                 _visibilityProperty = visibility.GetProperty("IsVisible", BindingFlags.Public | BindingFlags.Static);
+        }
+
+        private static Type FindFirstType(string[] fullNames)
+        {
+            for (int i = 0; i < fullNames.Length; i++)
+            {
+                Type type = FindType(fullNames[i]);
+                if (type != null)
+                    return type;
+            }
+
+            return null;
         }
 
         private static Type FindType(string fullName)

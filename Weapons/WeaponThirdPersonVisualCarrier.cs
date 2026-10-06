@@ -66,6 +66,11 @@ namespace Y4NGZUpgrades.Weapons
         private bool _calibrated;
         private bool _released;
 
+        /// <summary>True once the model-to-hand pose has been cached from the Hold frame. The rest
+        /// pose (#474) waits on this: lowering the body before calibration would cache the lowered
+        /// frame as the grip.</summary>
+        internal bool IsCalibrated => _bound && !_released && _calibrated;
+
         internal static WeaponThirdPersonVisualCarrier Attach(
             GrabbableObject weapon,
             PlayerControllerB player,
@@ -302,7 +307,7 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 targetUp = SafeProjectedUp(_player.transform.up, targetForward, _leftHand.up);
             Quaternion modelBasis = Quaternion.LookRotation(modelForward, modelUp);
             Quaternion targetBasis = Quaternion.LookRotation(targetForward, targetUp);
-            Quaternion visualRotation = targetBasis * Quaternion.Inverse(modelBasis);
+            Quaternion solvedRotation = targetBasis * Quaternion.Inverse(modelBasis);
 
             // A span-derived scale is only meaningful on a baseline long enough to survive palm-seat
             // error. A stacked pistol grip is not, so those weapons declare their authored size and
@@ -328,8 +333,22 @@ namespace Y4NGZUpgrades.Weapons
             _visualRoot.localScale = preserveMountedLocalScale
                 ? _originalLocalScale
                 : Vector3.one * scale;
-            Vector3 visualPosition = dominantSeat -
-                visualRotation * (_landmarks.DominantGripPosition * scale);
+
+            // What the solve alone leaves at the support seat. The grip lines are aligned, so this
+            // vector always lies along the model's grip line; in the landmark frame it is exactly
+            // the ThirdPersonOffsetPosition that would move it onto the support hand.
+            Vector3 solvedSupport = dominantSeat + solvedRotation *
+                ((_landmarks.SupportGripPosition - _landmarks.DominantGripPosition) * scale);
+            Vector3 solveResidualInLandmarkFrame =
+                Quaternion.Inverse(solvedRotation) * (supportSeat - solvedSupport) / scale;
+
+            // The per-weapon post-solve offset (#474): rotate about the dominant grip, then
+            // translate in the landmark frame. Applied before the pose is cached below, so it rides
+            // the carrier hand like the solve itself. Zero on every row that declares none.
+            Quaternion visualRotation =
+                solvedRotation * Quaternion.Euler(_landmarks.ThirdPersonOffsetEuler);
+            Vector3 visualPosition = dominantSeat + visualRotation *
+                ((_landmarks.ThirdPersonOffsetPosition - _landmarks.DominantGripPosition) * scale);
             _visualRoot.SetPositionAndRotation(visualPosition, visualRotation);
 
             _carrierAnchorPosition = _carrierHand.InverseTransformPoint(_visualRoot.position);
@@ -340,8 +359,12 @@ namespace Y4NGZUpgrades.Weapons
 
             // supportResidual is the number worth watching. The solve pins the dominant seat
             // exactly and aligns the grip axis, so the support seat is reached for free — UNLESS
-            // the scale clamp bites, and then the rifle is quietly the wrong length with both
-            // hands no longer on it. A residual that is not ~0 is the clamp talking.
+            // the scale clamp bites or a fixed scale disagrees with the hand span, and then the
+            // weapon is quietly the wrong length with both hands no longer on it. A residual that
+            // is not ~0 is the scale talking. solveSupportResidual is the same number before the
+            // per-weapon offset; dominantResidual is what the offset moved onto the dominant seat
+            // (0 when no offset is declared). A rigid offset trades one for the other and cannot
+            // make their sum smaller than solveSupportResidual.
             //
             // Nothing here measures whether the ROLL is right: targetUp comes from
             // player.transform.up, which is not authored data, and the rifle's own up is aligned
@@ -354,6 +377,9 @@ namespace Y4NGZUpgrades.Weapons
             float supportResidual = Vector3.Distance(
                 visualPosition + visualRotation * (_landmarks.SupportGripPosition * scale),
                 supportSeat);
+            float dominantResidual = Vector3.Distance(
+                visualPosition + visualRotation * (_landmarks.DominantGripPosition * scale),
+                dominantSeat);
             Plugin.Log?.LogMessage(
                 $"[Y4NGZWeapons.TP] {_landmarks.ConfigId} world visual calibrated to authored " +
                 $"grips: handSpan={targetSeparation:F3}m modelSpan={modelSeparation:F3}m " +
@@ -361,6 +387,11 @@ namespace Y4NGZUpgrades.Weapons
                 $"scale={scale:F3} rawScale={targetSeparation / modelSeparation:F3} " +
                 $"fixedScale={_landmarks.UsesFixedVisualScale} " +
                 $"supportResidual={supportResidual:F4}m " +
+                $"dominantResidual={dominantResidual:F4}m " +
+                $"solveSupportResidual={Vector3.Distance(solvedSupport, supportSeat):F4}m " +
+                $"solveResidualLandmark={solveResidualInLandmarkFrame.ToString("F6")} " +
+                $"offset={_landmarks.ThirdPersonOffsetPosition.ToString("F6")} " +
+                $"offsetEuler={_landmarks.ThirdPersonOffsetEuler.ToString("F1")} " +
                 $"rot={visualRotation.eulerAngles.ToString("F1")} " +
                 $"carrier={(_landmarks.DominantHandCarries ? "hand.R" : "hand.L")}.");
             return true;

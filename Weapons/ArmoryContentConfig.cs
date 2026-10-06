@@ -40,8 +40,7 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Flame thrower only (#286): the stream driver resolves its own damage on its own
         /// tick and never enters the shared ballistics path, so it gets its own two keys instead of
         /// the near/far curves. Null on every other weapon.</summary>
-        internal ConfigEntry<int> FlameEnemyDamagePerTick;
-        internal ConfigEntry<float> FlameDamageTickSeconds;
+        internal ConfigEntry<float> FlameEnemyDamagePerSecond;
     }
 
     /// <summary>Per-ammo-family settings, one section per <see cref="WeaponAmmoType"/>.</summary>
@@ -106,9 +105,8 @@ namespace Y4NGZUpgrades.Weapons
         internal static ConfigEntry<float> ShopPriceMultiplier { get; private set; }
 
         // -----------------------------------------------------------------------------------------
-        // Family identity. The section name and the shop defaults are authored here rather than on
-        // AmmoPickupConfig so a family keeps one name in the config file even if its pickup item is
-        // renamed (the ".357" saga: the pickup is "Small Caliber Rounds", the old key never was).
+        // Family display names and shop defaults. AmmoSection preserves legacy config identity
+        // separately when a player-facing family name changes.
         // -----------------------------------------------------------------------------------------
 
         internal static string FamilyName(WeaponAmmoType type)
@@ -117,7 +115,7 @@ namespace Y4NGZUpgrades.Weapons
             {
                 case WeaponAmmoType.ShotgunShells: return "Shotgun Shells";
                 case WeaponAmmoType.SmallCaliberRounds: return "Small Caliber Rounds";
-                case WeaponAmmoType.HeavyCaliberRounds: return "Heavy Caliber Rounds";
+                case WeaponAmmoType.HeavyCaliberRounds: return "Rifle Rounds";
                 case WeaponAmmoType.Fuel: return "Fuel";
                 case WeaponAmmoType.Grenades: return "Grenades";
                 default: return type.ToString();
@@ -144,7 +142,9 @@ namespace Y4NGZUpgrades.Weapons
 
         internal static string WeaponSection(WeaponConfig config) => "Weapon: " + config.DisplayName;
 
-        internal static string AmmoSection(WeaponAmmoType type) => "Ammo: " + FamilyName(type);
+        // Keep existing BepInEx values bound after the Rifle Rounds display rename (#493).
+        internal static string AmmoSection(WeaponAmmoType type) =>
+            type == WeaponAmmoType.HeavyCaliberRounds ? "Ammo: Heavy Caliber Rounds" : "Ammo: " + FamilyName(type);
 
         // -----------------------------------------------------------------------------------------
         // Binding
@@ -284,23 +284,23 @@ namespace Y4NGZUpgrades.Weapons
 
             // The flame thrower is not native, so the block above does not reach it - and its damage
             // would not fit those keys anyway (#286). It resolves a truncated cone on a repeating
-            // server-side tick in FlamethrowerStreamDriver rather than tracing pellets, so what it
-            // exposes is "how much per tick" and "how often", not a near/far falloff.
+            // server-side sweep in FlamethrowerStreamDriver rather than tracing pellets, so what it
+            // exposes is a RATE (#401), not a near/far falloff. The former "Enemy Damage Per Tick" /
+            // "Damage Tick Interval Seconds" pair is retired (ArmoryConfigMigration.RetiredKeys)
+            // rather than renamed, because a carried-over 1 / 1 would silently keep the old ~2 per
+            // second on every profile that had ever launched.
             if (weapon.Id == WeaponCatalog.FlameThrowerId)
             {
-                settings.FlameEnemyDamagePerTick = config.Bind(section, "Enemy Damage Per Tick",
-                    FlamethrowerStreamDriver.DefaultDirectDamage,
-                    "Direct damage dealt to CREATURES caught in the stream on each damage tick. On " +
-                    "Lethal Company's enemy scale, where most creatures have between 1 and 10 hit " +
-                    "points and a shovel hits for 1. This is on TOP of the burning effect the stream " +
-                    "applies, which ticks for 1 on its own - so the shipped 1 per second here is " +
-                    "about 2 health per second in total. HOST-AUTHORITATIVE: the stream is resolved " +
-                    "on the server.");
-                settings.FlameDamageTickSeconds = config.Bind(section, "Damage Tick Interval Seconds",
-                    FlamethrowerStreamDriver.DefaultDamageInterval,
-                    "Seconds between damage ticks while a creature is held in the stream. Lower is " +
-                    "faster and therefore more damage per second; 1.0 is the shipped value. Clamped " +
-                    "to between 0.1 and 10. HOST-AUTHORITATIVE, same as 'Enemy Damage Per Tick'.");
+                settings.FlameEnemyDamagePerSecond = config.Bind(section, "Enemy Damage Per Second",
+                    FlamethrowerStreamDriver.DefaultDamagePerSecond,
+                    "Damage per second the flame thrower deals to a CREATURE it is touching, on " +
+                    "Lethal Company's enemy scale (a shovel hits for 1; most creatures have between " +
+                    "1 and 10 hit points). The stream and its lingering ground fire share this ONE " +
+                    "rate - a creature standing in both still takes it once, not twice - and the " +
+                    "burning effect set on a creature is visual only. Applied as 1 force every " +
+                    "(1 / rate) seconds: the shipped 0.5 is 1 every 2 s, so a 5 hit-point creature " +
+                    "dies after about 8 s in the flame. Rates under 0.1 clamp to 0.1; 0 disables " +
+                    "enemy damage. HOST-AUTHORITATIVE: the stream is resolved on the server.");
             }
 
             Weapons[weapon.Id] = settings;
@@ -394,10 +394,8 @@ namespace Y4NGZUpgrades.Weapons
                         weapon.PlayerDamageClose = Mathf.Max(0, s.PlayerDamageNear.Value);
                     if (s.PlayerDamageFar != null)
                         weapon.PlayerDamageFar = Mathf.Max(0, s.PlayerDamageFar.Value);
-                    if (s.FlameEnemyDamagePerTick != null)
-                        FlamethrowerStreamDriver.DirectDamage = Mathf.Max(0, s.FlameEnemyDamagePerTick.Value);
-                    if (s.FlameDamageTickSeconds != null)
-                        FlamethrowerStreamDriver.DamageInterval = Mathf.Clamp(s.FlameDamageTickSeconds.Value, 0.1f, 10f);
+                    if (s.FlameEnemyDamagePerSecond != null)
+                        FlamethrowerStreamDriver.SetDamagePerSecond(s.FlameEnemyDamagePerSecond.Value);
                     if (s.MagazineSize != null)
                         weapon.MagazineSize = Mathf.Max(1, s.MagazineSize.Value);
                     if (s.Weight != null)

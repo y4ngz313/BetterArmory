@@ -32,7 +32,7 @@ namespace Y4NGZUpgrades.Weapons
             (WeaponAmmoType.ShotgunShells, "SHOTGUN SHELLS"),
             (WeaponAmmoType.Fuel, "FLAMETHROWER PROPELLANT"),
             (WeaponAmmoType.SmallCaliberRounds, "SMALL CALIBER ROUNDS"),
-            (WeaponAmmoType.HeavyCaliberRounds, "HEAVY CALIBER ROUNDS"),
+            (WeaponAmmoType.HeavyCaliberRounds, "RIFLE ROUNDS"),
         };
 
         private static readonly string[] NoIds = new string[0];

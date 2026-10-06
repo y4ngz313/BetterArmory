@@ -8,7 +8,7 @@ namespace Y4NGZUpgrades.Weapons
     /// <summary>
     /// One resolved impact. Carried out of the hit pass so that decals, impact bursts and debris
     /// (gate 4) can be driven from a single trace instead of each system re-tracing the same shot —
-    /// the "one shared hit-resolution pass" rule in <c>WORKFLOW_Y4NGZ_WEAPONS.md</c>.
+    /// the "one shared hit-resolution pass" rule in <c>docs/weapons/README.md</c>.
     /// </summary>
     internal struct WeaponHit
     {
@@ -105,6 +105,11 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private static readonly List<EnemyAI> HitEnemiesThisPellet = new List<EnemyAI>(8);
 
+        /// <summary>Ghost Girls this shot has already put down with Silver Bullets (#443). Shot-scoped:
+        /// a Heavy Shotgun's ten pellets reach the same girl in the same frame, before her
+        /// colliders are gone, and she must be killed once, not once per pellet.</summary>
+        private static readonly List<EnemyAI> SilverKillsThisShot = new List<EnemyAI>(2);
+
         /// <summary>
         /// Resolve one shot on this client. Returns one impact per pellet for cosmetic consumers —
         /// a surface hit, or an enemy hit flagged with <see cref="WeaponHit.HitEnemy"/> when the
@@ -117,6 +122,14 @@ namespace Y4NGZUpgrades.Weapons
         /// different pattern than the shooter's — which with server-authoritative damage shows up as
         /// a hit marker with no damage. Same reasoning as the shot seed: agreement comes from
         /// carrying the value, never from re-deriving it.
+        ///
+        /// <paramref name="lgu"/> is the shooter's Late Game Upgrades modifiers (#443), carried
+        /// for the same reason. Long Barrel scales the world ray, the enemy reach and the damage
+        /// falloff on every client so cosmetics and host damage agree; friendly fire keeps the
+        /// authored range, as LGU leaves the vanilla shotgun's player damage alone. Every
+        /// damage-side effect — Hollow Point, Silver Bullets, and Long Barrel's reach and falloff —
+        /// also needs the host's own switches; a host that refuses Long Barrel resolves enemy damage
+        /// over the authored range while the shot still looks longer.
         /// </summary>
         internal static List<WeaponHit> ResolveShot(
             Y4NGZWeaponBase weapon,
@@ -125,15 +138,18 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 forward,
             uint seed,
             float effectiveSpreadDegrees,
-            PlayerControllerB firedBy)
+            PlayerControllerB firedBy,
+            LguShotModifiers lgu)
         {
             HitsThisShot.Clear();
+            SilverKillsThisShot.Clear();
 
             if (config == null)
                 return HitsThisShot;
 
             int pellets = Mathf.Max(1, config.PelletCount);
-            float range = Mathf.Max(1f, config.MaxRangeMeters);
+            float authoredRange = Mathf.Max(1f, config.MaxRangeMeters);
+            float range = LguFirearmMath.ScaleRange(authoredRange, lgu.RangeMultiplier);
             int worldMask = WorldMask;
 
             // Enemy damage is server business — a client that applied it locally would either
@@ -141,6 +157,22 @@ namespace Y4NGZUpgrades.Weapons
             // drives cosmetics that belong everywhere; only hittable.Hit is gated (#116).
             bool applyEnemyDamage =
                 NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer;
+
+            // The host's veto (#443): its own switches decide whether any shooter's extra damage,
+            // extra damage range and Ghost Girl kills land. Read once per shot, and only where damage
+            // applies. enemyRange bounds the enemy reach and the falloff; the world ray keeps the
+            // carried range so every client draws the same shot.
+            float damageMultiplier = 1f;
+            bool silverBullets = false;
+            float enemyRange = range;
+            if (applyEnemyDamage)
+            {
+                if (lgu.DamageMultiplier != 1f && BetterArmory.LguFirearmBridge.HostAppliesHollowPoint)
+                    damageMultiplier = lgu.DamageMultiplier;
+                if (lgu.RangeMultiplier != 1f && !BetterArmory.LguFirearmBridge.HostAppliesLongBarrel)
+                    enemyRange = authoredRange;
+                silverBullets = lgu.SilverBullets && BetterArmory.LguFirearmBridge.HostAppliesSilverBullets();
+            }
 
             // Diagnostic-only (#111). Collapsing the cone puts every pellet on the aim axis, which
             // turns the probe's pass criteria into geometric identities instead of statistics — the
@@ -176,13 +208,15 @@ namespace Y4NGZUpgrades.Weapons
                 }
 
                 // How far this pellet actually got. Enemy resolution is bounded by it, so nothing
-                // takes damage through the wall the round stopped at (#116).
-                float reach = hitWorld ? hit.distance : range;
+                // takes damage through the wall the round stopped at (#116). Never beyond
+                // enemyRange, which is the full range unless the host refused Long Barrel.
+                float reach = Mathf.Min(hitWorld ? hit.distance : range, enemyRange);
 
                 EnemyPelletHit enemy = LegacyEnemySpherecast
                     ? default(EnemyPelletHit)
                     : ResolvePelletEnemies(
-                        weapon, config, origin, direction, reach, applyEnemyDamage, firedBy);
+                        weapon, config, origin, direction, reach, applyEnemyDamage, firedBy,
+                        enemyRange, damageMultiplier, silverBullets, seed, i);
 
                 // An enemy nearer than the wall means the pellet stopped in the enemy, so the
                 // surface impact never happens: WeaponImpactEffects suppresses its concrete burst
@@ -233,7 +267,8 @@ namespace Y4NGZUpgrades.Weapons
             ResolveLocalPlayerDamage(config, origin, forward, firedBy);
 
             if (LegacyEnemySpherecast && applyEnemyDamage)
-                ResolveEnemyDamageLegacy(weapon, config, origin, forward, range, firedBy);
+                ResolveEnemyDamageLegacy(
+                    weapon, config, origin, forward, enemyRange, firedBy, damageMultiplier, silverBullets, seed);
 
             return HitsThisShot;
         }
@@ -315,14 +350,22 @@ namespace Y4NGZUpgrades.Weapons
             if (damage <= 0)
                 return;
 
-            localPlayer.DamagePlayer(
-                damage,
-                hasDamageSFX: true,
-                callRPC: true,
-                CauseOfDeath.Gunshots,
-                0,
-                fallDamage: false,
-                forward * 30f);
+            // Late Game Upgrades Bullet Resistance (#435), once for this shot, on the victim's own
+            // client, which is the only one that knows its rank. This is the ballistics hit path, so
+            // the flame thrower and the grenade launcher never reach it; vanilla shotguns and turrets
+            // keep LGU's own reduction, since nothing here patches DamagePlayer.
+            int resisted = BetterArmory.LguFirearmBridge.ResolveIncomingFirearmDamage(damage);
+            if (resisted > 0)
+            {
+                localPlayer.DamagePlayer(
+                    resisted,
+                    hasDamageSFX: true,
+                    callRPC: true,
+                    CauseOfDeath.Gunshots,
+                    0,
+                    fallDamage: false,
+                    forward * 30f);
+            }
 
             ApplyShotFeedback(distance);
         }
@@ -388,13 +431,17 @@ namespace Y4NGZUpgrades.Weapons
         /// damages the nearest creature in its path and does not continue through it. That removes
         /// multi-enemy penetration, which was never authored — it was a side effect of the sweep
         /// shape — and it is an accepted behavior change, documented in
-        /// <c>docs/WORKFLOW_Y4NGZ_WEAPONS.md</c>.
+        /// <c>docs/weapons/README.md</c>.
         ///
         /// <see cref="Physics.SphereCastNonAlloc"/> does NOT sort its results, so "nearest" is a
         /// min over the valid hits rather than index 0.
         ///
         /// Runs on every client. Only <c>hittable.Hit</c> is server-gated, because
         /// <see cref="WeaponHit.HitEnemy"/> drives cosmetics that belong on every machine.
+        ///
+        /// <paramref name="falloffRange"/> is the shot's Long Barrel range, which is also what the
+        /// damage falloff stretches over. <paramref name="damageMultiplier"/> and
+        /// <paramref name="silverBullets"/> are already vetted by the host (#443).
         /// </summary>
         private static EnemyPelletHit ResolvePelletEnemies(
             Y4NGZWeaponBase weapon,
@@ -403,7 +450,12 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 direction,
             float reach,
             bool applyDamage,
-            PlayerControllerB firedBy)
+            PlayerControllerB firedBy,
+            float falloffRange,
+            float damageMultiplier,
+            bool silverBullets,
+            uint seed,
+            int pelletIndex)
         {
             var result = default(EnemyPelletHit);
 
@@ -481,12 +533,16 @@ namespace Y4NGZUpgrades.Weapons
                 && !(nearestDetect.mainScript != null
                     && HitEnemiesThisPellet.Contains(nearestDetect.mainScript)))
             {
-                int force = ForceAtDistance(config, nearest);
+                int force = LguFirearmMath.DitherForce(
+                    ForceAtDistance(config, nearest, falloffRange), damageMultiplier, seed, pelletIndex);
                 if (force > 0 // authored "does not damage creatures", not a floor (#286)
-                    && hittable.Hit(force, direction, firedBy, playHitSFX: true)
-                    && nearestDetect.mainScript != null)
+                    && hittable.Hit(force, direction, firedBy, playHitSFX: true))
                 {
-                    HitEnemiesThisPellet.Add(nearestDetect.mainScript);
+                    if (nearestDetect.mainScript != null)
+                        HitEnemiesThisPellet.Add(nearestDetect.mainScript);
+                    // Only a pellet that registered a hit may kill, as with LGU's own postfix.
+                    if (silverBullets)
+                        KillWithSilverBullets(nearestDetect.mainScript);
                 }
             }
 
@@ -495,11 +551,38 @@ namespace Y4NGZUpgrades.Weapons
                 WeaponVfxDiagnostics.Emit(
                     $"Enemy cast (#116) radius={radius:F2}m backoff={EnemyCastBackoffMeters:F2}m " +
                     $"reach={reach:F2}m candidates={count} nearest={result.Distance:F2}m " +
-                    $"force={ForceAtDistance(config, result.Distance)} applyDamage={applyDamage} " +
+                    $"force={ForceAtDistance(config, result.Distance, falloffRange)} applyDamage={applyDamage} " +
                     $"collider='{(result.Collider != null ? result.Collider.name : "<none>")}'.");
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// Silver Bullets (#443), host only: a Ghost Girl hit by a round from a Silver Bullets
+        /// owner is put down. This is exactly what LGU's own <c>EnemyAI.HitEnemy</c> postfix does
+        /// for the vanilla shotgun, but that postfix checks the HOST's ownership, so a client's
+        /// upgrade never worked there; the shooter's flag carried on the shot supplies the missing
+        /// case.
+        ///
+        /// Once per girl per shot (<see cref="SilverKillsThisShot"/>), and never on one that is
+        /// dead or already despawned — which is also what LGU's postfix leaves behind when the host
+        /// owns Silver Bullets and it killed her inside the same hit.
+        /// </summary>
+        private static void KillWithSilverBullets(EnemyAI enemy)
+        {
+            if (!(enemy is DressGirlAI) || enemy.isEnemyDead || enemy.enemyType == null)
+                return;
+            if (enemy.NetworkObject == null || !enemy.NetworkObject.IsSpawned)
+                return;
+            if (SilverKillsThisShot.Contains(enemy))
+                return;
+
+            SilverKillsThisShot.Add(enemy);
+            // Flips the shared EnemyType for the session, exactly as LGU's own postfix does.
+            if (!enemy.enemyType.canBeDestroyed)
+                enemy.enemyType.canBeDestroyed = true;
+            enemy.KillEnemy(destroy: true);
         }
 
         /// <summary>
@@ -515,7 +598,10 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 origin,
             Vector3 forward,
             float range,
-            PlayerControllerB firedBy)
+            PlayerControllerB firedBy,
+            float damageMultiplier,
+            bool silverBullets,
+            uint seed)
         {
             // The legacy path is ONE cast for the whole shot, so its dedupe scope is the shot — which
             // is what this list's per-pellet clear amounts to when there is only one pass (#286). It
@@ -555,12 +641,15 @@ namespace Y4NGZUpgrades.Weapons
                     continue; // one hit per enemy per shot
 
                 float distance = Vector3.Distance(origin, EnemyHits[i].point);
-                int force = ForceAtDistance(config, distance);
-                if (force <= 0)
+                int force = LguFirearmMath.DitherForce(
+                    ForceAtDistance(config, distance, range), damageMultiplier, seed, i);
+                if (force <= 0 || !hittable.Hit(force, forward, firedBy, playHitSFX: true))
                     continue;
 
-                if (hittable.Hit(force, forward, firedBy, playHitSFX: true) && detect.mainScript != null)
+                if (detect.mainScript != null)
                     HitEnemiesThisPellet.Add(detect.mainScript);
+                if (silverBullets)
+                    KillWithSilverBullets(detect.mainScript);
             }
         }
 
@@ -579,7 +668,9 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Enemy damage in vanilla force units: linear falloff from
         /// <see cref="WeaponConfig.EnemyDamageClose"/> at the muzzle to
-        /// <see cref="WeaponConfig.EnemyDamageFar"/> at max range, applied VERBATIM.
+        /// <see cref="WeaponConfig.EnemyDamageFar"/> at <paramref name="falloffRange"/>, applied
+        /// VERBATIM. The falloff range is the authored max range, stretched by Long Barrel
+        /// (#443).
         ///
         /// <b>What this replaced (#286).</b> This used to be
         /// <c>Clamp(RoundToInt(playerDamage / 20f), 1, 5)</c> — a conversion off the player curve
@@ -593,9 +684,9 @@ namespace Y4NGZUpgrades.Weapons
         /// which is the explicit config choice "this does not damage creatures" and no longer an
         /// accidental floor.
         /// </summary>
-        private static int ForceAtDistance(WeaponConfig config, float distance)
+        private static int ForceAtDistance(WeaponConfig config, float distance, float falloffRange)
         {
-            float t = Mathf.Clamp01(distance / Mathf.Max(1f, config.MaxRangeMeters));
+            float t = Mathf.Clamp01(distance / Mathf.Max(1f, falloffRange));
             return Mathf.Max(0,
                 Mathf.RoundToInt(Mathf.Lerp(config.EnemyDamageClose, config.EnemyDamageFar, t)));
         }

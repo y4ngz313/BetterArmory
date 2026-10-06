@@ -24,7 +24,7 @@ namespace Y4NGZUpgrades.Weapons
         Ethereal,
 
         /// <summary>
-        /// Physical, but neither bleeds nor sparks (#146). The maintainer's verdict for the Barber and the
+        /// Physical, but neither bleeds nor sparks (#146). Lawson's verdict for the Barber and the
         /// Dreadweaver: solid things that take a hit and produce no signature effect.
         ///
         /// <b>Deliberately not <see cref="Neutral"/> and not <see cref="Ethereal"/>.</b> Neutral
@@ -43,7 +43,7 @@ namespace Y4NGZUpgrades.Weapons
     /// Which impact material a creature is made of (#119) — the classification layer under creature
     /// sparks (#121) and creature blood (#120).
     ///
-    /// <b>An explicit table with a safe default, not runtime inference.</b> Decided with the maintainer:
+    /// <b>An explicit table with a safe default, not runtime inference.</b> Decided with Lawson:
     /// every entry here is an auditable authored decision, and anything unlisted resolves to
     /// <see cref="ImpactMaterial.Neutral"/> — so a creature nobody has classified looks plain rather
     /// than wrong. Inferring from a renderer's materials or a name substring would get most things
@@ -75,11 +75,11 @@ namespace Y4NGZUpgrades.Weapons
     ///
     /// <b>The roster is a verdict, not an audit (#146, 2026-08-04).</b> #119 authored this table
     /// from an anatomy audit with no live verdict behind it. After the first in-game look at
-    /// creature blood, the maintainer overruled thirteen of those entries: eight creatures moved to Insect
+    /// creature blood, Lawson overruled thirteen of those entries: eight creatures moved to Insect
     /// because green is what actually read on dark interior metal, the Nutcracker and the Jester
     /// moved to Metal as wind-up constructs, and the Barber and Dreadweaver became
     /// <see cref="ImpactMaterial.Inert"/> — a fifth material added by that same verdict, meaning
-    /// "physical, but neither bleeds nor sparks". Where an entry's plausibility and the maintainer's ruling
+    /// "physical, but neither bleeds nor sparks". Where an entry's plausibility and Lawson's ruling
     /// disagree, the ruling is the one to keep: this table decides how a hit READS, not what a
     /// creature is made of.
     /// </summary>
@@ -128,7 +128,7 @@ namespace Y4NGZUpgrades.Weapons
                 { "RedLocustBees", ImpactMaterial.Insect },
                 { "DocileLocustBeesAI", ImpactMaterial.Insect },
                 { "FlowerSnakeEnemy", ImpactMaterial.Insect },
-                // Moved off Flesh by the maintainer's 2026-08-04 verdicts (#146). These are NOT an
+                // Moved off Flesh by Lawson's 2026-08-04 verdicts (#146). These are NOT an
                 // entomological claim — #119 authored them as flesh from an anatomy audit and the
                 // audit was overruled by how they should READ when shot. Green was the one colour
                 // legible on dark interior metal in the 2026-08-03 run; red was drawn on two
@@ -189,7 +189,7 @@ namespace Y4NGZUpgrades.Weapons
                 { "DressGirlAI", ImpactMaterial.Ethereal },
 
                 // --- Inert: solid, and draws nothing on purpose (#146) --------------------------
-                // The maintainer's verdict, not an inference. Both were Flesh under #119's audit. See
+                // Lawson's verdict, not an inference. Both were Flesh under #119's audit. See
                 // ImpactMaterial.Inert for why these are not filed under Neutral or Ethereal.
                 { "ClaySurgeonAI", ImpactMaterial.Inert },
                 { "DreadweaverAI", ImpactMaterial.Inert },

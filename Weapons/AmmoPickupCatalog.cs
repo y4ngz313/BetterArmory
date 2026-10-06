@@ -108,12 +108,12 @@ namespace Y4NGZUpgrades.Weapons
         /// the other two boxes came from: identical box geometry (the shipped `shotgun_shells.mesh`
         /// and `pistol_rounds.mesh` are the same topology, triangles and UVs — only the texture
         /// differs), with the pack's unused `Browning` diffuse for a third, readable colour language
-        /// (red = shells, black/brass = small caliber, yellow/gold = heavy caliber).
+        /// (red = shells, black/brass = small caliber, yellow/gold = rifle rounds).
         /// </summary>
         internal static readonly AmmoPickupConfig HeavyRoundsBox = new AmmoPickupConfig
         {
             Id = HeavyRoundsBoxId,
-            DisplayName = "Heavy Caliber Rounds",
+            DisplayName = "Rifle Rounds",
             AmmoType = WeaponAmmoType.HeavyCaliberRounds,
             FilePrefix = "heavy_rounds",
             TargetWorldSize = 0.26f,

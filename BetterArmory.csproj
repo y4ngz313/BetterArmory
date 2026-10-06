@@ -1,11 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <Import Project="..\..\y4ngz.local.props" Condition="Exists('..\..\y4ngz.local.props')" />
+
   <PropertyGroup>
     <TargetFramework>netstandard2.1</TargetFramework>
     <AssemblyName>BetterArmory</AssemblyName>
     <RootNamespace>BetterArmory</RootNamespace>
     <Description>Better Armory weapon plugin split out of Y4NGZUpgrades</Description>
-    <Version>1.0.4</Version>
+    <Version>1.0.8</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -89,6 +91,8 @@
   </Target>
 
   <Target Name="DeployToGaleProfile" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <Error Text="Missing optimized weapon texture bundle; rebuild the asset footprint before deploying."
+           Condition="!Exists('..\..\runtime-assets-armory\y4ngz-upgrades-textures.armorybundle')" />
     <MakeDir Directories="$(DeployTarget)" />
     <Copy SourceFiles="$(TargetPath)" DestinationFolder="$(DeployTarget)" />
     <!--
@@ -105,12 +109,17 @@
       and is unaffected.
     -->
     <ItemGroup>
+      <RetiredArmoryPayload Include="..\..\runtime-assets-armory\y4ngz-crossbow-fp-finger-poses.json;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-iktargets.animationbundle;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-livebody.manifest.json;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-playeranimations.animationbundle" />
       <ArmoryBundles Include="..\..\runtime-assets-armory\*.armorybundle" />
       <ArmoryBundles Include="..\..\runtime-assets-armory\*.bundle" />
-      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.animationbundle" />
-      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.manifest.json" />
-      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*-fp-finger-poses.json" />
-      <ArmoryWeaponAssets Include="WeaponAssets\**\*.*" />
+      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.animationbundle" Exclude="@(RetiredArmoryPayload)" />
+      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.manifest.json" Exclude="@(RetiredArmoryPayload)" />
+      <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*-fp-finger-poses.json" Exclude="@(RetiredArmoryPayload)" />
+      <!-- #396: full-resolution surface PNGs remain authoring masters; production uses the texture bundle. -->
+      <ArmoryOmittedTextures Include="WeaponAssets\crossbow_bolt.mesh;WeaponAssets\crossbow_bolt_albedo.png;WeaponAssets\crossbow_bolt_normal.png;WeaponAssets\fuel_tank_albedo.png;WeaponAssets\fuel_tank_normal.png;WeaponAssets\heavy_rounds_albedo.png;WeaponAssets\heavy_rounds_normal.png;WeaponAssets\heavy_shotgun_albedo.png;WeaponAssets\heavy_shotgun_normal.png;WeaponAssets\pistol_rounds_albedo.png;WeaponAssets\pistol_rounds_normal.png;WeaponAssets\revolver_albedo.png;WeaponAssets\revolver_normal.png;WeaponAssets\shotgun_shells_albedo.png;WeaponAssets\shotgun_shells_normal.png;WeaponAssets\heavy_shotgun_metallic.png;WeaponAssets\revolver_metallic.png" />
+      <ArmoryWeaponAssets Include="WeaponAssets\**\*.*" Exclude="@(ArmoryOmittedTextures)" />
+      <StaleRetiredArmoryPayload Include="@(RetiredArmoryPayload->'$(DeployTarget)\%(Filename)%(Extension)')" />
+      <StaleArmoryTextures Include="@(ArmoryOmittedTextures->'$(DeployTarget)\%(Identity)')" />
       <!--
         Deploy targets are long-lived directories, so a build that only ADDS files leaves the
         pre-#292 `.lethalbundle` copies of these same five bundles sitting next to their renamed
@@ -123,6 +132,7 @@
       <StaleArmoryBundles Include="$(DeployTarget)\y4ngz-upgrades-impactaudio.lethalbundle" />
       <StaleArmoryBundles Include="$(DeployTarget)\y4ngz-upgrades-weaponvfx.lethalbundle" />
     </ItemGroup>
+    <Delete Files="@(StaleArmoryTextures);@(StaleRetiredArmoryPayload)" />
     <Delete Files="@(StaleArmoryBundles)" ContinueOnError="true" Condition="'@(StaleArmoryBundles)' != ''" />
     <Copy SourceFiles="@(ArmoryBundles)" DestinationFiles="@(ArmoryBundles->'$(DeployTarget)\%(Filename)%(Extension)')" Condition="'@(ArmoryBundles)' != ''" />
     <Copy SourceFiles="@(ArmoryAnimationAssets)" DestinationFiles="@(ArmoryAnimationAssets->'$(DeployTarget)\%(Filename)%(Extension)')" Condition="'@(ArmoryAnimationAssets)' != ''" />

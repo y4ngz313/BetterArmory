@@ -746,12 +746,19 @@ namespace Y4NGZUpgrades.Weapons
         /// carries the clips onto every spawn. Runs from <c>StartOfRound.Awake</c> because the
         /// vanilla shotgun prefab is not loaded at the pre-host registration point.
         /// Idempotent: re-running it simply re-assigns the same clips.
+        ///
+        /// <b>Grab, pocket and drop are not borrowed any more (#473).</b> They come from
+        /// <see cref="WeaponSoundRegistry"/>'s two-clip pool, which does not depend on this prefab
+        /// being found, so a null vanilla source can no longer leave <c>grabSFX</c> or
+        /// <c>pocketSFX</c> null — the two fields <c>PlayerControllerB</c>'s slot-switch paths play
+        /// without a null check.
         /// </summary>
         internal static void TryApplyWeaponAudio()
         {
             try
             {
                 ShotgunItem source = FindVanillaShotgunPrefab();
+                WeaponSoundRegistry.CaptureVanillaGunBus(source);
 
                 AudioClip vanillaFire = source?.gunShootSFX != null && source.gunShootSFX.Length > 0
                     ? source.gunShootSFX[0]
@@ -763,6 +770,10 @@ namespace Y4NGZUpgrades.Weapons
                     Y4NGZWeaponBase weapon = prefab != null ? prefab.GetComponent<Y4NGZWeaponBase>() : null;
                     if (weapon == null)
                         continue;
+
+                    // The root source plays the reload cues, safety, dry fire and the Item's
+                    // grab/pocket/drop; shots move to their own source at first fire.
+                    WeaponSoundRegistry.ApplyFoleyBus(prefab.GetComponent<AudioSource>());
 
                     WeaponModelAssetSet assets = WeaponModelRuntimeAssets.ById(entry.Key);
                     WeaponConfig config = WeaponCatalog.ById(entry.Key);
@@ -778,9 +789,6 @@ namespace Y4NGZUpgrades.Weapons
                         // vanilla one only when nothing was authored.
                         if (migratedItem.itemIcon == null)
                             migratedItem.itemIcon = source.itemProperties.itemIcon;
-                        migratedItem.grabSFX = source.itemProperties.grabSFX;
-                        migratedItem.dropSFX = source.itemProperties.dropSFX;
-                        migratedItem.pocketSFX = source.itemProperties.pocketSFX;
                         migratedItem.throwSFX = source.itemProperties.throwSFX;
                         migratedItem.clinkAudios = source.itemProperties.clinkAudios;
                     }
@@ -825,18 +833,37 @@ namespace Y4NGZUpgrades.Weapons
                         + (reloadStageLoop != null ? 1 : 0)
                         + (reloadStageEnd != null ? 1 : 0);
 
+                    // Both authored routes, not just the bundled one. The count above can only see
+                    // the bundle, so a weapon whose entire authored mix ships as loose .ogg beside
+                    // the DLL — the Heavy Shotgun, the Revolver — used to log 'authored=0 ... vanilla
+                    // shotgun fills the rest' while owning fire, dry-fire, per-shell and rack clips
+                    // that WeaponSoundRegistry applies four lines below (#356). Declared slots, not
+                    // decoded ones: the decode is asynchronous and TryApplyAll re-applies as clips
+                    // land, so ownership is the fact this line can state truthfully at this point.
+                    string loose = WeaponSoundRegistry.DescribeAuthoredSlots(entry.Key);
+
+                    // Safety is the one slot no authored route claims for any weapon. The other two
+                    // are listed only when neither route owns them, so the line stops crediting
+                    // vanilla with clips the weapon actually ships.
+                    var vanillaOwned = new List<string> { "safety" };
+                    if (!WeaponSoundRegistry.DeclaresDryFireClip(entry.Key))
+                        vanillaOwned.Add("dry fire");
+                    if (authoredFire == null && !WeaponSoundRegistry.DeclaresFireClips(entry.Key))
+                        vanillaOwned.Add("fire");
+
                     Plugin.Log?.LogInfo(
-                        $"{LogPrefix} '{entry.Key}' audio: authored={authoredCount} " +
+                        $"{LogPrefix} '{entry.Key}' audio: bundled={authoredCount} " +
                         $"(fire x{authoredFire?.Length ?? 0}, fireMechanical={mechanicalCount}, " +
                         $"reloadTac={reloadTac != null}, " +
                         $"reloadEmpty={reloadEmpty != null}, stagedReload=" +
                         $"{reloadStageStart != null}/{reloadStageLoop != null}/{reloadStageEnd != null}); " +
-                        $"vanilla shotgun fills the rest " +
-                        $"(dry fire, safety{(authoredFire == null ? ", fire" : string.Empty)}).");
+                        $"{loose ?? "loose=0"}; " +
+                        $"vanilla shotgun fills ({string.Join(", ", vanillaOwned.ToArray())}).");
                 }
 
                 // Loose .ogg sets decode asynchronously and are shared with migrated weapons.
-                // Reapply after the vanilla/bundle fallback pass so resolved legacy clips win.
+                // Reapply after the vanilla/bundle fallback pass so resolved legacy clips win, and
+                // so the grab/pocket/drop pool lands on every Item.
                 WeaponSoundRegistry.TryApplyAll();
             }
             catch (Exception e)

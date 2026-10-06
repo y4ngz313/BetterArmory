@@ -39,12 +39,17 @@ namespace BetterArmory
     // Better Armory therefore loads FIRST and defers its one Awake-time read of Y4NGZUpgrades by a
     // frame -- see ArmorySaveBridge.InstallAfterChainload().
     [BepInDependency("com.y4ngz.company", BepInDependency.DependencyFlags.SoftDependency)]
+    [BepInDependency("com.y4ngz.ui", BepInDependency.DependencyFlags.SoftDependency)]
     [BepInDependency("com.y4ngz.bloodfx", BepInDependency.DependencyFlags.SoftDependency)]
+    // Late Game Upgrades (#443), reached by reflection only through LguFirearmBridge. Declared so
+    // it chainloads first and its plugin instance exists when the terminal-text patches install.
+    // LGU depends on nothing that depends on this plugin, so the edge adds no cycle.
+    [BepInDependency("com.malco.lethalcompany.moreshipupgrades", BepInDependency.DependencyFlags.SoftDependency)]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.y4ngz.betterarmory";
         public const string Name = "BetterArmory";
-        public const string Version = "1.0.4";
+        public const string Version = "1.0.8";
 
         internal static Plugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }
@@ -97,6 +102,7 @@ namespace BetterArmory
         public static ConfigEntry<int> WeaponsBulletHoleDecalMaxLive;
         public static ConfigEntry<float> WeaponsAuthoredAudioGain;
         public static ConfigEntry<bool> WeaponsNativeSuppressVanillaBodyTriggers;
+        public static ConfigEntry<float> WeaponsThirdPersonRestDelaySeconds;
         public static ConfigEntry<bool> WeaponsCreatureBlood;
         public static ConfigEntry<float> WeaponsCreatureBloodBurstScale;
         public static ConfigEntry<string> WeaponsCreatureBloodFleshTint;
@@ -109,8 +115,11 @@ namespace BetterArmory
 
         public static ConfigEntry<float> FlameStreamAttackSeconds;
         public static ConfigEntry<float> FlameStreamReleaseSeconds;
-        public static ConfigEntry<float> FlameStreamLightIntensity;
+        public static ConfigEntry<float> FlameStreamLightLumens;
+        public static ConfigEntry<float> FlameStreamBrightness;
+        public static ConfigEntry<bool> WeaponSwitchDebugLogging;
         public static ConfigEntry<bool> FlameStreamLightEnabled;
+        public static ConfigEntry<bool> FlameDamageDebugLogging;
 
         public static ConfigEntry<bool> ScorchMarksEnabled;
         public static ConfigEntry<float> ScorchMarkDwellSeconds;
@@ -139,6 +148,14 @@ namespace BetterArmory
 
         public static ConfigEntry<bool> WorldFeedbackEnabled;
         public static ConfigEntry<bool> WorldFeedbackInteractionReticleEnabled;
+
+        // Late Game Upgrades firearm upgrades (#443). See LguFirearmBridge.
+        public static ConfigEntry<bool> LguApplyFirearmUpgrades;
+        public static ConfigEntry<bool> LguHollowPoint;
+        public static ConfigEntry<bool> LguLongBarrel;
+        public static ConfigEntry<bool> LguSleightOfHand;
+        public static ConfigEntry<bool> LguSilverBullets;
+        public static ConfigEntry<bool> LguRenameTerminalText;
 
         internal static Vector3 WeaponsFpPropPosDeltaValue { get; private set; } = Vector3.zero;
         internal static Vector3 WeaponsFpPropRotDeltaValue { get; private set; } = Vector3.zero;
@@ -200,6 +217,10 @@ namespace BetterArmory
             ArmoryConfigMigration.CaptureSources(Config.ConfigFilePath);
 
             BindConfig();
+
+            // Y4NGZUI is optional. When present it owns the renderer and reads BetterArmory's live
+            // weapon classification/config through this provider; otherwise the local HUD remains.
+            CombatReticleHostBridge.Initialize();
 
             // Push the configured gameplay numbers onto the shared WeaponConfig instances. This
             // MUST stay above every registration call below: prefabs and Items are built FROM those
@@ -283,6 +304,7 @@ namespace BetterArmory
 
             _harmony = new Harmony(Guid);
             _harmony.PatchAll(typeof(Plugin).Assembly);
+            LguFirearmBridge.InstallTerminalTextPatches(_harmony);
 
             // Best-effort now; the StartOfRound.Awake patch is the reliable registration fallback.
             WeaponRegistry.TryRegisterAll();
@@ -360,14 +382,25 @@ namespace BetterArmory
 
         private void BindConfig()
         {
-            FlameStreamAttackSeconds = Config.Bind("Flamethrower Stream", "Attack Seconds", 0.25f,
+            WeaponSwitchDebugLogging = Config.Bind("Weapons", "Switch Debug Logging", false,
+                "Log item and animator state before and after weapon inventory switches for troubleshooting.");
+            FlameStreamAttackSeconds = Config.Bind("Flamethrower Stream", "Attack Seconds", FlamethrowerStreamEnvelope.DefaultAttackSeconds,
                 "Seconds the flamethrower stream takes to ramp from idle to full intensity.");
-            FlameStreamReleaseSeconds = Config.Bind("Flamethrower Stream", "Release Seconds", 0.6f,
-                "Seconds the flamethrower stream takes to fade out after the trigger is released.");
-            FlameStreamLightIntensity = Config.Bind("Flamethrower Stream", "Light Intensity", 4.5f,
-                "Point-light intensity used by the flamethrower muzzle light at full stream intensity.");
+            FlameStreamReleaseSeconds = Config.Bind("Flamethrower Stream", "Release Seconds", FlamethrowerStreamEnvelope.DefaultReleaseSeconds,
+                "Seconds for the visible flame, light and sound to taper out after release. Stream damage and fuel use stop immediately.");
+            // Lumens, not the legacy 'Light Intensity' key (#397). The game renders through HDRP,
+            // where a bare Light.intensity of 4.5 is 4.5 candela and vanishes next to the additive
+            // flame; the old key is left orphaned so a saved 4.5 is never read as 4.5 lumens.
+            FlameStreamLightLumens = Config.Bind("Flamethrower Stream", "Light Lumens", FlamethrowerStreamEnvelope.DefaultLightLumens,
+                "Brightness in lumens of the point light that rides inside the flamethrower stream at full intensity. " +
+                "Zero removes the cast light. Flame Brightness controls the visible plume separately.");
+            FlameStreamBrightness = Config.Bind("Flamethrower Stream", "Flame Brightness", FlamethrowerStreamEnvelope.DefaultFlameBrightness,
+                "Emissive brightness of the flame particles relative to the vanilla Old Bird effect (1). Does not change damage.");
             FlameStreamLightEnabled = Config.Bind("Flamethrower Stream", "Light Enabled", true,
-                "Spawn a flickering muzzle light alongside the flamethrower stream.");
+                "Spawn a flickering fire light inside the flamethrower stream.");
+            FlameDamageDebugLogging = Config.Bind("Flamethrower Stream", "Damage Debug Logging", false,
+                "Write one log line for every point of creature damage the flame thrower or its ground fire lands " +
+                "(channel, creature, force, remaining HP, time). Host only. Leave off in normal play.");
 
             ScorchMarksEnabled = Config.Bind("Scorch Marks", "Enabled", true,
                 "Leave scorch marks on floors and walls where the flamethrower stream dwells.");
@@ -391,10 +424,15 @@ namespace BetterArmory
             GroundFireMaxPatches = Config.Bind("Ground Fire", "Max Patches", 6,
                 "Hard cap on live ground-fire patches. Spawning past the cap extinguishes the oldest.");
 
-            WeaponsDevSpawnEnabled = Config.Bind("Weapons", "Dev Spawn Enabled", true,
-                "Dev-only: allow spawning a Heavy Shotgun with a hotkey (host only). Disable for release.");
-            WeaponsDevAutoSpawn = Config.Bind("Weapons", "Dev Auto Spawn", true,
-                "Dev-only: auto-spawn one Heavy Shotgun a few seconds after you gain control while hosting. Disable for release.");
+            // Dev spawning ships OFF (#353). These three keys hand a hosting player free weapons and
+            // free ammunition out of thin air, which is not a diagnostic — it is the loot economy
+            // switched off. ArmoryConfigMigration.ResetRetiredDevDefaults resets an existing config
+            // file that still carries the old shipped-on values, because a default flip alone reaches
+            // exactly zero already-deployed profiles.
+            WeaponsDevSpawnEnabled = Config.Bind("Weapons", "Dev Spawn Enabled", false,
+                "Dev-only: allow spawning a Heavy Shotgun with a hotkey (host only). Off in shipped builds; turn on only to test.");
+            WeaponsDevAutoSpawn = Config.Bind("Weapons", "Dev Auto Spawn", false,
+                "Dev-only: auto-spawn one Heavy Shotgun a few seconds after you gain control while hosting. Off in shipped builds; requires 'Dev Spawn Enabled'.");
             WeaponsDevSpawnKey = Config.Bind("Weapons", "Dev Spawn Key", "Home",
                 "Key to dev-spawn a Heavy Shotgun in front of the local player. Use Unity InputSystem Key names.");
             WeaponsHsVisualPos = Config.Bind("Weapons", "Heavy Shotgun Visual Pos", "0,0,0",
@@ -409,8 +447,11 @@ namespace BetterArmory
                 "Revolver native visual-root euler nudge 'x,y,z' on top of its accepted grip mount. Re-read on each spawn.");
             WeaponsRevolverVisualScale = Config.Bind("Weapons", "Revolver Visual Scale", 1f,
                 "Revolver native visual-root scale multiplier on top of its accepted 1.4427 base scale. Re-read on each spawn.");
-            WeaponsDevGrantShells = Config.Bind("Weapons", "Dev Grant Shells When Empty", 8,
-                "Dev-only: when a dev-spawned gun finds the shotgun-shell reserve empty, top it up to this amount so reload-from-reserve is testable. 0 = off.");
+            // Zero in shipped builds (#353). Despite the name this is NOT limited to dev-spawned guns:
+            // Y4NGZWeaponBase.TryDevGrantReserve runs it on every equip, so a non-zero value gives a
+            // player who picks up a scrap-spawned weapon with an empty reserve a free magazine.
+            WeaponsDevGrantShells = Config.Bind("Weapons", "Dev Grant Shells When Empty", 0,
+                "Dev-only: when a gun is equipped and finds its ammo reserve empty, top it up to this amount so reload-from-reserve is testable without looting. 0 = off, which is the shipped value.");
             WeaponsDisableConflictingItems = Config.Bind("Weapons", "Disable Conflicting Weapon Items", true,
                 "When another mod registers an item with the same name as one of our weapons (e.g. a second 'Heavy Shotgun'), rename it with a [disabled by Y4NGZ] tag and remove it from moon scrap pools so the right gun is unambiguous.");
             WeaponsCameraResidueJanitor = Config.Bind("Weapons", "Camera Residue Janitor", true,
@@ -486,6 +527,8 @@ namespace BetterArmory
                 "Volume multiplier on AUTHORED weapon clips only — the bundled fire and reload takes. The vanilla shotgun clips that still fill the unauthored slots (dry fire, safety) are already mixed against the game and are deliberately left alone, so raising this does not drift them out of balance. The pack's samples sit quieter than Lethal Company's, which is what this corrects. Above ~2 the louder transients start to clip.");
             WeaponsNativeSuppressVanillaBodyTriggers = Config.Bind("Weapons", "Native Suppress Vanilla Body Triggers", true,
                 "Stop native Y4NGZ weapons firing vanilla's ShootShotgun/ReloadShotgun/SwitchGunSafety animator parameters into a player body the animation API currently owns. Required by the runtime wiring contract: never fire fallback vanilla triggers into an externally owned custom controller. When no Y4NGZ interaction is active the vanilla triggers still play, because no authored body animation exists to replace them yet (#96).");
+            WeaponsThirdPersonRestDelaySeconds = Config.Bind("Weapons", "Third Person Rest Delay Seconds", ThirdPersonRestPose.DefaultDelaySeconds,
+                "Seconds without a shot or reload before a third-person holder lowers the weapon to its rest pose; the next shot, reload or re-equip raises it. Third person only (other players, and your own body under a third-person camera); first-person arms never lower. Every client decides this from the shots and reloads it already sees, so nothing extra is sent. 0 turns the rest pose off. Weapons whose third-person pack has no rest state yet simply stay raised.");
             WeaponsAimProbeZeroSpread = Config.Bind("Weapons", "Aim Probe Zero Spread", false,
                 "Diagnostic-only (#111): collapse every native weapon's spread cone to zero so the aim probe measures the shot RAY instead of the pattern drawn around it, making its pass criteria geometric identities rather than statistics. This CHANGES BALLISTICS while it is on — in multiplayer, leave it to the host or expect the shooter and everyone else to disagree about where a shot went. Read the 'AIM VERDICT' line in the log. Off by default.");
             WeaponsImpactAudioEnabled = Config.Bind("Weapons", "Impact Audio Enabled", true,
@@ -497,7 +540,7 @@ namespace BetterArmory
             WeaponsCreatureBlood = Config.Bind("Weapons", "Creature Blood", true,
                 "Make flesh and insectoid creatures bleed where a bullet lands (#120), using the optional Y4NGZBloodFX plugin's blood system — the same bursts, splatter and decal budget that player blood uses, so the '08 - Blood FX' section of com.y4ngz.bloodfx.cfg governs how much of it there is. Robots spark instead and never bleed; ghosts and unclassified creatures draw nothing. Y4NGZBloodFX is NOT a dependency: without it installed, creature hits simply draw no blood. Turning Blood FX off there turns this off with it; this switch exists to judge creature blood separately from player blood.");
             WeaponsCreatureBloodBurstScale = Config.Bind("Weapons", "Creature Blood Burst Scale", 1f,
-                "How big a creature blood burst is, as a multiplier on the authored size (#147). 1.0 is the size every blood burst has been since the system shipped — and that size was authored for a PLAYER wound seen at melee range, never judged on a creature at shooting distance. Raise this if wounds read too small. Per-weapon spread is applied on top: small caliber 1.0, heavy caliber 1.45, shotgun 1.7, grenades 2.2. This scales the burst's SIZE; '[08 - Blood FX] Intensity' in com.y4ngz.bloodfx.cfg scales its particle COUNT, which is a different question.");
+                "How big a creature blood burst is, as a multiplier on the authored size (#147). 1.0 is the size every blood burst has been since the system shipped — and that size was authored for a PLAYER wound seen at melee range, never judged on a creature at shooting distance. Raise this if wounds read too small. Per-weapon spread is applied on top: small caliber 1.0, rifle rounds 1.45, shotgun 1.7, grenades 2.2. This scales the burst's SIZE; '[08 - Blood FX] Intensity' in com.y4ngz.bloodfx.cfg scales its particle COUNT, which is a different question.");
             WeaponsCreatureBloodFleshTint = Config.Bind("Weapons", "Flesh Blood Tint", string.Empty,
                 "Colour that flesh creatures bleed, as 'r,g,b' from 0 to 1. LEAVE EMPTY for the authored red — the blood assets are already red and their textures are greyscale masks, so an empty value draws the shipped look untouched rather than tinting red over red. Set a value only to push human/animal blood somewhere else deliberately.");
             WeaponsCreatureBloodInsectTint = Config.Bind("Weapons", "Insect Blood Tint", "0.32,0.44,0.06",
@@ -505,24 +548,41 @@ namespace BetterArmory
             WeaponsVfxIsolationKey = Config.Bind("Weapons", "VFX Isolation Test Key", "F9",
                 "Diagnostic-only: spawns the muzzle flash unparented 1.5 m in front of the camera and reports it, separating 'the effect does not render' from 'the effect is mounted where you cannot see it'. Requires VFX Diagnostics. Use Unity InputSystem Key names; empty disables.");
 
-            AmmoDevSpawnKeyEnabled = Config.Bind("Ammo", "Dev Spawn Key Enabled", true,
-                "Dev-only: while hosting, press Insert to spawn one of each ammo pickup near the local player.");
+            AmmoDevSpawnKeyEnabled = Config.Bind("Ammo", "Dev Spawn Key Enabled", false,
+                "Dev-only: while hosting, press Insert to spawn one of each ammo pickup near the local player. Off in shipped builds; turn on only to test.");
 
             CombatFeedbackEnabled = Config.Bind("Combat Feedback", "Enabled", true, "Enable global combat feel improvements such as hit markers and enemy hit flashes.");
             CombatFeedbackHitMarkerEnabled = Config.Bind("Combat Feedback", "Hit Marker Enabled", true, "Show a brief center-screen hit marker when the local player hits an enemy.");
             CombatFeedbackHitSoundEnabled = Config.Bind("Combat Feedback", "Hit Sound Enabled", true, "Play a small UI tick when the local player hits an enemy.");
-            CombatFeedbackWeaponCrosshairEnabled = Config.Bind("Combat Feedback", "Weapon Crosshair Enabled", true, "Show a subtle center crosshair while holding aimed/projectile weapons.");
+            CombatFeedbackWeaponCrosshairEnabled = Config.Bind("Combat Feedback", "Weapon Crosshair Enabled", true, "Show a subtle center crosshair while holding a Better Armory weapon or a vanilla shotgun. Other mods' guns, melee weapons, and tools draw nothing.");
             CombatFeedbackWeaponFirePulseEnabled = Config.Bind("Combat Feedback", "Weapon Fire Pulse Enabled", true, "Pulse the weapon crosshair when firing an aimed/projectile weapon.");
 
             CrosshairAccuracySizingEnabled = Config.Bind("Crosshair", "Accuracy Sizing", true,
-                "Size the weapon crosshair from the cone the weapon would actually fire right now — its spread plus movement, stance, fire and recoil bloom — projected through the live camera FOV. Off falls back to the old fixed 16-24 px gap for every weapon.");
+                "Size the weapon crosshair from the cone the weapon would actually fire right now — its spread plus movement, stance, fire and recoil bloom — projected through the live camera FOV. Shotgun brackets draw at a third of their pattern so they stay a compact reticle rather than a frame around the view. Off falls back to the old fixed 16-24 px gap for every weapon except the shotgun bracket, which keeps its resolution-relative fixed size.");
             CrosshairHonestSizingOnly = Config.Bind("Crosshair", "Honest Sizing Only", true,
                 "Only size the crosshair from spread when that spread reaches a bullet. The cloned first-generation weapons fire through vanilla ShootGun, which applies NO spread at all, so their authored cone is decoration — with this on they draw a fixed per-family size instead of a number nothing consumes. Each weapon stops being cosmetic as it migrates to the native base (#117). Turn off to let those weapons bloom cosmetically anyway.");
             CrosshairVanillaCursorIcon = Config.Bind("Crosshair", "Vanilla Cursor Icon", VanillaCursorIconMode.Hide,
-                "How the vanilla centre interaction icon coexists with the custom target cue. Hide replaces it, Fade keeps it enabled at zero alpha for compatibility, and Show leaves it visible.");
+                "How the vanilla centre interaction icon coexists with Better Armory's target cue while a Better Armory weapon or vanilla shotgun is held. Hide replaces it only while that cue is active, Fade keeps it enabled at zero alpha for compatibility, and Show leaves both visible. With no such weapon held, or with the Interaction Reticle disabled, the vanilla icon is never touched.");
 
-            WorldFeedbackEnabled = Config.Bind("World Feedback", "Enabled", true, "Enable client-side interaction, scrap, near miss, and scan feedback.");
-            WorldFeedbackInteractionReticleEnabled = Config.Bind("World Feedback", "Interaction Reticle Enabled", true, "Show a small center cue while targeting pickups or interactables.");
+            WorldFeedbackEnabled = Config.Bind("World Feedback", "Enabled", true,
+                "Enable Better Armory's global client-side interaction, scrap, near miss, and scan feedback. This affects ordinary gameplay even when no weapon is held and the Y4NGZ Upgrades menu is closed.");
+            WorldFeedbackInteractionReticleEnabled = Config.Bind("World Feedback", "Interaction Reticle Enabled", true,
+                "Replace the vanilla interaction icon with a small centre cue inside the weapon crosshair while a Better Armory weapon or vanilla shotgun is held and a pickup or interactable is targeted. With anything else in hand the vanilla icon shows as normal. Turn this off to keep the vanilla icon while holding weapons too.");
+
+            // #443, #435. Every switch is read live, per shot, hit or reload, so a change applies
+            // without a restart (terminal text excepted: LGU builds it when its store loads).
+            LguApplyFirearmUpgrades = Config.Bind("Late Game Upgrades", "Apply Firearm Upgrades", true,
+                "Apply your Late Game Upgrades Hollow Point, Long Barrel, Sleight of Hand and Silver Bullets ranks to Better Armory firearms (the Flame Thrower is not a firearm), and your Bullet Resistance to Better Armory and blacksite soldier gunshots that hit you. Your own value gates your range, reload speed, resistance and terminal text. The host's value also decides whether anyone's extra damage, longer damage range and Ghost Girl kills are applied. Does nothing without Late Game Upgrades.");
+            LguHollowPoint = Config.Bind("Late Game Upgrades", "Hollow Point", true,
+                "Hollow Point raises firearm enemy damage in proportion to its bonus on the vanilla shotgun's close-range hit (+1 on 5 is +20%). Pellet damage is rounded fairly so the average matches. The host's value can refuse the extra damage for everyone.");
+            LguLongBarrel = Config.Bind("Late Game Upgrades", "Long Barrel", true,
+                "Long Barrel lengthens firearm range and stretches the damage falloff by the same percentage. Friendly-fire range is unchanged, as on the vanilla shotgun. The host's value can refuse the longer damage range for everyone; the shot then still travels further but only damages creatures within the normal range.");
+            LguSleightOfHand = Config.Bind("Late Game Upgrades", "Sleight of Hand", true,
+                "Sleight of Hand shortens firearm reloads by Late Game Upgrades' own reload-time scale (12.5% per 25% advertised). Reload sounds for everyone follow the shorter reload.");
+            LguSilverBullets = Config.Bind("Late Game Upgrades", "Silver Bullets", true,
+                "Silver Bullets lets your firearm kill a Ghost Girl it hits. The host carries out the kill, so the host's value can refuse it for everyone.");
+            LguRenameTerminalText = Config.Bind("Late Game Upgrades", "Rename Terminal Text", true,
+                "Reword these four upgrades in the Late Game Upgrades terminal so they say firearm instead of shotgun. Applies when the terminal store is built, so change it before loading a save.");
 
             // The generated per-weapon and per-ammo-family sections (#269). Bound last so the
             // migration below sees a complete entry set in one pass.
@@ -534,6 +594,12 @@ namespace BetterArmory
             // Then drop the keys that were retired rather than renamed (#286). After Apply, never
             // before: a retired key is read for the last time by that pass, if it is read at all.
             ArmoryConfigMigration.PruneRetiredKeys(Config);
+
+            // Finally, turn off the dev/debug spawn settings that shipped enabled (#353). Last of the
+            // three, because Apply above may be the pass that carries an old dev-spawn value into
+            // this file, and this must see the value the entry actually ends up holding.
+            ArmoryConfigMigration.ResetRetiredDevDefaults(Config);
+            ArmoryConfigMigration.RetuneFlamethrowerDefaults(Config);
 
             // ResolveKeybindConflicts() ran here until 2026-08-22 (#283). The grenade key was the
             // only ability key this plugin owned, so with it unbound there was nothing left to

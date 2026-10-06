@@ -51,22 +51,43 @@ namespace Y4NGZUpgrades.Interactive.Feedback
 
     /// <summary>
     /// Allocation-free builders for every approved reticle family. Callers supply the reusable
-    /// destination and offset; a weapon followed by its target overlay is at most 15 segments.
+    /// destination and offset; a weapon followed by its target cue is at most 10 segments.
+    ///
+    /// Target cues are centre pips designed to sit inside the held weapon's inner gap (#384). They
+    /// never draw brackets around the weapon geometry: the earlier corner brackets crossed the
+    /// weapon ticks at small cone radii and stacked alpha where they overlapped, which read as
+    /// edges changing colour. A weapon whose own centre element would share that spot (pistol and
+    /// marksman dots, the projectile pip) yields it while a cue is active.
     /// </summary>
     internal static class ReticleGeometry
     {
         internal const int PoolSize = 16;
-        internal const int MaximumCombinedSegments = 15;
+        internal const int MaximumCombinedSegments = 10;
+
+        /// <summary>Gap kept between a target cue's outer extent and the weapon's inner edge.</summary>
+        internal const float TargetClearance = 2f;
+        internal const float MinimumTargetHalfSize = 2.5f;
+        internal const float MaximumTargetHalfSize = 6f;
+        /// <summary>Inner radius to pass when no weapon geometry bounds the cue.</summary>
+        internal const float UnboundedInnerRadius = 1000f;
 
         private const float WeaponThickness = 2f;
         private const float FineThickness = 1.5f;
         private const float DiagonalHalfProjection = 0.3535533906f;
+        /// <summary>How far a 45-degree bar's corner overhangs the diamond vertex it ends at.</summary>
+        private const float DiamondVertexOverhang = 0.75f;
 
+        /// <summary>
+        /// Writes the held weapon's segments. <paramref name="reserveCentreForTarget"/> omits the
+        /// weapon's own centre element (pistol/marksman dot, projectile pip sides) so a target cue
+        /// can occupy the centre without overlapping it.
+        /// </summary>
         internal static int BuildWeapon(
             ReticleShape shape,
             float innerRadius,
             ReticleSegment[] destination,
-            int startIndex)
+            int startIndex,
+            bool reserveCentreForTarget = false)
         {
             float radius = innerRadius > 0f ? innerRadius : 0f;
             switch (shape)
@@ -74,6 +95,8 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 case ReticleShape.Pistol:
                     RequireCapacity(destination, startIndex, 5);
                     WriteCardinalTicks(destination, startIndex, radius, 8f, WeaponThickness, includeTop: true);
+                    if (reserveCentreForTarget)
+                        return 4;
                     destination[startIndex + 4] = new ReticleSegment(0f, 0f, 3f, 3f);
                     return 5;
 
@@ -85,6 +108,8 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 case ReticleShape.Marksman:
                     RequireCapacity(destination, startIndex, 4);
                     WriteThreeWayTicks(destination, startIndex, radius, 6f, FineThickness);
+                    if (reserveCentreForTarget)
+                        return 3;
                     destination[startIndex + 3] = new ReticleSegment(0f, 0f, 2.5f, 2.5f);
                     return 4;
 
@@ -100,39 +125,54 @@ namespace Y4NGZUpgrades.Interactive.Feedback
 
                 case ReticleShape.Projectile:
                     RequireCapacity(destination, startIndex, 5);
-                    WriteProjectilePip(destination, startIndex, radius);
-                    return 5;
+                    return WriteProjectilePip(destination, startIndex, radius, reserveCentreForTarget);
 
                 default:
                     return 0;
             }
         }
 
+        /// <summary>
+        /// Writes the target cue as a centre pip that fits inside <paramref name="innerRadius"/>
+        /// with <see cref="TargetClearance"/> to spare. Pass <see cref="UnboundedInnerRadius"/>
+        /// when no weapon geometry is drawn.
+        /// </summary>
         internal static int BuildTarget(
             ReticleShape shape,
             float scale,
+            float innerRadius,
             ReticleSegment[] destination,
             int startIndex)
         {
             float safeScale = scale > 0f ? scale : 1f;
+            float fit = Clamp(innerRadius - TargetClearance, MinimumTargetHalfSize, MaximumTargetHalfSize);
             switch (shape)
             {
                 case ReticleShape.Pickup:
-                    RequireCapacity(destination, startIndex, 5);
-                    WritePickupDiamond(destination, startIndex, safeScale);
-                    return 5;
+                    RequireCapacity(destination, startIndex, 4);
+                    // The diamond's vertices are bar ends, so the bar thickness overhangs the
+                    // nominal half size at each vertex; keep that overhang inside the fit too.
+                    WritePickupDiamond(
+                        destination,
+                        startIndex,
+                        Min(4.5f * safeScale, fit - DiamondVertexOverhang));
+                    return 4;
 
                 case ReticleShape.Interactable:
-                    RequireCapacity(destination, startIndex, 9);
-                    WriteCornerBrackets(destination, startIndex, safeScale, 0.82f);
-                    destination[startIndex + 8] = new ReticleSegment(
-                        0f, 0f, 3f * safeScale, 3f * safeScale, opacity: 1f);
-                    return 9;
+                {
+                    RequireCapacity(destination, startIndex, 1);
+                    float side = Min(2.25f * safeScale, fit) * 2f;
+                    destination[startIndex] = new ReticleSegment(0f, 0f, side, side);
+                    return 1;
+                }
 
                 case ReticleShape.DisabledInteractable:
-                    RequireCapacity(destination, startIndex, 8);
-                    WriteCornerBrackets(destination, startIndex, safeScale, 1f);
-                    return 8;
+                {
+                    RequireCapacity(destination, startIndex, 1);
+                    float side = Min(1.5f, fit) * 2f;
+                    destination[startIndex] = new ReticleSegment(0f, 0f, side, side);
+                    return 1;
+                }
 
                 default:
                     return 0;
@@ -172,15 +212,16 @@ namespace Y4NGZUpgrades.Interactive.Feedback
         /// <summary>
         /// Builds exactly <c>[   ]</c>. The left arms extend right from their outer spine and the
         /// right arms extend left, so both openings face the centre. <paramref name="radius"/> is
-        /// the inner edge of those arms and therefore remains the truthful projected cone radius.
+        /// the inner edge of those arms. Spine and arm lengths are capped so a wide shotgun cone
+        /// still reads as a compact bracket pair rather than a frame around the view (#384).
         /// </summary>
         private static void WriteShotgunBrackets(
             ReticleSegment[] destination,
             int startIndex,
             float radius)
         {
-            float armLength = Max(6f, radius * 0.22f);
-            float spineHeight = Max(14f, radius * 0.55f);
+            float armLength = Clamp(radius * 0.2f, 5f, 11f);
+            float spineHeight = Clamp(radius * 0.8f, 14f, 44f);
             float outerSpineX = radius + armLength - WeaponThickness * 0.5f;
             float armCenterX = radius + armLength * 0.5f;
             float armY = spineHeight * 0.5f - WeaponThickness * 0.5f;
@@ -219,71 +260,47 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 radius + offset, -offset, armLength, WeaponThickness, -45f);
         }
 
-        private static void WriteProjectilePip(
+        private static int WriteProjectilePip(
             ReticleSegment[] destination,
             int startIndex,
-            float radius)
+            float radius,
+            bool reserveCentreForTarget)
         {
             const float halfSize = 3.5f;
             const float side = halfSize * 2f;
+
+            ReticleSegment lowerTick = new ReticleSegment(
+                0f, -(Max(radius, halfSize + 3f) + 2f), 7f, FineThickness);
+            if (reserveCentreForTarget)
+            {
+                destination[startIndex] = lowerTick;
+                return 1;
+            }
 
             destination[startIndex] = new ReticleSegment(0f, halfSize, side, FineThickness);
             destination[startIndex + 1] = new ReticleSegment(0f, -halfSize, side, FineThickness);
             destination[startIndex + 2] = new ReticleSegment(-halfSize, 0f, FineThickness, side);
             destination[startIndex + 3] = new ReticleSegment(halfSize, 0f, FineThickness, side);
-            destination[startIndex + 4] = new ReticleSegment(
-                0f, -(Max(radius, halfSize + 3f) + 2f), 7f, FineThickness);
+            destination[startIndex + 4] = lowerTick;
+            return 5;
         }
 
         private static void WritePickupDiamond(
             ReticleSegment[] destination,
             int startIndex,
-            float scale)
+            float halfSize)
         {
-            float halfSize = 4f * scale;
             float sideLength = halfSize * 1.4142135624f;
             float midpoint = halfSize * 0.5f;
-            float thickness = FineThickness * scale;
 
             destination[startIndex] = new ReticleSegment(
-                -midpoint, midpoint, sideLength, thickness, 45f, 0.82f);
+                -midpoint, midpoint, sideLength, FineThickness, 45f);
             destination[startIndex + 1] = new ReticleSegment(
-                midpoint, midpoint, sideLength, thickness, -45f, 0.82f);
+                midpoint, midpoint, sideLength, FineThickness, -45f);
             destination[startIndex + 2] = new ReticleSegment(
-                -midpoint, -midpoint, sideLength, thickness, -45f, 0.82f);
+                -midpoint, -midpoint, sideLength, FineThickness, -45f);
             destination[startIndex + 3] = new ReticleSegment(
-                midpoint, -midpoint, sideLength, thickness, 45f, 0.82f);
-            destination[startIndex + 4] = new ReticleSegment(
-                0f, 0f, 2.5f * scale, 2.5f * scale);
-        }
-
-        private static void WriteCornerBrackets(
-            ReticleSegment[] destination,
-            int startIndex,
-            float scale,
-            float opacity)
-        {
-            float halfSize = 7f * scale;
-            float armLength = 4f * scale;
-            float halfArm = armLength * 0.5f;
-            float thickness = FineThickness * scale;
-
-            destination[startIndex] = new ReticleSegment(
-                -halfSize + halfArm, halfSize, armLength, thickness, opacity: opacity);
-            destination[startIndex + 1] = new ReticleSegment(
-                -halfSize, halfSize - halfArm, thickness, armLength, opacity: opacity);
-            destination[startIndex + 2] = new ReticleSegment(
-                halfSize - halfArm, halfSize, armLength, thickness, opacity: opacity);
-            destination[startIndex + 3] = new ReticleSegment(
-                halfSize, halfSize - halfArm, thickness, armLength, opacity: opacity);
-            destination[startIndex + 4] = new ReticleSegment(
-                -halfSize + halfArm, -halfSize, armLength, thickness, opacity: opacity);
-            destination[startIndex + 5] = new ReticleSegment(
-                -halfSize, -halfSize + halfArm, thickness, armLength, opacity: opacity);
-            destination[startIndex + 6] = new ReticleSegment(
-                halfSize - halfArm, -halfSize, armLength, thickness, opacity: opacity);
-            destination[startIndex + 7] = new ReticleSegment(
-                halfSize, -halfSize + halfArm, thickness, armLength, opacity: opacity);
+                midpoint, -midpoint, sideLength, FineThickness, 45f);
         }
 
         private static void RequireCapacity(
@@ -300,6 +317,11 @@ namespace Y4NGZUpgrades.Interactive.Feedback
         private static float Max(float left, float right)
         {
             return left > right ? left : right;
+        }
+
+        private static float Min(float left, float right)
+        {
+            return left < right ? left : right;
         }
 
         private static float Clamp(float value, float minimum, float maximum)

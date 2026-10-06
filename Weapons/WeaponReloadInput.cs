@@ -105,8 +105,7 @@ namespace Y4NGZUpgrades.Weapons
                 if (!context.performed)
                     return;
 
-                PlayerControllerB player = StartOfRound.Instance?.localPlayerController
-                    ?? GameNetworkManager.Instance?.localPlayerController;
+                PlayerControllerB player = LocalPlayerLookup.Resolve();
                 if (player == null || !player.IsOwner || !player.isPlayerControlled)
                     return;
                 if (player.IsServer && !player.isHostPlayerObject)

@@ -239,12 +239,65 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        private static VfxInstanceCache.Entry RentDecal(string prefabName, GameObject prefab)
+        /// <summary>
+        /// Bank one inactive quad of every bullet-hole prefab before the first shot (#385), so the
+        /// first hit of a round rents from the pool instead of cloning on a rendered frame. Clones
+        /// are created under an inactive <paramref name="stagingParent"/> and deactivated before
+        /// the cache banks them. Skipped entirely while decals are disabled. Idempotent: an
+        /// already-banked prefab is rented and re-banked. Returns how many prefabs were cycled
+        /// through the pool.
+        /// </summary>
+        internal static int Prewarm(Transform stagingParent)
+        {
+            if (!_enabled)
+                return 0;
+
+            EnsureCache();
+            int warmed = 0;
+            warmed += PrewarmFamily(DefaultFamily, stagingParent);
+            warmed += PrewarmFamily(MetalFamily, stagingParent);
+            warmed += PrewarmFamily(WoodFamily, stagingParent);
+
+            // A zero lifetime expires immediately, and Release unparents and banks the instance.
+            _cache.RetireExpired();
+            return warmed;
+        }
+
+        private static int PrewarmFamily(string[] family, Transform stagingParent)
+        {
+            int warmed = 0;
+            for (int i = 0; i < family.Length; i++)
+            {
+                string prefabName = family[i];
+                GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
+                if (prefab == null)
+                    continue;
+
+                VfxInstanceCache.Entry decal = RentDecal(prefabName, prefab, stagingParent);
+                if (decal == null)
+                    continue;
+
+                decal.Instance.SetActive(false);
+                _cache.Track(decal, 0f);
+                warmed++;
+            }
+
+            return warmed;
+        }
+
+        private static VfxInstanceCache.Entry RentDecal(
+            string prefabName,
+            GameObject prefab,
+            Transform stagingParent = null)
         {
             if (_cache.TryRent(prefabName, out VfxInstanceCache.Entry decal))
                 return decal;
 
-            GameObject instance = Object.Instantiate(prefab);
+            // The fire path never passes a parent, so its clone stays byte-identical; only the
+            // round-start prewarm stages the clone under an inactive root (#385).
+            GameObject instance = stagingParent != null
+                ? Object.Instantiate(prefab, stagingParent)
+                : Object.Instantiate(prefab);
             MeshRenderer[] renderers = instance.GetComponentsInChildren<MeshRenderer>(true);
             if (renderers.Length == 0)
             {

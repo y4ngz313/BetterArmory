@@ -368,9 +368,25 @@ namespace Y4NGZUpgrades.Weapons
             Bounds authoredBounds = CombinedBounds(visual);
             float authoredLongest = LongestAxis(authoredBounds.size);
             float vanillaLongest = LongestAxis(vanillaBounds.size);
-            float scale = authoredLongest > 0.0001f && vanillaLongest > 0.0001f
+            float vanillaFitScale = authoredLongest > 0.0001f && vanillaLongest > 0.0001f
                 ? vanillaLongest / authoredLongest
                 : 1f;
+
+            // THE WORLD SIZE IS DECLARED, NOT MEASURED OFF THE VANILLA RENDERER (#324, second
+            // pass). `vanillaRenderer.bounds` is a world-space AABB of an inactive staged prefab,
+            // so its longest axis depends on how that renderer happens to be oriented and on
+            // which mods touched the vanilla shotgun before us. Three profiles logged three
+            // different answers for the same weapon — 1.375, 1.19 and 0.81 m — and the 0.81 m
+            // run is the shrunken prop in the 2026-09-02 screenshot. The third-person carrier
+            // solves both palm seats at `FixedVisualScale` (1.2326 world/model), so any other
+            // world size leaves the support hand off the side handle by construction. Mount at
+            // the landmark scale divided by the clone root's inherited scale; the vanilla fit is
+            // kept only as a logged cross-check.
+            WeaponLandmarks landmarks = WeaponLandmarkCatalog.Flamethrower;
+            float inheritedScale = LongestAxis(visual.transform.lossyScale);
+            float scale = landmarks != null && landmarks.UsesFixedVisualScale && inheritedScale > 0.0001f
+                ? landmarks.FixedVisualScale / inheritedScale
+                : vanillaFitScale;
             visual.transform.localScale = Vector3.one * scale;
 
             Bounds scaledBounds = CombinedBounds(visual);
@@ -384,10 +400,18 @@ namespace Y4NGZUpgrades.Weapons
                 shotgun.mainObjectRenderer = visual.GetComponentInChildren<MeshRenderer>(true);
             }
 
+            float worldLongest = LongestAxis(scaledBounds.size);
             Plugin.Log?.LogInfo(
-                $"[Flamethrower] world prop mounted (autoScale={scale:0.###}, authoredLongest={authoredLongest:0.###}, " +
-                $"vanillaLongest={vanillaLongest:0.###}, rootLayer={root.layer}, visualLayer={worldVisualLayer}, " +
-                $"localPosition={FormatVector(visual.transform.localPosition)}).");
+                $"[Flamethrower] world prop mounted (autoScale={scale:0.###}, landmarkScale={landmarks?.FixedVisualScale ?? 0f:0.####}, " +
+                $"inherited={inheritedScale:0.####}, worldLongest={worldLongest:0.###}, vanillaFitScale={vanillaFitScale:0.###}, " +
+                $"authoredLongest={authoredLongest:0.###}, vanillaLongest={vanillaLongest:0.###}, rootLayer={root.layer}, " +
+                $"visualLayer={worldVisualLayer}, localPosition={FormatVector(visual.transform.localPosition)}).");
+            if (Mathf.Abs(vanillaFitScale - scale) > scale * 0.05f)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Flamethrower] vanilla renderer bounds disagree with the declared world size " +
+                    $"(vanillaFitScale={vanillaFitScale:0.###} vs landmark {scale:0.###}); the declared size ships.");
+            }
             return true;
         }
 

@@ -116,6 +116,30 @@ namespace Y4NGZUpgrades.Weapons
         /// magazine trip. Default false preserves the Kar98K's behaviour exactly.</summary>
         public bool DominantHandCarries;
 
+        /// <summary>Post-solve correction to the third-person world visual (#474), in this row's
+        /// landmark frame and units: a translation of the model that is scaled with the visual like
+        /// every grip above, and a rotation about <see cref="DominantGripPosition"/>.
+        /// <see cref="WeaponThirdPersonVisualCarrier"/> applies it after the solve has pinned the
+        /// dominant palm seat and before it caches the pose against the carrier hand, so it rides
+        /// that hand for the whole session. Zero on every row that does not declare one.
+        ///
+        /// It is expressed in the landmark frame rather than in carrier-hand space because that is
+        /// the only frame the solve residual can be derived in offline: the solve aligns the model's
+        /// grip line with the palm-seat line, so the support residual always lies along
+        /// <c>SupportGripPosition - DominantGripPosition</c> in this frame, with length
+        /// <c>handSpan - modelSpan * scale</c>. Its direction in hand space depends on the live hand
+        /// bone and is not knowable until the session runs. The calibration line logs the residual
+        /// in this frame so a retune copies it straight across — exactly only while
+        /// <see cref="ThirdPersonOffsetEuler"/> is zero, because the translation is applied in the
+        /// rotated frame.
+        ///
+        /// A rigid offset only MOVES the solve residual between the hands; it cannot shrink it. The
+        /// model's two grips are a fixed distance apart, so the dominant and support residuals always
+        /// sum to at least the solve residual. Reducing the total needs a different scale or a
+        /// different pose.</summary>
+        public Vector3 ThirdPersonOffsetPosition = Vector3.zero;
+        public Vector3 ThirdPersonOffsetEuler = Vector3.zero;
+
         /// <summary>Where the trigger face is. Drives finger placement on a posed hand.</summary>
         public Vector3 TriggerFacePosition = Vector3.zero;
         public bool HasTriggerFace;
@@ -190,7 +214,7 @@ namespace Y4NGZUpgrades.Weapons
         // M1911 entry removed 2026-07-29 with the weapon's scrap (glove-geometry verdict; Heavy
         // Pistol precedent). Its measured values — muzzle (0,0,0.13152), ejection port, grip,
         // trigger face, bounds 3.614 x 13.847 x 22.662 cm — remain recorded in
-        // WORKFLOW_Y4NGZ_WEAPONS.md and in git history; no suite references the code entry.
+        // docs/weapons/README.md and in git history; no suite references the code entry.
 
         internal const string MX16A4Id = "mx16a4";
         internal const string HeavyShotgunId = "heavy_shotgun";
@@ -480,7 +504,7 @@ namespace Y4NGZUpgrades.Weapons
             //
             // Hiding is the honest fix at this layer. Scaling the charger's motion to 0.56 to match
             // would leave it short of the receiver it has to end up inside, and raising the
-            // transfer to 1.0 would re-open an animation the maintainer has already accepted.
+            // transfer to 1.0 would re-open an animation Lawson has already accepted.
             ThirdPersonHiddenDescendants = new[] { "Clip", "Cartridge" },
 
             ModelBounds = new Bounds(
@@ -532,7 +556,7 @@ namespace Y4NGZUpgrades.Weapons
             SupportGripPosition = new Vector3(-0.016639f, -0.091656f, -0.072359f),
             MinimumGripSeparation = 0.035f,
             UsesFixedVisualScale = true,
-            // 1.15 since 2026-08-06 (#135). The maintainer's live third-person verdict was that the pistol
+            // 1.15 since 2026-08-06 (#135). Lawson's live third-person verdict was that the pistol
             // reads "a tad bit too small". The size is DECLARED on this weapon rather than solved
             // (see UsesFixedVisualScale), so it is the only weapon where a size verdict has a dial
             // at all, and the dial is world-visual-only: Y4NGZ_X18Visual is a visual child of the
@@ -679,7 +703,7 @@ namespace Y4NGZUpgrades.Weapons
             // THE SPAN ORIENTS THIS WEAPON AND MUST NOT SIZE IT (§4.6.1, the X18 rule). Measured:
             // the palm span the authored hold produces on the body is 0.13707 m against a model
             // span of 0.07587 m, so a span-SOLVED scale would be 1.8065 and would ship a 0.6882 m
-            // revolver — 25 % longer than the size the maintainer playtested and accepted on 2026-07-09.
+            // revolver — 25 % longer than the size Lawson playtested and accepted on 2026-07-09.
             //
             // THE FIXED SCALE IS DERIVED, AND IT PRESERVES THAT ACCEPTED SIZE EXACTLY. This weapon
             // has never had a landmark row, so its world size comes from WeaponVisuals' legacy
@@ -708,6 +732,20 @@ namespace Y4NGZUpgrades.Weapons
             // The right hand holds the grip through fire and reload; the LEFT hand cups it and
             // leaves to work the reload. Anchor to the hand that never leaves.
             DominantHandCarries = true,
+
+            // THE SOLVE RESIDUAL, MOVED ONTO THE SUPPORT HAND (#474, Lawson's 2026-09-28 decision 1:
+            // keep the two-handed cup, tune it with an offset). The fixed scale above leaves the
+            // model span at 0.075867 * 1.4427 = 0.109453 m against the authored 0.13707 m palm span,
+            // so the support palm sits 0.027616 m past the model's support seat along the grip line
+            // — the logged supportResidual=0.0276m (2026-09-28 playtest) and the "support hand below
+            // the frame" in that video. In this frame that residual is
+            //     unit(SupportGripPosition - DominantGripPosition) = (-0.438081, -0.896645, 0.064125)
+            //     * 0.027616 / 1.4427                               = (-0.008386, -0.017164, 0.001227)
+            // and translating the model by it lands the support seat on the left palm (residual
+            // ~0). The cost is the same 2.76 cm on the dominant seat, mostly up the grip toward the
+            // frame; the calibration line prints both residuals. Any fraction f of this vector
+            // splits it as support (1 - f) * 2.76 cm / dominant f * 2.76 cm.
+            ThirdPersonOffsetPosition = new Vector3(-0.008386f, -0.017164f, 0.001227f),
 
             HasTriggerFace = false,
 

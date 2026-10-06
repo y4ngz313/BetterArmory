@@ -97,6 +97,46 @@ namespace BetterArmory
             // in RenamedKeys for why no value is carried across.
             ("Weapon: ", "Damage Near"),
             ("Weapon: ", "Damage Far"),
+            // #401 turned the flame thrower's tick pair into one rate, "Enemy Damage Per Second".
+            // Retired, not renamed: every profile that ever launched has "1" and "1" written into
+            // it, and carrying either across would keep the rejected ~2 per second alive.
+            ("Weapon: ", "Enemy Damage Per Tick"),
+            ("Weapon: ", "Damage Tick Interval Seconds"),
+        };
+
+        /// <summary>
+        /// 0 = a profile written before this stamp existed, i.e. every config file shipped up to and
+        /// including 1.0.4.
+        /// 1 = the dev/debug spawn keys ship disabled (#353).
+        /// </summary>
+        internal const int CurrentDevDefaultsVersion = 1;
+
+        internal const string DevDefaultsSection = "Advanced";
+        internal const string DevDefaultsKey = "Dev Defaults Version";
+
+        /// <summary>
+        /// Keys whose DEFAULT changed from "on" to "off" for release, with the exact value they used
+        /// to ship at (#353).
+        ///
+        /// A default only reaches a player who has no config file. Every profile that ever launched
+        /// 1.0.4 has "Dev Spawn Enabled = true" written into it verbatim, so flipping the literal in
+        /// <see cref="Plugin"/> would leave the entire installed base dev-spawning weapons and free
+        /// ammunition — the exact silent-stale-value failure <c>UpgradePriceMigration</c> exists for
+        /// on the Upgrades side. This is neither a rename (<see cref="RenamedKeys"/>: the
+        /// value follows the setting) nor a retirement (<see cref="RetiredKeys"/>: the setting is
+        /// gone). The setting stays, and its value is reset once.
+        ///
+        /// <b>Only the stale shipped value is touched, and only once.</b> A stored value that is not
+        /// the old default is a deliberate edit and is left alone, and the stamp below means a player
+        /// who turns dev spawning back on after the reset keeps it on across every later boot.
+        /// </summary>
+        internal static readonly (string Section, string Key, string ShippedOnValue)[] RetiredDevDefaults =
+        {
+            ("Weapons", "Dev Spawn Enabled", "true"),
+            ("Weapons", "Dev Auto Spawn", "true"),
+            // Not a spawner, but the same class of problem: it hands out free rounds on equip.
+            ("Weapons", "Dev Grant Shells When Empty", "8"),
+            ("Ammo", "Dev Spawn Key Enabled", "true"),
         };
 
         /// <summary>Raw contents of this plugin's config file as it was BEFORE any bind ran, or an
@@ -285,6 +325,147 @@ namespace BetterArmory
                     $"and are otherwise inert: {e.Message}");
                 return 0;
             }
+        }
+
+        /// <summary>
+        /// Reset every <see cref="RetiredDevDefaults"/> entry that still holds the value it shipped
+        /// at before the default flipped, then stamp the file so this never runs again. Returns how
+        /// many values were reset.
+        ///
+        /// Call AFTER <see cref="Apply"/> and <see cref="PruneRetiredKeys"/>: Apply may itself be the
+        /// pass that carries an old dev-spawn value in from the pre-split file, and it must land
+        /// before this decides what the entry holds.
+        ///
+        /// The stamp is bound here rather than in <c>BindConfig</c> on purpose — it is bookkeeping,
+        /// not a setting, and binding it after Apply keeps it out of that pass's entry walk.
+        /// </summary>
+        internal static int ResetRetiredDevDefaults(ConfigFile config)
+        {
+            if (config == null || RetiredDevDefaults.Length == 0)
+                return 0;
+
+            ConfigEntry<int> stamp;
+            try
+            {
+                stamp = config.Bind(
+                    DevDefaultsSection, DevDefaultsKey, 0,
+                    "Bookkeeping, not a setting. Records which one-time default resets have already " +
+                    "been applied to this file so they are never re-applied over a deliberate edit. " +
+                    "Lower it only to force those resets to run again.");
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning(
+                    $"{LogPrefix} Could not bind the dev-defaults stamp; dev/debug settings in this " +
+                    $"file are left exactly as they are: {e.Message}");
+                return 0;
+            }
+
+            if (stamp.Value >= CurrentDevDefaultsVersion)
+                return 0;
+
+            int reset = 0;
+            foreach (KeyValuePair<ConfigDefinition, ConfigEntryBase> pair in config)
+            {
+                ConfigDefinition definition = pair.Key;
+                ConfigEntryBase entry = pair.Value;
+                if (definition == null || entry == null)
+                    continue;
+
+                foreach (var retired in RetiredDevDefaults)
+                {
+                    if (!string.Equals(definition.Section, retired.Section, StringComparison.Ordinal)
+                        || !string.Equals(definition.Key, retired.Key, StringComparison.Ordinal))
+                    {
+                        continue;
+                    }
+
+                    try
+                    {
+                        object shippedOn = TomlTypeConverter.ConvertToValue(
+                            retired.ShippedOnValue, entry.SettingType);
+
+                        // Anything other than the old shipped value is a deliberate edit and stands.
+                        if (!Equals(entry.BoxedValue, shippedOn) || Equals(entry.DefaultValue, shippedOn))
+                            break;
+
+                        entry.BoxedValue = entry.DefaultValue;
+                        reset++;
+                        Plugin.Log?.LogInfo(
+                            $"{LogPrefix} Reset [{definition.Section}] {definition.Key} from its " +
+                            $"retired dev default {retired.ShippedOnValue} to {entry.DefaultValue}.");
+                    }
+                    catch (Exception e)
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"{LogPrefix} Could not reset [{definition.Section}] {definition.Key}; " +
+                            $"its stored value stands: {e.Message}");
+                    }
+
+                    break;
+                }
+            }
+
+            // Stamped whether or not anything changed: a fresh file already holds the new defaults,
+            // and re-walking it every boot only risks undoing a later edit.
+            stamp.Value = CurrentDevDefaultsVersion;
+
+            try
+            {
+                config.Save();
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"{LogPrefix} Could not save the dev-defaults reset: {e.Message}");
+            }
+
+            if (reset > 0)
+            {
+                Plugin.Log?.LogMessage(
+                    $"{LogPrefix} Turned off {reset} dev/debug setting(s) that shipped enabled in " +
+                    "earlier versions. Re-enable them in the config file if you were using them " +
+                    "deliberately; they will not be reset again.");
+            }
+
+            return reset;
+        }
+
+        /// <summary>Carry the 1.0.8 presentation tuning into saved profiles once, preserving custom values.</summary>
+        internal static int RetuneFlamethrowerDefaults(ConfigFile config)
+        {
+            if (config == null)
+                return 0;
+            int changed = 0;
+            try
+            {
+                ConfigEntry<int> stamp = config.Bind("Advanced", "Flamethrower Presentation Version", 0,
+                    "Internal revision for one-time flame presentation default updates.");
+                if (stamp.Value >= 1)
+                    return 0;
+
+                foreach (KeyValuePair<ConfigDefinition, ConfigEntryBase> pair in config)
+                {
+                    if (pair.Key.Section != "Flamethrower Stream" || pair.Value.SettingType != typeof(float))
+                        continue;
+                    float value = (float)pair.Value.BoxedValue;
+                    bool oldDefault = (pair.Key.Key == "Light Lumens" && value == 2400f) ||
+                        (pair.Key.Key == "Release Seconds" && value == 0.6f);
+                    if (oldDefault && !Equals(pair.Value.BoxedValue, pair.Value.DefaultValue))
+                    {
+                        pair.Value.BoxedValue = pair.Value.DefaultValue;
+                        changed++;
+                    }
+                }
+                stamp.Value = 1;
+                config.Save();
+                if (changed > 0)
+                    Plugin.Log?.LogMessage($"{LogPrefix} Updated {changed} saved flame presentation default(s) for 1.0.8; custom values preserved.");
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning($"{LogPrefix} Flame presentation migration failed: {exception.Message}");
+            }
+            return changed;
         }
 
         private static string Compose(string section, string key) => section + "::" + key;

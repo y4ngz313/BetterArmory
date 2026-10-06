@@ -12,7 +12,7 @@ namespace Y4NGZUpgrades.Weapons
     /// component) rather than a transform offset. The first implementation offset the camera's
     /// localEulerAngles in LateUpdate; LC rewrites camera pitch from <c>cameraUp</c> every frame,
     /// so the offset was stomped and re-applied on alternating writers and READ AS VIBRATION
-    /// (the maintainer, live, 2026-07-30: "doesn't actually raise the crosshair/viewpoint up, it just
+    /// (Lawson, live, 2026-07-30: "doesn't actually raise the crosshair/viewpoint up, it just
     /// vibrates"). Writing <c>cameraUp</c> itself — the PanicSlidePatch precedent — means LC
     /// renders the kicked pitch as the real look angle: the crosshair genuinely climbs, mouse
     /// input composes with it, and nothing fights the write.
@@ -112,11 +112,14 @@ namespace Y4NGZUpgrades.Weapons
         // 1.0, not 0.1: sustained MX16A4 fire leaves 0.1-0.4 deg of residue after nearly every
         // burst, and at the old threshold each one wrote a "healing started/complete" pair —
         // 236 janitor lines in one session's log (#180), disk I/O and string composition on the
-        // firing path. Ordinary burst residue now folds into the 60 s suppressed-heal summary;
-        // only a genuinely anomalous residue (a stuck writer, a fight with another camera mod)
-        // still logs individually.
+        // firing path. Only a genuinely anomalous residue (a stuck writer, a fight with another
+        // camera mod) logs; ordinary burst residue is healed silently (#475 H4).
         private const float ResidueIndividualLogThresholdDegrees = 1.0f;
         private const float ResidueSafetyCapDegrees = 10f;
+        // Every third-person-to-first-person hand-back passes through a large camera local yaw for
+        // a frame or two (-57 to 121 deg, five times in the 2026-09-28 round). Only a residue the
+        // janitor declines that outlasts this is a stuck camera worth a log line.
+        private const float BeyondSafetyCapLogAfterSeconds = 1f;
         private const float ResidueHealingSpeed = 8f;
         private const float ParkourCooldownSeconds = 0.75f;
         // Ladders and other special interacts drive the camera themselves — the ladder coroutine
@@ -126,7 +129,6 @@ namespace Y4NGZUpgrades.Weapons
         // way AFTER the climb: vanilla's final write lands a frame or two after
         // inSpecialInteractAnimation clears, so the same cooldown shape parkour uses covers it.
         private const float SpecialInteractCooldownSeconds = 0.75f;
-        private const float SuppressedHealSummaryIntervalSeconds = 60f;
 
         private enum JanitorState
         {
@@ -144,9 +146,6 @@ namespace Y4NGZUpgrades.Weapons
             Healing,
         }
 
-        private static bool _cameraUpFieldResolved;
-        private static System.Reflection.FieldInfo _cameraUpField;
-
         /// <summary>Spring portion of the kick still owed back to the baseline, degrees
         /// (x = pitch, negative = up; y = yaw). The full kick is applied to the look state the
         /// moment it lands; this tracks how much of it recovery will pull back out.</summary>
@@ -158,9 +157,8 @@ namespace Y4NGZUpgrades.Weapons
         private bool _currentHealLogged;
         private float _parkourCooldownUntil;
         private float _specialInteractCooldownUntil;
-        private int _suppressedMicroHealCount;
-        private float _suppressedMicroHealMaxResidue;
-        private float _nextSuppressedHealSummaryAt;
+        private float _beyondSafetyCapSince;
+        private bool _beyondSafetyCapLogged;
 
         /// <summary>
         /// How far the muzzle is currently off the aim the player will recover to, degrees. This is
@@ -298,18 +296,12 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
             }
 
-            ResolveCameraUpField();
-            if (_cameraUpField == null)
-                return false;
-
-            float cameraUp;
-            try { cameraUp = (float)_cameraUpField.GetValue(player); }
-            catch { return false; }
-
+            // Direct field access through the publicized game assembly (#475 M2); the reflection
+            // read and write it replaced boxed a float twice per recoil frame.
             // Same clamp band PanicSlidePatch uses for this field; LC re-clamps on its own next
             // input tick anyway.
-            float newUp = Mathf.Clamp(cameraUp + pitchDelta, -80f, 80f);
-            try { _cameraUpField.SetValue(player, newUp); } catch { return false; }
+            float newUp = Mathf.Clamp(player.cameraUp + pitchDelta, -80f, 80f);
+            player.cameraUp = newUp;
 
             Vector3 e = transform.localEulerAngles;
             e.x = newUp;
@@ -324,34 +316,17 @@ namespace Y4NGZUpgrades.Weapons
             return true;
         }
 
-        private static void ResolveCameraUpField()
-        {
-            if (_cameraUpFieldResolved)
-                return;
-
-            _cameraUpFieldResolved = true;
-            _cameraUpField = typeof(PlayerControllerB).GetField(
-                "cameraUp",
-                System.Reflection.BindingFlags.Instance
-                | System.Reflection.BindingFlags.Public
-                | System.Reflection.BindingFlags.NonPublic);
-            if (_cameraUpField == null)
-            {
-                Plugin.Log?.LogWarning(
-                    "[Y4NGZWeapons.recoil] PlayerControllerB.cameraUp not found; recoil kicks disabled.");
-            }
-        }
-
+        /// <summary>
+        /// Heals camera local Y/Z contamination left by other writers. Runs every LateUpdate, so the
+        /// common frame — nothing to heal and no heal to close out — returns before the interaction
+        /// session queries (#475 H4). The gates keep their order: each one that owns the camera or
+        /// arms a cooldown is checked before residue is read against them.
+        /// </summary>
         private void TickResidueJanitor()
         {
-            Vector3 e = transform.localEulerAngles;
-            float yaw = SignedAngle(e.y);
-            float roll = SignedAngle(e.z);
-            FlushSuppressedMicroHealSummaryIfDue();
-
             if (!(Plugin.WeaponsCameraResidueJanitor?.Value ?? true))
             {
-                LogJanitorSkip(JanitorState.ConfigDisabled, "config_disabled", yaw, roll);
+                EnterJanitorState(JanitorState.ConfigDisabled);
                 return;
             }
 
@@ -360,11 +335,7 @@ namespace Y4NGZUpgrades.Weapons
                 || localPlayer.gameplayCamera == null
                 || localPlayer.gameplayCamera.transform != transform)
             {
-                LogJanitorSkip(
-                    JanitorState.CameraUnavailable,
-                    "camera_unavailable",
-                    yaw,
-                    roll);
+                EnterJanitorState(JanitorState.CameraUnavailable);
                 return;
             }
 
@@ -375,40 +346,42 @@ namespace Y4NGZUpgrades.Weapons
             {
                 _specialInteractCooldownUntil =
                     Time.unscaledTime + SpecialInteractCooldownSeconds;
-                LogJanitorSkip(
-                    JanitorState.SpecialInteractActive,
-                    "special_interact_active",
-                    yaw,
-                    roll);
+                EnterJanitorState(JanitorState.SpecialInteractActive);
                 return;
             }
 
             if (Time.unscaledTime < _specialInteractCooldownUntil)
             {
-                LogJanitorSkip(
-                    JanitorState.SpecialInteractCooldown,
-                    "special_interact_cooldown",
-                    yaw,
-                    roll);
+                EnterJanitorState(JanitorState.SpecialInteractCooldown);
                 return;
             }
 
             if (SlideAnimationBridge.IsActive(localPlayer))
             {
                 _parkourCooldownUntil = Time.unscaledTime + ParkourCooldownSeconds;
-                LogJanitorSkip(JanitorState.ParkourActive, "parkour_active", yaw, roll);
+                EnterJanitorState(JanitorState.ParkourActive);
                 return;
             }
 
             if (Time.unscaledTime < _parkourCooldownUntil)
             {
-                LogJanitorSkip(JanitorState.ParkourCooldown, "parkour_cooldown", yaw, roll);
+                EnterJanitorState(JanitorState.ParkourCooldown);
                 return;
             }
 
             if (_kickActive)
             {
-                LogJanitorSkip(JanitorState.KickActive, "kick_active", yaw, roll);
+                EnterJanitorState(JanitorState.KickActive);
+                return;
+            }
+
+            Vector3 e = transform.localEulerAngles;
+            float yaw = SignedAngle(e.y);
+            float roll = SignedAngle(e.z);
+            float maxResidue = Mathf.Max(Mathf.Abs(yaw), Mathf.Abs(roll));
+            if (maxResidue <= ResidueEpsilonDegrees && _janitorState != JanitorState.Healing)
+            {
+                EnterJanitorState(JanitorState.WithinEpsilon);
                 return;
             }
 
@@ -421,34 +394,32 @@ namespace Y4NGZUpgrades.Weapons
                     InteractionAnimationPresentationKind.DedicatedLocalViewmodel,
                     out _))
             {
-                LogJanitorSkip(JanitorState.SessionActive, "session_active", yaw, roll);
+                EnterJanitorState(JanitorState.SessionActive);
                 return;
             }
 
-            float maxResidue = Mathf.Max(Mathf.Abs(yaw), Mathf.Abs(roll));
             if (maxResidue <= ResidueEpsilonDegrees)
             {
-                if (_janitorState == JanitorState.Healing)
-                {
-                    transform.localEulerAngles = new Vector3(e.x, 0f, 0f);
-                    LogCurrentHealComplete(yaw, roll);
-                    _janitorState = JanitorState.WithinEpsilon;
-                }
-                else
-                {
-                    LogJanitorSkip(JanitorState.WithinEpsilon, "within_epsilon", yaw, roll);
-                }
-
+                // Only reached mid-heal: close it out on an exact zero.
+                transform.localEulerAngles = new Vector3(e.x, 0f, 0f);
+                LogCurrentHealComplete(yaw, roll);
+                _janitorState = JanitorState.WithinEpsilon;
                 return;
             }
 
             if (maxResidue >= ResidueSafetyCapDegrees)
             {
-                LogJanitorSkip(
-                    JanitorState.BeyondSafetyCap,
-                    "beyond_safety_cap",
-                    yaw,
-                    roll);
+                EnterJanitorState(JanitorState.BeyondSafetyCap);
+                if (!_beyondSafetyCapLogged
+                    && Time.unscaledTime - _beyondSafetyCapSince >= BeyondSafetyCapLogAfterSeconds)
+                {
+                    _beyondSafetyCapLogged = true;
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZWeapons.recoil] camera residue janitor declining a residue beyond " +
+                        $"the {ResidueSafetyCapDegrees:0} deg safety cap for over " +
+                        $"{BeyondSafetyCapLogAfterSeconds:0.#} s: localY={yaw:0.0000} localZ={roll:0.0000}");
+                }
+
                 return;
             }
 
@@ -461,10 +432,6 @@ namespace Y4NGZUpgrades.Weapons
                     Plugin.Log?.LogInfo(
                         $"[Y4NGZWeapons.recoil] camera residue janitor healing started " +
                         $"localY={yaw:0.0000} localZ={roll:0.0000}");
-                }
-                else
-                {
-                    RecordSuppressedMicroHeal(maxResidue);
                 }
 
                 _janitorState = JanitorState.Healing;
@@ -497,46 +464,21 @@ namespace Y4NGZUpgrades.Weapons
             _currentHealLogged = false;
         }
 
-        private void RecordSuppressedMicroHeal(float startingResidue)
-        {
-            if (_suppressedMicroHealCount == 0)
-                _nextSuppressedHealSummaryAt =
-                    Time.unscaledTime + SuppressedHealSummaryIntervalSeconds;
-
-            _suppressedMicroHealCount++;
-            _suppressedMicroHealMaxResidue =
-                Mathf.Max(_suppressedMicroHealMaxResidue, startingResidue);
-        }
-
-        private void FlushSuppressedMicroHealSummaryIfDue()
-        {
-            if (_suppressedMicroHealCount == 0
-                || Time.unscaledTime < _nextSuppressedHealSummaryAt)
-            {
-                return;
-            }
-
-            Plugin.Log?.LogInfo(
-                $"[Y4NGZWeapons.recoil] camera residue janitor suppressed micro-heal summary " +
-                $"count={_suppressedMicroHealCount} " +
-                $"maxResidue={_suppressedMicroHealMaxResidue:0.0000}");
-            _suppressedMicroHealCount = 0;
-            _suppressedMicroHealMaxResidue = 0f;
-            _nextSuppressedHealSummaryAt = 0f;
-        }
-
-        private void LogJanitorSkip(
-            JanitorState state,
-            string reason,
-            float yaw,
-            float roll)
+        /// <summary>A state the janitor passes through without healing. Silent: every one of them
+        /// is routine, and the per-flip Info line they used to write was ~100 lines a round.
+        /// Leaving <see cref="JanitorState.Healing"/> this way abandons the heal, so its
+        /// completion line is not owed.</summary>
+        private void EnterJanitorState(JanitorState state)
         {
             if (_janitorState == state)
                 return;
 
-            Plugin.Log?.LogInfo(
-                $"[Y4NGZWeapons.recoil] camera residue janitor skip={reason} " +
-                $"localY={yaw:0.0000} localZ={roll:0.0000}");
+            if (state == JanitorState.BeyondSafetyCap)
+            {
+                _beyondSafetyCapSince = Time.unscaledTime;
+                _beyondSafetyCapLogged = false;
+            }
+
             _currentHealLogged = false;
             _janitorState = state;
         }
@@ -560,9 +502,8 @@ namespace Y4NGZUpgrades.Weapons
             _currentHealLogged = false;
             _parkourCooldownUntil = 0f;
             _specialInteractCooldownUntil = 0f;
-            _suppressedMicroHealCount = 0;
-            _suppressedMicroHealMaxResidue = 0f;
-            _nextSuppressedHealSummaryAt = 0f;
+            _beyondSafetyCapSince = 0f;
+            _beyondSafetyCapLogged = false;
         }
     }
 }

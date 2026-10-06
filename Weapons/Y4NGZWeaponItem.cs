@@ -22,7 +22,26 @@ namespace Y4NGZUpgrades.Weapons
 
         internal WeaponConfig Config => _config ??= WeaponCatalog.ById(ConfigId);
 
-        internal ShotgunItem Shotgun => _shotgun != null ? _shotgun : (_shotgun = GetComponent<ShotgunItem>());
+        /// <summary>
+        /// Null once the weapon is destroyed. Awake caches the component, so the lazy branch only
+        /// runs when that cache is Unity-null — which in practice means the weapon's network object
+        /// is gone (leave/rejoin, host shutdown) and <c>this</c> is destroyed with it. GetComponent
+        /// on a destroyed component throws, and callers such as
+        /// <see cref="WeaponFirstPersonAnimation"/>'s liveness check rely on this getter to report
+        /// "dead" rather than raise (#411).
+        /// </summary>
+        internal ShotgunItem Shotgun
+        {
+            get
+            {
+                if (_shotgun != null)
+                    return _shotgun;
+                if (this == null)
+                    return null;
+
+                return _shotgun = GetComponent<ShotgunItem>();
+            }
+        }
 
         string IY4NGZFpWeapon.FpConfigId => ConfigId;
 

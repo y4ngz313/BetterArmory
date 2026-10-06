@@ -80,6 +80,10 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         public AudioClip[] FireMechanicalClips;
         public float[] FireMechanicalClipDelaySeconds;
+        /// <summary>The mechanical counterpart of <see cref="ApplyAuthoredGainToFireClips"/>: false
+        /// when the clips are the loose unity-gain mix (the Heavy Shotgun's pump, #473), true for
+        /// the quieter bundled FPSAnimationPack samples (the Kar98K's bolt).</summary>
+        public bool ApplyAuthoredGainToFireMechanicalClips = true;
 
         /// <summary>
         /// Full reload sequences, chosen by whether the slide was locked back. These are complete
@@ -91,6 +95,13 @@ namespace Y4NGZUpgrades.Weapons
         public AudioClip ReloadStageStartClip;
         public AudioClip ReloadStageLoopClip;
         public AudioClip ReloadStageEndClip;
+        /// <summary>The staged-reload counterpart of <see cref="ApplyAuthoredGainToFireClips"/>, and
+        /// false for exactly the same weapons. The stage slots are filled from either route — the
+        /// Kar98K's from its bundle, the Heavy Shotgun's and Revolver's from the loose .ogg set — so
+        /// the gain correction cannot be decided from the slot alone. Without this the loose reload
+        /// cues took the 1.6x correction their own fire clips are exempt from, which put the Heavy
+        /// Shotgun's slug-in and rack ABOVE the gunshot they bracket (#356).</summary>
+        public bool ApplyAuthoredGainToReloadClips = true;
 
         private int _fireClipCursor;
 
@@ -104,9 +115,26 @@ namespace Y4NGZUpgrades.Weapons
 
         public bool IsReloading { get; private set; }
 
+        /// <summary>
+        /// Owner-local: this client's own <see cref="ReloadRoutine"/> is still running. The
+        /// authority for owner-side input gating (#355), because <see cref="IsReloading"/> alone
+        /// cannot carry it — <see cref="ApplyShot"/> clears that flag unconditionally, which is
+        /// exactly right for a remote client (it never ran the routine, and its copy is set by
+        /// <see cref="OnRemoteReload"/>) but leaves the owner's flag false while the coroutine is
+        /// still committing rounds. Reading the coroutine handle instead is immune to that clear
+        /// and never set on a non-owner, so the replicated application path is untouched.
+        /// </summary>
+        private bool ReloadInFlight => _reloadRoutine != null;
+
         internal EnemyAI HeldByEnemy { get; private set; }
 
         private WeaponConfig _config;
+        /// <summary>Owner-local: the earliest <c>Time.time</c> at which a trigger press is accepted.
+        /// Since #355 it carries both terms — the authored cadence and the post-shot mechanical
+        /// cycle — because they answer the same question and keeping them in one field is what stops
+        /// a caller from testing one and charging the other. #79 added a third writer of the same
+        /// window — the rack owed by an interrupted reload. Written only through
+        /// <see cref="HoldFireGate"/>.</summary>
         private float _nextFireTime;
         /// <summary>Owner-local: the use button is held on a <see cref="WeaponFireMode.FullAutoHitscan"/>
         /// weapon. Never set for other fire modes, so semi-auto behavior is untouched.</summary>
@@ -115,8 +143,33 @@ namespace Y4NGZUpgrades.Weapons
         private uint _lastAppliedShotId;
         private Coroutine _reloadRoutine;
         private Coroutine _reloadAudioRoutine;
+        /// <summary>Owner-local: the staged commit loop has drawn every shell it is going to, so the
+        /// only thing <see cref="ReloadRoutine"/> still owes is its trailing
+        /// <see cref="WeaponConfig.ReloadEndSeconds"/>. <see cref="TryInterruptReload"/> reads this
+        /// to refuse an interrupt that could no longer save a shell. Set once per reload by the
+        /// staged branch, cleared by <see cref="ReloadRoutine"/>'s first frame and by
+        /// <see cref="StopReload"/>.</summary>
+        private bool _reloadCommitsDone;
+        /// <summary>Owner-local: rounds the current reload has committed into <see cref="Magazine"/>.
+        /// Reset when <see cref="BeginReload"/> starts one. Lets a server correction that lands
+        /// mid-reload rebase the count instead of erasing those rounds (#475 M13).</summary>
+        private int _reloadCommittedRounds;
+        /// <summary>The running cue schedule has already played <see cref="ReloadStageEndClip"/>.
+        /// Read on remote clients by <see cref="OnRemoteReload"/>, which owes the rack only when it
+        /// cancels a schedule that had not reached it. Written by
+        /// <see cref="PlayStagedReloadAudio"/>.</summary>
+        private bool _reloadCueRackPlayed;
+        /// <summary>Sleight of Hand's duration scale for the reload in progress (#443): resolved by
+        /// the owner in <see cref="BeginReload"/>, taken off the reload message on a remote client,
+        /// and back to 1 once the reload ends or is cancelled. 1 means the authored timing.</summary>
+        private float _reloadDurationScale = 1f;
         private PlayerControllerB _previousPlayerHeldBy;
+        /// <summary>The item's own source: reload cues, safety, dry fire, the mechanical Foley and
+        /// vanilla's grab/pocket/drop. Its pitch is never touched.</summary>
         private AudioSource _audio;
+        /// <summary>Gunshots only, created at the first shot; see
+        /// <see cref="WeaponSoundRegistry.AddShotSource"/>.</summary>
+        private AudioSource _shotAudio;
         private bool _loadedFromSave;
         /// <summary>An external host (<see cref="WeaponHostingApi.InitializeDroppedWeapon"/>, #168)
         /// authored this instance's magazine and safety before <see cref="Start"/> could. Same
@@ -320,12 +373,11 @@ namespace Y4NGZUpgrades.Weapons
             if (IsOwner && Config != null && Config.FireMode == WeaponFireMode.FullAutoHitscan)
                 _triggerHeld = buttonDown;
 
-            if (!buttonDown || !IsOwner || IsReloading)
+            if (!buttonDown || !IsOwner)
             {
                 if (WeaponVfxDiagnostics.Once("activate.gated"))
                     WeaponVfxDiagnostics.Emit(
-                        $"ItemActivate returned early: buttonDown={buttonDown} isOwner={IsOwner} " +
-                        $"isReloading={IsReloading}.");
+                        $"ItemActivate returned early: buttonDown={buttonDown} isOwner={IsOwner}.");
                 return;
             }
 
@@ -337,13 +389,44 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            // Ahead of the reload and safety branches below, not after them (#355). Those two
+            // branches are the only ones that answer a press with feedback — a dry-fire click, or a
+            // whole reload — and a press that arrives mid-rack is not a refusal the player needs
+            // told about: they are watching the cycle that refused it. Leaving this check where it
+            // used to sit, under both of them, meant a spammed trigger on an emptied weapon still
+            // started a reload part way through the pump, and a spammed trigger with the safety on
+            // still machine-gunned DryFireClip. A press inside the window is now silently dropped.
+            //
+            // It is also ahead of the interrupt below, and has to be: an interrupt is the player
+            // saying "stop loading and shoot", so only a press that was otherwise eligible to fire
+            // may spend a reload. A press inside the post-shot window would have been dropped
+            // whatever the weapon was doing, and dropping it must stay cheaper than cancelling a
+            // reload with it — otherwise a held or spammed trigger destroys the reload it started.
+            if (Time.time < _nextFireTime)
+                return;
+
+            // Ahead of the reload gate below, because on an interruptible weapon a press during the
+            // per-shell loop is not a press to refuse (#79). It never fires this frame: the abort
+            // still owes the closing rack, and TryInterruptReload holds the trigger shut for it.
+            if (TryInterruptReload(config))
+                return;
+
+            if (IsReloading || ReloadInFlight)
+            {
+                if (WeaponVfxDiagnostics.Once("activate.reloading"))
+                    WeaponVfxDiagnostics.Emit(
+                        $"ItemActivate returned early: isReloading={IsReloading} " +
+                        $"reloadInFlight={ReloadInFlight}.");
+                return;
+            }
+
             if (Magazine <= 0)
             {
                 if (WeaponVfxDiagnostics.Once("activate.empty"))
                     WeaponVfxDiagnostics.Emit(
                         $"ItemActivate branch=RELOAD (magazine empty, reserve=" +
                         $"{AmmoReserve.Get(config.AmmoType)} {config.AmmoType}).");
-                BeginReload();
+                BeginReload(fromTrigger: true);
                 return;
             }
 
@@ -352,13 +435,14 @@ namespace Y4NGZUpgrades.Weapons
                 if (WeaponVfxDiagnostics.Once("activate.safety"))
                     WeaponVfxDiagnostics.Emit("ItemActivate branch=SAFETY ON (dry fire; press Q to disengage).");
                 PlayLocalClip(DryFireClip, 1f);
+                // The click is feedback, so it obeys the trigger's own cadence or it stacks one copy
+                // of DryFireClip per frame the button is held. The authored interval only, never
+                // ChargeFireGate's mechanical window: nothing cycled, so nothing owes a cycle.
+                HoldFireGate(config.ResolveFireInterval());
                 return;
             }
 
-            if (Time.time < _nextFireTime)
-                return;
-
-            _nextFireTime = Time.time + config.ResolveFireInterval();
+            ChargeFireGate(config);
             FireOnce(config);
         }
 
@@ -383,18 +467,118 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             WeaponConfig config = Config;
-            if (config == null || IsReloading || SafetyOn || Magazine <= 0)
+            if (config == null || IsReloading || ReloadInFlight || SafetyOn || Magazine <= 0)
                 return; // burst pauses; the click path owns dry-fire and reload feedback
 
             if (Time.time < _nextFireTime)
                 return;
 
-            _nextFireTime = Time.time + config.ResolveFireInterval();
+            ChargeFireGate(config);
             FireOnce(config);
+        }
+
+        /// <summary>
+        /// Owner-local. Closes the trigger until the LONGER of the authored cadence and the
+        /// weapon's post-shot mechanical cycle has run (#355), so no weapon fires faster than the
+        /// cycle the player can see and hear — the Heavy Shotgun's pump used to be out-run by its
+        /// own 0.7 s cooldown, and the Kar98K's bolt-close Foley used to be interrupted by the next
+        /// shot 29 ms before it played.
+        ///
+        /// The mechanical delays are folded in from the live clip table rather than trusted to the
+        /// config alone: <see cref="FireMechanicalClipDelaySeconds"/> is the actual schedule
+        /// <see cref="PlayFireMechanicalAudio"/> will run, so a bundle retune moves the gate with
+        /// it. <see cref="WeaponConfig.FireCycleSeconds"/> carries the weapons that have no
+        /// mechanical clips at all, and is the floor when the bundle fails to load.
+        /// </summary>
+        private void ChargeFireGate(WeaponConfig config)
+        {
+            float window = config.ResolveFireInterval();
+            window = Mathf.Max(window, Mathf.Max(0f, config.FireCycleSeconds));
+
+            if (FireMechanicalClipDelaySeconds != null)
+                for (int i = 0; i < FireMechanicalClipDelaySeconds.Length; i++)
+                    window = Mathf.Max(window, FireMechanicalClipDelaySeconds[i]);
+
+            HoldFireGate(window);
+        }
+
+        /// <summary>Owner-local. The single writer of <see cref="_nextFireTime"/>. Never shortens an
+        /// open window: two cycles can be owed at once — an interrupted reload owes its rack while a
+        /// shot still owes its own cycle — and the trigger has to wait out the longer of them.</summary>
+        private void HoldFireGate(float seconds)
+        {
+            _nextFireTime = Mathf.Max(_nextFireTime, Time.time + Mathf.Max(0f, seconds));
+        }
+
+        /// <summary>
+        /// Owner-local. A trigger press during the per-shell loop of an interruptible reload stops
+        /// loading (#79) instead of being swallowed by the reload gate. Everything already committed
+        /// stays committed — <see cref="CommitReloadRounds"/> consumed the reserve and raised
+        /// <see cref="Magazine"/> one shell at a time, and <see cref="StopReload"/> republishes that
+        /// count — and no further shell is drawn.
+        ///
+        /// The press does NOT also fire. The closing rack is still owed, so the trigger is held for
+        /// <see cref="WeaponConfig.ReloadEndSeconds"/> exactly as a shot holds it for its own cycle,
+        /// and the rack cue plays here because the aborted coroutine never reached it. A second
+        /// press after the rack fires normally.
+        ///
+        /// <see cref="ReloadInFlight"/>, not <see cref="IsReloading"/>: <see cref="ApplyShot"/>
+        /// clears that flag on every client. Owner-only by its caller; remote clients are told the
+        /// reload ended by the publish inside <see cref="StopReload"/>.
+        ///
+        /// The window closes before the routine does. Once the staged loop has committed its last
+        /// shell there is nothing left for an interrupt to save, and the cue schedule has already
+        /// sounded the rack — so aborting inside the trailing
+        /// <see cref="WeaponConfig.ReloadEndSeconds"/> would play a second rack over the first and
+        /// re-charge a gate the routine was about to release anyway. That press falls through to
+        /// the reload gate and is dropped; the weapon fires on the next one, no later than it would
+        /// have.
+        /// </summary>
+        private bool TryInterruptReload(WeaponConfig config)
+        {
+            if (config == null || !config.ReloadIsInterruptible || !ReloadInFlight)
+                return false;
+
+            // Nothing uncommitted left to abort — see the trailing-window paragraph above.
+            if (_reloadCommitsDone)
+                return false;
+
+            // Nothing to shoot with is not a reason to stop loading: an interrupt here would leave
+            // the player holding an empty weapon with no way to finish the reload but to start it
+            // over. The staged loop commits the first shell before any of the others, so this stops
+            // being true one beat in.
+            if (Magazine <= 0)
+                return false;
+
+            // Nor is a press that could never have become a shot. With the safety on the trigger
+            // answers with a click and nothing else, so letting it abort a reload would destroy the
+            // reload without giving the player the shot they traded it for. The press falls through
+            // to the reload gate below, which is where every other press during a reload already
+            // ends up; the safety click is what a press gets once the reload is done.
+            if (SafetyOn)
+                return false;
+
+            // Captured before StopReload: the owed rack runs at the same Sleight of Hand pace as
+            // the reload it closes.
+            float durationScale = _reloadDurationScale;
+            StopReload();
+
+            AudioClip rack = ReloadStageEndClip != null ? ReloadStageEndClip : ReloadFinishClip;
+            PlayLocalClip(rack, ReloadStageEndClip != null ? StageClipVolume(rack) : 1f);
+            HoldFireGate(LguFirearmMath.ScaleReloadBeat(config.ReloadEndSeconds, durationScale));
+            return true;
         }
 
         private void FireOnce(WeaponConfig config)
         {
+            // Owner-side input gate, and deliberately NOT a test of IsReloading alone: ApplyShot
+            // clears that flag on every client the moment a shot resolves, so on the owner it can
+            // read false while ReloadRoutine is still running. See ReloadInFlight. Remote clients
+            // never reach here — they replay published shots through OnRemoteShot — so nothing
+            // replicated is gated by this.
+            if (IsReloading || ReloadInFlight)
+                return;
+
             if (!TryGetShotRay(out Vector3 origin, out Vector3 forward))
             {
                 if (WeaponVfxDiagnostics.Once("fire.noray"))
@@ -440,9 +624,13 @@ namespace Y4NGZUpgrades.Weapons
                 _nextShotId = 1u;
 
             _lastAppliedShotId = shotId;
-            ApplyShot(shotId, origin, forward, spreadDegrees, playerHeldBy);
+            // Late Game Upgrades (#443): only this client knows its rank, so the modifiers are
+            // resolved here and carried on the shot exactly like the cone above.
+            LguShotModifiers lgu = BetterArmory.LguFirearmBridge.ResolveShotModifiers(
+                playerHeldBy, heldByEnemy: HeldByEnemy != null);
+            ApplyShot(shotId, origin, forward, spreadDegrees, playerHeldBy, lgu);
 
-            Y4NGZWeaponNet.PublishShot(NetworkObjectId, shotId, origin, forward, spreadDegrees);
+            Y4NGZWeaponNet.PublishShot(NetworkObjectId, shotId, origin, forward, spreadDegrees, lgu);
             PublishState();
 
             // Charge the fire term for the NEXT shot. Owner-local, like every other input to the
@@ -503,9 +691,11 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>Resolve a shot on this client: ballistics, audio, noise, recoil.
         /// <paramref name="spreadDegrees"/> is the shooter's resolved cone, which travelled with the
-        /// shot so every machine traces the same pattern (#113).</summary>
+        /// shot so every machine traces the same pattern (#113). <paramref name="lgu"/> is the
+        /// shooter's Late Game Upgrades modifiers, carried the same way (#443).</summary>
         private void ApplyShot(
-            uint shotId, Vector3 origin, Vector3 forward, float spreadDegrees, PlayerControllerB firedBy)
+            uint shotId, Vector3 origin, Vector3 forward, float spreadDegrees, PlayerControllerB firedBy,
+            LguShotModifiers lgu)
         {
             WeaponConfig config = Config;
             if (config == null)
@@ -553,19 +743,31 @@ namespace Y4NGZUpgrades.Weapons
             // and keying them off one pair is what stops them from ever disagreeing. On a remote
             // client both the local-player and the active-interaction tests fail, so the flash falls
             // back to the world model, which is exactly what that client has on screen.
-            WeaponMuzzleFlash.Play(
-                gameObject,
-                Landmarks,
-                MuzzleFlashPrefabName,
-                forward,
-                (Plugin.WeaponsMuzzleFlashScale != null ? Plugin.WeaponsMuzzleFlashScale.Value : 1f)
-                    * Mathf.Max(0.01f, MuzzleFlashScale),
-                this,
-                playerHeldBy);
+            // Isolated so a cosmetic failure can never cancel the ballistics below or the caller's
+            // PublishShot. Before BetterArmory-public #1's guard existed, an exception escaping here
+            // was exactly the "animation and sound but no pellets" failure.
+            try
+            {
+                WeaponMuzzleFlash.Play(
+                    gameObject,
+                    Landmarks,
+                    MuzzleFlashPrefabName,
+                    forward,
+                    (Plugin.WeaponsMuzzleFlashScale != null ? Plugin.WeaponsMuzzleFlashScale.Value : 1f)
+                        * Mathf.Max(0.01f, MuzzleFlashScale),
+                    this,
+                    playerHeldBy);
+            }
+            catch (System.Exception e)
+            {
+                if (WeaponVfxDiagnostics.Once("fire.muzzleflashthrew"))
+                    WeaponVfxDiagnostics.Emit(
+                        "Muzzle flash threw; ballistics continue: " + e.Message);
+            }
 
             uint seed = Y4NGZWeaponNet.DeriveSeed(NetworkObjectId, shotId);
             List<WeaponHit> hits = Y4NGZWeaponBallistics.ResolveShot(
-                this, config, origin, forward, seed, spreadDegrees, firedBy);
+                this, config, origin, forward, seed, spreadDegrees, firedBy, lgu);
 
             // Gate 4 reads `hits` for decals, impact bursts and debris — resolved once above so
             // those systems never re-trace the same shot. Bursts are the first consumer; decals
@@ -581,15 +783,18 @@ namespace Y4NGZUpgrades.Weapons
 
         private void PlayShotAudio(WeaponConfig config)
         {
-            if (_audio == null)
-                _audio = GetComponent<AudioSource>();
+            // Its own source, because the per-shot pitch below applies to every one-shot a source
+            // plays: on the shared item source it carried into the pump, the reload cues and the
+            // drop that followed (#473).
+            if (_shotAudio == null)
+                _shotAudio = WeaponSoundRegistry.AddShotSource(gameObject);
 
             AudioClip shot = PickFireClip(out bool shotAuthored);
-            if (_audio != null && shot != null)
+            if (_shotAudio != null && shot != null)
             {
-                _audio.pitch = Random.Range(0.94f, 1.06f);
-                _audio.PlayOneShot(shot, ClipVolume(shotAuthored));
-                WalkieTalkie.TransmitOneShotAudio(_audio, shot, 0.85f);
+                _shotAudio.pitch = Random.Range(0.94f, 1.06f);
+                _shotAudio.PlayOneShot(shot, ClipVolume(shotAuthored));
+                WalkieTalkie.TransmitOneShotAudio(_shotAudio, shot, 0.85f);
             }
 
             // Deliberately outside the clip check. Enemies react to the shot, not to whether this
@@ -627,7 +832,7 @@ namespace Y4NGZUpgrades.Weapons
                         ? Mathf.Max(0f, FireMechanicalClipDelaySeconds[i])
                         : 0f;
                 if (delay <= 0f)
-                    PlayLocalClip(clip, ClipVolume(authored: true));
+                    PlayLocalClip(clip, ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
                 else
                     StartCoroutine(PlayFireMechanicalClipAfterDelay(clip, delay));
             }
@@ -636,12 +841,13 @@ namespace Y4NGZUpgrades.Weapons
         private IEnumerator PlayFireMechanicalClipAfterDelay(AudioClip clip, float delaySeconds)
         {
             yield return new WaitForSeconds(delaySeconds);
-            PlayLocalClip(clip, ClipVolume(authored: true));
+            PlayLocalClip(clip, ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
         }
 
         /// <summary>A shot published by another client. Resolves cosmetics everywhere and — on the
         /// server — the authoritative enemy damage.</summary>
-        internal void OnRemoteShot(uint shotId, Vector3 origin, Vector3 forward, float spreadDegrees)
+        internal void OnRemoteShot(
+            uint shotId, Vector3 origin, Vector3 forward, float spreadDegrees, LguShotModifiers lgu)
         {
             // The owner already applied this locally before publishing. Applying it again would
             // double the damage and double the audio.
@@ -649,7 +855,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             Magazine = Mathf.Max(0, Magazine - 1);
-            ApplyShot(shotId, origin, forward, spreadDegrees, playerHeldBy);
+            ApplyShot(shotId, origin, forward, spreadDegrees, playerHeldBy, lgu);
         }
 
         // -----------------------------------------------------------------------------------------
@@ -679,7 +885,9 @@ namespace Y4NGZUpgrades.Weapons
 
             WeaponConfig config = Config;
             int capacity = config != null ? config.MagazineSize : 1;
-            if (!IsReloading && Magazine < capacity)
+            // Both terms, matching the fire path and BeginReload: ApplyShot clears IsReloading on
+            // every client, so a shot resolved mid-reload leaves it false while the routine runs.
+            if (!IsReloading && !ReloadInFlight && Magazine < capacity)
                 BeginReload();
         }
 
@@ -705,9 +913,15 @@ namespace Y4NGZUpgrades.Weapons
             PublishState();
         }
 
-        private void BeginReload()
+        /// <param name="fromTrigger">The press came from the use button, whose cadence this method
+        /// is then allowed to charge. False for the dedicated reload key, which has no cadence of
+        /// its own and must never push <see cref="_nextFireTime"/>.</param>
+        private void BeginReload(bool fromTrigger = false)
         {
-            if (!IsOwner || IsReloading)
+            // ReloadInFlight, not IsReloading alone: ApplyShot clears that flag on every client, so
+            // on the owner it reads false while ReloadRoutine is still running. Same authority the
+            // fire path uses.
+            if (!IsOwner || IsReloading || ReloadInFlight)
                 return;
 
             WeaponConfig config = Config;
@@ -726,6 +940,15 @@ namespace Y4NGZUpgrades.Weapons
             if (drawn <= 0)
             {
                 PlayLocalClip(DryFireClip, 1f);
+                // Same cadence hold as the safety click, and only for the trigger: an empty reserve
+                // is the state a player holds the trigger down in, and that branch is reached once
+                // per press with nothing else to rate-limit it. The authored interval only — no
+                // round cycled. The reload key is NOT rate-limited by the fire gate; charging it
+                // from there let a tapped [R] on an exhausted reserve push _nextFireTime forward
+                // faster than it elapsed and hold the trigger shut indefinitely. That path keeps the
+                // dry click and nothing else.
+                if (fromTrigger)
+                    HoldFireGate(config.ResolveFireInterval());
                 return;
             }
 
@@ -736,14 +959,25 @@ namespace Y4NGZUpgrades.Weapons
             // whole ReloadSeconds window. PROVEN IN GAME 2026-07-27: a second trigger inside that
             // window recomputed magazineAfter from the still-unchanged Magazine, cancelled the first
             // routine, and committed 1 round — spending the entire reserve to chamber one
-            // ("reload drew 7 ... 7/7" immediately followed by "reload drew 1 ... 1/7").
+            // ("reload drew 7 ... 7/7" immediately followed by "reload drew 1 ... 1/7"). The
+            // ReloadInFlight term added to the guard above refuses that second press before it
+            // reaches here; this call stays and stays ordered first because the cue schedule
+            // outlives its routine — PlayStagedReloadAudio nulls its own handle only after the
+            // trailing ReloadEndSeconds — so a reload started in that gap would otherwise run with
+            // the previous reload's cues still playing over it.
             StopReload();
 
             IsReloading = true;
-            Y4NGZWeaponNet.PublishReload(NetworkObjectId, starting: true, magazineAfter: magazineAfter);
+            _reloadCommittedRounds = 0;
+            // Sleight of Hand (#443): fixed for the whole reload, so a rank change mid-reload
+            // cannot desync the owner's beats from the remote audio.
+            _reloadDurationScale = BetterArmory.LguFirearmBridge.ResolveReloadDurationScale(
+                playerHeldBy, heldByEnemy: HeldByEnemy != null);
+            Y4NGZWeaponNet.PublishReload(
+                NetworkObjectId, starting: true, magazineAfter: magazineAfter, _reloadDurationScale);
 
             _reloadRoutine = StartCoroutine(
-                ReloadRoutine(config, wasEmpty: Magazine <= 0, roundsDrawn: drawn));
+                ReloadRoutine(config, wasEmpty: Magazine <= 0, roundsDrawn: drawn, _reloadDurationScale));
 
             Plugin.Log?.LogInfo(
                 $"[Y4NGZNative] {config.DisplayName} reload staged {drawn} {config.AmmoType} " +
@@ -752,17 +986,21 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         private IEnumerator ReloadRoutine(
-            WeaponConfig config, bool wasEmpty, int roundsDrawn)
+            WeaponConfig config, bool wasEmpty, int roundsDrawn, float durationScale)
         {
-            WeaponThirdPersonAnimation.OnNativeReloadStarted(
-                this, playerHeldBy, wasEmpty, roundsDrawn);
+            _reloadCommitsDone = false;
+            float playbackSpeed = LguFirearmMath.ReloadPlaybackSpeed(durationScale);
+            // The world prop follows the third-person body, not the gameplay: the body's hands work
+            // its moving parts, and the body only speeds up when an Interactions build accepts it.
+            float bodySpeed = WeaponThirdPersonAnimation.OnNativeReloadStarted(
+                this, playerHeldBy, wasEmpty, roundsDrawn, playbackSpeed);
             SetBodyBool("ReloadShotgun", value: true);
             WeaponFirstPersonAnimation.OnWeaponReloadStarted(
-                this, playerHeldBy, wasEmpty, roundsDrawn);
-            _propAnimation?.PlayReload(wasEmpty, roundsDrawn);
+                this, playerHeldBy, wasEmpty, roundsDrawn, playbackSpeed);
+            _propAnimation?.PlayReload(wasEmpty, roundsDrawn, bodySpeed);
             if (config.HasStagedReload && HasStagedReloadAudio)
                 _reloadAudioRoutine = StartCoroutine(
-                    PlayStagedReloadAudio(config, wasEmpty, roundsDrawn));
+                    PlayStagedReloadAudio(config, wasEmpty, roundsDrawn, durationScale));
             else
             {
                 AudioClip take = PickReloadClip(wasEmpty, out bool takeAuthored);
@@ -771,34 +1009,75 @@ namespace Y4NGZUpgrades.Weapons
 
             if (config.HasStagedReload)
             {
-                yield return new WaitForSeconds(Mathf.Max(0f, config.ReloadStartSeconds));
+                // Beats timed from ONE origin on ONE clock, the same scheme, clock and starting
+                // frame as PlayStagedReloadAudio (#354/#356/#473). A chain of WaitForSeconds
+                // resumes on the first frame at or after each deadline, so a commit loop built from
+                // them drifts a frame per beat away from the cue coroutine it is supposed to
+                // coincide with — and these two loops have to stay coincident, because the cue IS
+                // the announcement of the commit. See ReloadElapsed for which clock that is.
+                float origin = Time.time;
+                float beat = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadStartSeconds), durationScale);
+                while (ReloadElapsed(origin, durationScale) < beat)
+                    yield return null;
+
                 // A staged weapon with no authored empty duration keeps the per-round loop when
                 // the magazine ran dry — see WeaponConfig.HasStagedEmptyReload. Without the gate
                 // the Revolver's commonest reload (five empty chambers) would take the Kar98K's
                 // one-motion branch, land all five rounds at once, and play one chamber sound.
                 if (wasEmpty && config.HasStagedEmptyReload)
                 {
-                    float middle = Mathf.Max(0f, config.ReloadEmptySeconds
-                        - config.ReloadStartSeconds - config.ReloadEndSeconds);
-                    yield return new WaitForSeconds(middle);
+                    beat += LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadEmptySeconds
+                        - config.ReloadStartSeconds - config.ReloadEndSeconds), durationScale);
+                    while (ReloadElapsed(origin, durationScale) < beat)
+                        yield return null;
                     CommitReloadRounds(config, roundsDrawn);
                 }
                 else
                 {
-                    float perRound = Mathf.Max(0f, config.ReloadPerRoundSeconds);
+                    // The round is committed at the HEAD of its beat, which is the instant
+                    // PlayStagedReloadAudio plays that beat's loop cue (#356). Committing at the
+                    // TAIL put every cue one whole ReloadPerRoundSeconds ahead of the round it
+                    // announced — the Heavy Shotgun's slug-in sounded 0.9 s before the shell it
+                    // described reached the tube — and made an interrupted reload drop the shell
+                    // the player had just heard load.
+                    float perRound = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadPerRoundSeconds), durationScale);
                     for (int i = 0; i < roundsDrawn; i++)
                     {
-                        yield return new WaitForSeconds(perRound);
                         if (CommitReloadRounds(config, 1) <= 0)
+                        {
+                            // The cue coroutine is on its own fixed roundsDrawn schedule and cannot
+                            // see this. Left running it announces shells that never entered the tube
+                            // and racks long after gameplay stopped, so the schedule is cancelled
+                            // and the rack is played here instead — the audible sequence ends on the
+                            // same frame the loading does. Owner-side only; remotes are brought to
+                            // the same place by the finish PublishReload below.
+                            if (_reloadAudioRoutine != null)
+                            {
+                                StopCoroutine(_reloadAudioRoutine);
+                                _reloadAudioRoutine = null;
+                                PlayLocalClip(ReloadStageEndClip, StageClipVolume(ReloadStageEndClip));
+                            }
                             break;
+                        }
+                        beat += perRound;
+                        while (ReloadElapsed(origin, durationScale) < beat)
+                            yield return null;
                     }
                 }
-                yield return new WaitForSeconds(Mathf.Max(0f, config.ReloadEndSeconds));
+
+                // Every shell this reload was ever going to draw is in the tube, whether the loop
+                // ran out of rounds or out of reserve. Only the closing rack's duration is left, so
+                // TryInterruptReload has nothing to save from here on.
+                _reloadCommitsDone = true;
+
+                beat += LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadEndSeconds), durationScale);
+                while (ReloadElapsed(origin, durationScale) < beat)
+                    yield return null;
             }
             else
             {
-                yield return new WaitForSeconds(
-                    Mathf.Max(0.1f, config.ResolveReloadDuration(wasEmpty, roundsDrawn)));
+                yield return new WaitForSeconds(Mathf.Max(0.1f, LguFirearmMath.ScaleReloadBeat(
+                    config.ResolveReloadDuration(wasEmpty, roundsDrawn), durationScale)));
                 CommitReloadRounds(config, roundsDrawn);
             }
 
@@ -811,8 +1090,11 @@ namespace Y4NGZUpgrades.Weapons
                 PlayLocalClip(ReloadFinishClip, 1f);
             // Releases a slide left locked open by the last round.
             _propAnimation?.PlayRest();
+            RestoreReloadPlaybackSpeed();
 
-            Y4NGZWeaponNet.PublishReload(NetworkObjectId, starting: false, magazineAfter: Magazine);
+            Y4NGZWeaponNet.PublishReload(
+                NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale);
+            _reloadDurationScale = 1f;
             PublishState();
             AmmoCounterHud.RequestImmediateRefresh();
         }
@@ -834,6 +1116,7 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             Magazine += count;
+            _reloadCommittedRounds += count;
             PublishState();
             AmmoCounterHud.RequestImmediateRefresh();
             return count;
@@ -843,7 +1126,9 @@ namespace Y4NGZUpgrades.Weapons
         /// path that can interrupt one: pocket, discard, despawn, round end.</summary>
         private void StopReload()
         {
-            if (_reloadRoutine != null)
+            _reloadCommitsDone = false;
+            bool cancelledRoutine = _reloadRoutine != null;
+            if (cancelledRoutine)
             {
                 StopCoroutine(_reloadRoutine);
                 _reloadRoutine = null;
@@ -854,29 +1139,51 @@ namespace Y4NGZUpgrades.Weapons
                 _reloadAudioRoutine = null;
             }
 
-            bool wasReloading = IsReloading;
+            // EITHER term, because the two disagree on the owner: ApplyShot clears IsReloading on
+            // every client, so a shot resolved mid-reload leaves the flag false while the coroutine
+            // still runs. Gating on the flag alone let this method kill the routine and then tell
+            // nobody, leaving remote clients in a reload pose that never ends and their Magazine at
+            // the pre-reload count. A cancelled coroutine always publishes its end state.
+            bool wasReloading = cancelledRoutine || IsReloading;
             if (wasReloading)
             {
                 IsReloading = false;
                 PlayerControllerB holder = playerHeldBy ?? _previousPlayerHeldBy;
                 SetBodyBool("ReloadShotgun", value: false, holder);
                 _propAnimation?.PlayRest();
+                RestoreReloadPlaybackSpeed();
             }
 
             if (wasReloading && IsOwner)
             {
-                Y4NGZWeaponNet.PublishReload(NetworkObjectId, starting: false, magazineAfter: Magazine);
+                Y4NGZWeaponNet.PublishReload(
+                    NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale);
                 PublishState();
                 AmmoCounterHud.RequestImmediateRefresh();
             }
+
+            _reloadDurationScale = 1f;
         }
 
-        internal void OnRemoteReload(bool starting, int magazineAfter)
+        internal void OnRemoteReload(bool starting, int magazineAfter, float durationScale)
         {
             if (IsOwner)
                 return; // the owner drives its own reload
 
             IsReloading = starting;
+
+            // Every path in here supersedes whatever cue schedule is already running, and neither
+            // branch used to stop it. A start overwrote the handle and left the old coroutine
+            // playing unreferenced; a finish — which is what an owner-side interrupt sends — left
+            // the schedule to play slug-in cues for shells that were never loaded and a rack after
+            // the one the owner already played. Cleared the same way StopReload does.
+            bool cancelledCueSchedule = _reloadAudioRoutine != null;
+            if (cancelledCueSchedule)
+            {
+                StopCoroutine(_reloadAudioRoutine);
+                _reloadAudioRoutine = null;
+            }
+
             if (starting)
             {
                 // Magazine still carries the pre-reload count here, so the same empty/tac choice the
@@ -885,12 +1192,16 @@ namespace Y4NGZUpgrades.Weapons
                 WeaponConfig config = Config;
                 int roundsDrawn = Mathf.Max(1, magazineAfter - Magazine);
                 bool wasEmpty = Magazine <= 0;
-                WeaponThirdPersonAnimation.OnNativeReloadStarted(
-                    this, playerHeldBy, wasEmpty, roundsDrawn);
-                _propAnimation?.PlayReload(wasEmpty, roundsDrawn);
+                // The owner's Sleight of Hand scale (#443), so this client's cues and animation
+                // end when the owner's reload does.
+                _reloadDurationScale = durationScale;
+                float playbackSpeed = LguFirearmMath.ReloadPlaybackSpeed(durationScale);
+                float bodySpeed = WeaponThirdPersonAnimation.OnNativeReloadStarted(
+                    this, playerHeldBy, wasEmpty, roundsDrawn, playbackSpeed);
+                _propAnimation?.PlayReload(wasEmpty, roundsDrawn, bodySpeed);
                 if (config != null && config.HasStagedReload && HasStagedReloadAudio)
                     _reloadAudioRoutine = StartCoroutine(
-                        PlayStagedReloadAudio(config, wasEmpty, roundsDrawn));
+                        PlayStagedReloadAudio(config, wasEmpty, roundsDrawn, durationScale));
                 else
                 {
                     AudioClip remoteTake = PickReloadClip(wasEmpty, out bool remoteAuthored);
@@ -901,10 +1212,38 @@ namespace Y4NGZUpgrades.Weapons
             {
                 Magazine = magazineAfter;
                 SetBodyBool("ReloadShotgun", value: false);
-                if (!HasAuthoredReloadAudio)
+
+                // An owner-side interrupt arrives here as a finish, and the stop above kills a cue
+                // schedule that was still working through slug-ins. Left at that, this client hears
+                // the reload cut dead while the owner hears the rack TryInterruptReload plays for
+                // itself, so the rack is reproduced here.
+                //
+                // Both terms are load-bearing. _reloadCueRackPlayed keeps a normal completion from
+                // racking twice: the cue coroutine outlives the owner's finish publish by the
+                // trailing ReloadEndSeconds it is still waiting out, so it is routinely live — and
+                // cancelled — on a reload that ended cleanly, and the only thing separating the two
+                // cases is whether it already reached its own rack.
+                if (cancelledCueSchedule && !_reloadCueRackPlayed && ReloadStageEndClip != null)
+                    PlayLocalClip(ReloadStageEndClip, StageClipVolume(ReloadStageEndClip));
+                else if (!HasAuthoredReloadAudio)
                     PlayLocalClip(ReloadFinishClip, 1f);
                 _propAnimation?.PlayRest();
+                RestoreReloadPlaybackSpeed();
+                _reloadDurationScale = 1f;
             }
+        }
+
+        /// <summary>
+        /// Return the arms and third-person reload animation to normal speed (#443). Called
+        /// unconditionally beside every <c>PlayRest</c> that ends a reload, and keyed on this
+        /// weapon rather than on its holder, so a drop or disconnect that already cleared the
+        /// holder cannot leave a session scaled. The world prop needs nothing here:
+        /// <c>PlayRest</c> resets its animator speed.
+        /// </summary>
+        private void RestoreReloadPlaybackSpeed()
+        {
+            WeaponFirstPersonAnimation.OnWeaponReloadEnded(this);
+            WeaponThirdPersonAnimation.OnNativeReloadEnded(this);
         }
 
         // -----------------------------------------------------------------------------------------
@@ -1015,7 +1354,25 @@ namespace Y4NGZUpgrades.Weapons
             if (IsOwner && !authoritative)
                 return;
 
-            Magazine = magazine;
+            // A correction that lands while the owner's own reload is committing rounds (#475 M13)
+            // is rebased, not taken as-is: the server's count predates this reload (the owner's
+            // grab reached it before any reload message), so the rounds this reload has already
+            // drawn from the reserve go on top of it. Taking it raw erased those rounds; skipping it
+            // let the stale pre-grab count this correction exists to replace win again. The later
+            // commits still add on top and stay capped by the free space.
+            if (IsOwner && ReloadInFlight)
+            {
+                WeaponConfig config = Config;
+                int rebased = magazine + _reloadCommittedRounds;
+                Magazine = config != null
+                    ? Mathf.Clamp(rebased, 0, Mathf.Max(0, config.MagazineSize))
+                    : Mathf.Max(0, rebased);
+            }
+            else
+            {
+                Magazine = magazine;
+            }
+
             SafetyOn = safetyOn;
 
             // Never strand the owner's reload flag on from a correction: the coroutine that would
@@ -1101,6 +1458,12 @@ namespace Y4NGZUpgrades.Weapons
             return gain != null ? Mathf.Max(0f, gain.Value) : 1f;
         }
 
+        /// <summary>Playback volume for one staged-reload cue. A null slot still returns a volume
+        /// because <see cref="PlayLocalClip"/> is the thing that drops it; only a resolved clip that
+        /// is genuinely a bundled sample takes the authored-gain correction.</summary>
+        private float StageClipVolume(AudioClip clip) =>
+            ClipVolume(clip != null && ApplyAuthoredGainToReloadClips);
+
         /// <summary>True once this weapon has any authored reload take, which changes a reload from a
         /// start/finish bracket into one continuous sequence.</summary>
         private bool HasStagedReloadAudio =>
@@ -1110,29 +1473,106 @@ namespace Y4NGZUpgrades.Weapons
             ReloadTacClip != null || ReloadEmptyClip != null || HasStagedReloadAudio;
 
         private IEnumerator PlayStagedReloadAudio(
-            WeaponConfig config, bool wasEmpty, int roundsDrawn)
+            WeaponConfig config, bool wasEmpty, int roundsDrawn, float durationScale)
         {
-            PlayLocalClip(ReloadStageStartClip, ClipVolume(ReloadStageStartClip != null));
-            yield return new WaitForSeconds(Mathf.Max(0f, config.ReloadStartSeconds));
+            // Every beat is timed from ONE origin taken at reload start, never by chaining
+            // WaitForSeconds. A WaitForSeconds resumes on the first frame at or after its deadline,
+            // so a chain of them accumulates one frame of lateness per beat while the Animator that
+            // drives the visual beats keeps undrifted time. #354: that is a monotonically growing
+            // offset, worst on the weapon with the most beats — the Revolver spends seven waits on
+            // a full cylinder — which is why the cues read as late and progressively later rather
+            // than uniformly out. #473 put the beats on the prop Animator's own clock where there
+            // is one; see ReloadElapsed.
+            float origin = Time.time;
+            float beat = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadStartSeconds), durationScale);
+            _reloadCueRackPlayed = false;
+
+            // The opening cue may owe the animation some travel too (the Revolver's crane swings
+            // out for 0.5 s before it stops; see WeaponConfig.ReloadStartCueDelaySeconds). Spent
+            // inside the start phase, so it can never land after the first round's cue.
+            float startCueDelay = Mathf.Clamp(
+                LguFirearmMath.ScaleReloadBeat(config.ReloadStartCueDelaySeconds, durationScale), 0f, beat);
+            while (ReloadElapsed(origin, durationScale) < startCueDelay)
+                yield return null;
+            PlayLocalClip(ReloadStageStartClip, StageClipVolume(ReloadStageStartClip));
 
             // Gated on the same HasStagedEmptyReload as ReloadRoutine's commit loop, or the sound
             // and the rounds would disagree about how many beats the reload has.
             bool singleMotionEmpty = wasEmpty && config.HasStagedEmptyReload;
             int inserts = singleMotionEmpty ? 1 : Mathf.Max(1, roundsDrawn);
-            float middleDuration = singleMotionEmpty
+            float middleDuration = LguFirearmMath.ScaleReloadBeat(singleMotionEmpty
                 ? Mathf.Max(0f, config.ReloadEmptySeconds
                     - config.ReloadStartSeconds - config.ReloadEndSeconds)
-                : Mathf.Max(0f, config.ReloadPerRoundSeconds);
+                : Mathf.Max(0f, config.ReloadPerRoundSeconds), durationScale);
             for (int i = 0; i < inserts; i++)
             {
-                PlayLocalClip(ReloadStageLoopClip, ClipVolume(ReloadStageLoopClip != null));
-                yield return new WaitForSeconds(middleDuration);
+                while (ReloadElapsed(origin, durationScale) < beat)
+                    yield return null;
+                PlayLocalClip(ReloadStageLoopClip, StageClipVolume(ReloadStageLoopClip));
+                beat += middleDuration;
             }
 
-            PlayLocalClip(ReloadStageEndClip, ClipVolume(ReloadStageEndClip != null));
-            yield return new WaitForSeconds(Mathf.Max(0f, config.ReloadEndSeconds));
+            // The closing cue may owe the animation some travel before the action closes (the
+            // Heavy Shotgun's support hand returns from the tube to the fore-end before it racks;
+            // see WeaponConfig.ReloadEndCueDelaySeconds). The delay is spent INSIDE the end phase,
+            // so the schedule still ends on the same frame the commit loop does.
+            float endPhase = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadEndSeconds), durationScale);
+            float endCueDelay = Mathf.Clamp(
+                LguFirearmMath.ScaleReloadBeat(config.ReloadEndCueDelaySeconds, durationScale), 0f, endPhase);
+            while (ReloadElapsed(origin, durationScale) < beat + endCueDelay)
+                yield return null;
+            PlayLocalClip(ReloadStageEndClip, StageClipVolume(ReloadStageEndClip));
+            _reloadCueRackPlayed = true;
+
+            beat += endPhase;
+            while (ReloadElapsed(origin, durationScale) < beat)
+                yield return null;
             _reloadAudioRoutine = null;
         }
+
+        /// <summary>
+        /// Seconds into the running reload, on the scaled timeline its beats are written in (#473).
+        ///
+        /// The world prop's Animator is the clock whenever it can be: its reload state is started on
+        /// the same frame as the arms and the third-person body, so reading its own playhead keeps
+        /// the cues and commits on what the prop shows rather than on a parallel timer that merely
+        /// started together. Its playhead is in the take's authored seconds and the beats are
+        /// authored seconds times the Sleight of Hand scale, so the two agree only when the prop
+        /// runs at the pace that scale asks for, and
+        /// <see cref="WeaponPropAnimation.TryGetReloadClipSeconds"/> refuses otherwise. That refusal
+        /// is deliberate: until Y4NGZInteractions#46 the prop runs at authored pace while gameplay
+        /// runs the shorter reload, and following the prop there would quietly cancel the upgrade
+        /// (docs/weapons/17-lgu-firearm-upgrades.md).
+        ///
+        /// <c>Time.time</c> from <paramref name="origin"/> is the fallback: a weapon with no animated
+        /// prop (the Heavy Shotgun and the Revolver mount static meshes), a prop with no state for
+        /// this exact reload, the first frame before the Animator has applied the new state, or a
+        /// pace mismatch. Both clocks advance on the same frame delta, so a hand-over between them
+        /// costs at most a frame.
+        ///
+        /// The owner's round commits and the release of <see cref="ReloadInFlight"/> wait on this,
+        /// and a cosmetic Animator must not be able to hold gameplay hostage: a prop that stops
+        /// advancing (another mod zeroing its speed or culling it, a model hidden and shown again
+        /// mid-take) may lag wall time by at most <see cref="MaxPropClockLagSeconds"/>, after which
+        /// the reload keeps wall pace.
+        /// </summary>
+        private float ReloadElapsed(float origin, float durationScale)
+        {
+            float wall = Time.time - origin;
+            if (_propAnimation != null
+                && _propAnimation.TryGetReloadClipSeconds(
+                    LguFirearmMath.ReloadPlaybackSpeed(durationScale), out float clipSeconds))
+                return Mathf.Max(
+                    LguFirearmMath.ScaleReloadBeat(clipSeconds, durationScale),
+                    wall - MaxPropClockLagSeconds);
+
+            return wall;
+        }
+
+        /// <summary>How far the prop's reload playhead may fall behind wall time before
+        /// <see cref="ReloadElapsed"/> stops waiting for it. Well above any frame-level difference
+        /// between the two clocks, well below anything a player would read as a stuck reload.</summary>
+        private const float MaxPropClockLagSeconds = 0.25f;
 
         /// <summary>
         /// The reload take for the state the weapon was actually in. An empty magazine means the

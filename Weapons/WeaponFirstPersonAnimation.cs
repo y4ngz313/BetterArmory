@@ -5,7 +5,6 @@ using BepInEx;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
-using UnityEngine.InputSystem;
 using Y4NGZInteractions.InteractionAnimationApi;
 
 namespace Y4NGZUpgrades.Weapons
@@ -78,9 +77,15 @@ namespace Y4NGZUpgrades.Weapons
             PackDisplayName = "Y4NGZ Heavy Shotgun First Person",
             ArmsFireTrigger = "Y4NGZ_HeavyShotgun_Fire",
             ArmsReloadTrigger = "Y4NGZ_HeavyShotgun_Reload",
+            // Reload1..4 composites (#79, 2026-09-05): the bundle slices the accepted single-shell
+            // take at its measured frame 14-40 shell cycle and re-composes one take per shell
+            // count, so roundsDrawn now selects the arms AND prop take the same way it does on the
+            // Kar98K. The plain trigger above is kept wired to Reload1 in the bundle.
+            ArmsReloadRoundsTriggerPrefix = "Y4NGZ_HeavyShotgun_Reload",
             PropNameSubstring = "Y4NGZ_FPSHeavyShotgunProp",
             PropFireTrigger = "Y4NGZ_HeavyShotgunProp_Fire",
             PropReloadTrigger = "Y4NGZ_HeavyShotgunProp_Reload",
+            PropReloadRoundsTriggerPrefix = "Y4NGZ_HeavyShotgunProp_Reload",
             LeftHandAnchorChildName = "pump",
             FingerPosesFileName = "y4ngz-heavyshotgun-fp-finger-poses.json",
             PropMaterial = WeaponVisuals.GetHeavyShotgunMaterial,
@@ -331,7 +336,9 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Gates the periodic finger-curl log (#237). Off by default: it fired every two seconds for
         /// every held weapon, which is bench noise in a normal session. Set from the
-        /// "Weapons / Finger Curl Diagnostics" config key.
+        /// "Weapons / Finger Curl Diagnostics" config key. Also gates the rest of the hand-pose
+        /// diagnostics (#475): the per-equip finger-skinning scan and the two-second left-hand
+        /// anchor (<c>lh-diag</c>) line.
         /// </summary>
         internal static bool FingerCurlDiagnostics;
         // 0 since round 11b: arm-span normalization in the baker makes the authored pump
@@ -344,6 +351,13 @@ namespace Y4NGZUpgrades.Weapons
 
         private static readonly Dictionary<Renderer, bool> HiddenRendererStates = new Dictionary<Renderer, bool>();
 
+        /// <summary>The held weapon's own renderers, resolved once per session (#475 H1).
+        /// <see cref="HideHeldVisuals"/> runs every first-person frame, and resolving the set there
+        /// walked the model with GetComponentsInChildren and built a List and an array each time.
+        /// Cleared with <see cref="HiddenRendererStates"/> when the session ends.</summary>
+        private static GameObject _heldVisualsOwner;
+        private static Renderer[] _heldVisualRenderers = Array.Empty<Renderer>();
+
         public static Vector3 PropPosDeltaLive { get; set; } = Vector3.zero;
         public static Vector3 PropRotDeltaLive { get; set; } = Vector3.zero;
         public static float PropScaleMultLive { get; set; } = 1f;
@@ -352,6 +366,46 @@ namespace Y4NGZUpgrades.Weapons
         private static bool _startFailureLogged;
         private static bool _exitRequested;
         private static InteractionAnimationHandle _activeHandle = InteractionAnimationHandle.Empty;
+
+        // ---- Self-heal rate limiting (#378) ----
+        // TickLocalPlayer's self-heal restart runs off PlayerControllerB.Update, so an
+        // Interactions-side stop that BetterArmory did not ask for used to be restarted 1-2 frames
+        // later, unconditionally. When the condition that stopped the session was still true (a
+        // guard firing mid crouch transition) that became a per-frame start/stop storm: five full
+        // rig rebuilds and 203-transform pose restores in 52 frames, seen in game as a below-floor
+        // camera, detached arms and movement jitter. The restart is still wanted — the ladder and
+        // special-interact recovery cases depend on it — but it now costs a cooldown, escalates on
+        // repeat, and gives up until the weapon is equipped afresh.
+        /// <summary>Cooldown applied after the first external stop of a session.</summary>
+        private const float SelfHealBaseCooldownSeconds = 1f;
+        /// <summary>Ceiling for the doubling backoff (1 -> 2 -> 4 -> 8).</summary>
+        private const float SelfHealMaxCooldownSeconds = 8f;
+        /// <summary>A session that died externally sooner than this never settled; it counts toward
+        /// the escalation. Anything longer-lived is treated as a healthy session that later hit a
+        /// legitimate stop, and clears the escalation.</summary>
+        private const float SelfHealShortSessionSeconds = 1f;
+        /// <summary>Consecutive short-lived external stops after which self-heal gives up for this
+        /// weapon hold and waits for a fresh equip.</summary>
+        private const int SelfHealMaxConsecutiveShortStops = 3;
+
+        private static bool _interactionEndedHooked;
+        /// <summary>True while BetterArmory itself is inside a stop call, so the resulting
+        /// <c>InteractionEnded</c> is not mistaken for an external stop.</summary>
+        private static bool _internalStopInProgress;
+        private static float _sessionStartedUnscaledTime;
+        private static float _selfHealBlockedUntilUnscaledTime;
+        private static float _selfHealCooldownSeconds = SelfHealBaseCooldownSeconds;
+        private static int _selfHealConsecutiveShortStops;
+        private static bool _selfHealDisabledUntilReequip;
+        /// <summary>Throttles the deferral line to the first frame of each cooldown window.</summary>
+        private static bool _selfHealDeferralLoggedThisWindow;
+        /// <summary>Handle whose external stop was already accounted for, so the event hook and the
+        /// tick-side fallback cannot double-count the same session.</summary>
+        private static InteractionAnimationHandle _selfHealNotedStopHandle = InteractionAnimationHandle.Empty;
+        /// <summary>The grabbable this self-heal state belongs to. A change (including to none) is
+        /// the drop / switch-away signal that clears the escalation.</summary>
+        private static GrabbableObject _selfHealTrackedGrabbable;
+
         private static IY4NGZFpWeapon _activeWeapon;
         private static Animator _propAnimator;
         private static Transform _propRoot;
@@ -407,12 +461,20 @@ namespace Y4NGZUpgrades.Weapons
         /// switches on one line later in <c>Y4NGZWeaponBase.ReloadRoutine</c>; taking it as a
         /// parameter rather than re-deriving it here keeps one source of truth for "was the slide
         /// locked back", and the two can never disagree about which reload is playing.
+        /// <paramref name="playbackSpeed"/> is Sleight of Hand's speed-up for a native weapon's
+        /// reload (#443); 1 leaves the authored pace alone. The arms clip plays through the
+        /// Interactions session, which has no playback-speed call in the current API;
+        /// <see cref="InteractionPlaybackSpeed"/> uses one when a build provides it
+        /// (Y4NGZInteractions#46). The prop follows the arms rather than the gameplay, because the
+        /// hands grip its moving parts: a prop running ahead of arms that cannot speed up would be
+        /// the more visible fault.
         /// </summary>
         internal static void OnWeaponReloadStarted(
             IY4NGZFpWeapon weapon,
             PlayerControllerB reloadedBy,
             bool wasEmpty = false,
-            int roundsDrawn = 1)
+            int roundsDrawn = 1,
+            float playbackSpeed = 1f)
         {
             if (!IsEnabled() || !IsAlive(weapon) || !IsLocalPlayer(reloadedBy))
                 return;
@@ -440,6 +502,27 @@ namespace Y4NGZUpgrades.Weapons
 
             LCInteractionAnimationAPI.TryFireInteractionTrigger(_activeHandle, armsTrigger);
             FirePropTrigger(reloadedBy, propTrigger);
+            if (playbackSpeed != 1f)
+            {
+                bool armsScaled = InteractionPlaybackSpeed.TrySet(_activeHandle, playbackSpeed);
+                if (_propAnimator != null)
+                    _propAnimator.speed = armsScaled ? playbackSpeed : 1f;
+            }
+        }
+
+        /// <summary>
+        /// Return the arms and prop to their authored pace when a native reload ends or is
+        /// cancelled (#443). Keyed on the weapon's own session, never on the holder, so a drop or
+        /// disconnect that already cleared the holder cannot leave the session or prop scaled.
+        /// </summary>
+        internal static void OnWeaponReloadEnded(IY4NGZFpWeapon weapon)
+        {
+            if (!_activeHandle.IsValid || !SameWeapon(_activeWeapon, weapon))
+                return;
+
+            InteractionPlaybackSpeed.TrySet(_activeHandle, 1f);
+            if (_propAnimator != null)
+                _propAnimator.speed = 1f;
         }
 
         /// <summary>
@@ -524,6 +607,8 @@ namespace Y4NGZUpgrades.Weapons
                     return;
                 }
 
+                // A fresh equip is the signal that re-arms self-heal after it gave up (#378).
+                ResetSelfHealState("equip");
                 TryStartInteraction(weapon, player);
             }
             catch (Exception e)
@@ -546,6 +631,7 @@ namespace Y4NGZUpgrades.Weapons
                     return;
 
                 BeginInteractionExit(weapon);
+                ResetSelfHealState("pocket");
             }
             catch (Exception e)
             {
@@ -566,7 +652,8 @@ namespace Y4NGZUpgrades.Weapons
                 if (!IsLocalPlayer(player) && !SameWeapon(weapon, _activeWeapon))
                     return;
 
-                BeginInteractionExit(weapon);
+                StopForDiscard(weapon);
+                ResetSelfHealState("discard");
             }
             catch (Exception e)
             {
@@ -598,6 +685,8 @@ namespace Y4NGZUpgrades.Weapons
                 : null;
             if (heldObject != null)
                 TryGetWeapon(heldObject, out heldWeapon);
+
+            TrackSelfHealHold(heldObject);
 
             bool useThirdPerson = IsAlive(heldWeapon) &&
                 WeaponThirdPersonAnimation.ShouldUseLocalThirdPerson(
@@ -635,7 +724,8 @@ namespace Y4NGZUpgrades.Weapons
                     !heldObject.isPocketed &&
                     !player.isClimbingLadder &&
                     !player.inSpecialInteractAnimation &&
-                    !BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive())
+                    !BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive() &&
+                    IsSelfHealAllowedNow(heldWeapon))
                 {
                     TryStartInteraction(heldWeapon, player);
                 }
@@ -644,6 +734,7 @@ namespace Y4NGZUpgrades.Weapons
 
             if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
             {
+                NoteSessionLostIfExternal();
                 ClearInteractionState();
                 return;
             }
@@ -683,7 +774,6 @@ namespace Y4NGZUpgrades.Weapons
             if (_exitRequested)
                 return;
 
-            TickGloveBisect(player);
             HideHeldVisuals(_activeWeapon);
         }
 
@@ -729,6 +819,180 @@ namespace Y4NGZUpgrades.Weapons
                        configId,
                        WeaponCatalog.GrenadeLauncherId,
                        StringComparison.Ordinal);
+        }
+
+        /// <summary>
+        /// Subscribes once to the Interactions end-of-session event. Called from the start path, so
+        /// the API type is only touched after the soft dependency has already been proven present.
+        /// </summary>
+        private static void EnsureInteractionEndedHook()
+        {
+            if (_interactionEndedHooked)
+                return;
+
+            _interactionEndedHooked = true;
+            try
+            {
+                LCInteractionAnimationAPI.InteractionEnded += OnInteractionEnded;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.FP] interaction-ended hook failed: " + e.Message);
+            }
+        }
+
+        /// <summary>
+        /// The API reports why every session ended, which is what lets the rate limiter tell an
+        /// external stop (a guard, a presenter failure, someone else interrupting us) apart from
+        /// BetterArmory ending its own session. Stops we asked for are filtered out by
+        /// <see cref="_internalStopInProgress"/> (immediate stops) and <see cref="_exitRequested"/>
+        /// (the graceful exit's later natural end).
+        /// </summary>
+        private static void OnInteractionEnded(object sender, InteractionAnimationEndedEventArgs e)
+        {
+            try
+            {
+                if (e == null || !_activeHandle.IsValid || !e.Handle.Equals(_activeHandle))
+                    return;
+
+                if (_internalStopInProgress || _exitRequested)
+                    return;
+
+                NoteExternalStop(e.StopReason.ToString());
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.FP] interaction-ended handler threw: " + ex.Message);
+            }
+        }
+
+        /// <summary>
+        /// Fallback for a session observed inactive without the event having classified it, so the
+        /// limiter still engages if the end notification never reached us.
+        /// </summary>
+        private static void NoteSessionLostIfExternal()
+        {
+            if (_exitRequested || !_activeHandle.IsValid)
+                return;
+
+            if (_activeHandle.Equals(_selfHealNotedStopHandle))
+                return;
+
+            NoteExternalStop("unobserved");
+        }
+
+        private static void NoteExternalStop(string stopReason)
+        {
+            _selfHealNotedStopHandle = _activeHandle;
+
+            float now = Time.unscaledTime;
+            float sessionSeconds = Mathf.Max(0f, now - _sessionStartedUnscaledTime);
+            bool shortLived = sessionSeconds < SelfHealShortSessionSeconds;
+
+            if (shortLived)
+            {
+                _selfHealConsecutiveShortStops++;
+                if (_selfHealConsecutiveShortStops > 1 &&
+                    _selfHealCooldownSeconds < SelfHealMaxCooldownSeconds)
+                {
+                    _selfHealCooldownSeconds = Mathf.Min(
+                        _selfHealCooldownSeconds * 2f,
+                        SelfHealMaxCooldownSeconds);
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZWeapons.FP] self_heal_backoff_escalated: frame={Time.frameCount} " +
+                        $"stop_reason={stopReason} session_seconds={sessionSeconds:0.###} " +
+                        $"consecutive_short_stops={_selfHealConsecutiveShortStops} " +
+                        $"cooldown_seconds={_selfHealCooldownSeconds:0.###}");
+                }
+            }
+            else
+            {
+                // A session that lived a while and then stopped is the intended self-heal case
+                // (ladder, special interact). Charge the base cooldown only.
+                _selfHealConsecutiveShortStops = 0;
+                _selfHealCooldownSeconds = SelfHealBaseCooldownSeconds;
+            }
+
+            _selfHealBlockedUntilUnscaledTime = now + _selfHealCooldownSeconds;
+            _selfHealDeferralLoggedThisWindow = false;
+
+            if (!_selfHealDisabledUntilReequip &&
+                _selfHealConsecutiveShortStops >= SelfHealMaxConsecutiveShortStops)
+            {
+                _selfHealDisabledUntilReequip = true;
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeapons.FP] self_heal_disabled_pending_reequip: frame={Time.frameCount} " +
+                    $"stop_reason={stopReason} consecutive_short_stops={_selfHealConsecutiveShortStops} " +
+                    $"session_seconds={sessionSeconds:0.###} " +
+                    "detail='external stops keep killing short-lived sessions; waiting for a fresh equip'");
+            }
+            else
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeapons.FP] self_heal_external_stop: frame={Time.frameCount} " +
+                    $"stop_reason={stopReason} session_seconds={sessionSeconds:0.###} " +
+                    $"short_lived={shortLived} consecutive_short_stops={_selfHealConsecutiveShortStops} " +
+                    $"cooldown_seconds={_selfHealCooldownSeconds:0.###}");
+            }
+        }
+
+        private static bool IsSelfHealAllowedNow(IY4NGZFpWeapon weapon)
+        {
+            if (_selfHealDisabledUntilReequip)
+                return false;
+
+            float now = Time.unscaledTime;
+            if (now >= _selfHealBlockedUntilUnscaledTime)
+                return true;
+
+            if (!_selfHealDeferralLoggedThisWindow)
+            {
+                _selfHealDeferralLoggedThisWindow = true;
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeapons.FP] self_heal_deferred: frame={Time.frameCount} " +
+                    $"weapon={weapon?.FpConfigId} " +
+                    $"remaining_seconds={(_selfHealBlockedUntilUnscaledTime - now):0.###} " +
+                    $"cooldown_seconds={_selfHealCooldownSeconds:0.###} " +
+                    $"consecutive_short_stops={_selfHealConsecutiveShortStops}");
+            }
+
+            return false;
+        }
+
+        /// <summary>
+        /// Ties the escalation to one weapon hold. Any change of held grabbable — switched away,
+        /// dropped, or the hand emptied — is a fresh hold and clears the state.
+        /// </summary>
+        private static void TrackSelfHealHold(GrabbableObject heldObject)
+        {
+            if (_selfHealTrackedGrabbable == heldObject)
+                return;
+
+            _selfHealTrackedGrabbable = heldObject;
+            ResetSelfHealState("held_item_changed");
+        }
+
+        private static void ResetSelfHealState(string cause)
+        {
+            bool wasLimiting = _selfHealDisabledUntilReequip ||
+                               _selfHealConsecutiveShortStops > 0 ||
+                               Time.unscaledTime < _selfHealBlockedUntilUnscaledTime;
+
+            _selfHealBlockedUntilUnscaledTime = 0f;
+            _selfHealCooldownSeconds = SelfHealBaseCooldownSeconds;
+            _selfHealConsecutiveShortStops = 0;
+            _selfHealDisabledUntilReequip = false;
+            _selfHealDeferralLoggedThisWindow = false;
+            _selfHealNotedStopHandle = InteractionAnimationHandle.Empty;
+
+            if (wasLimiting)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeapons.FP] self_heal_state_reset: frame={Time.frameCount} " +
+                    $"cause={cause} cooldown_seconds={SelfHealBaseCooldownSeconds:0.###}");
+            }
         }
 
         private static void TickLocalPlayerLateUpdate(PlayerControllerB player)
@@ -877,7 +1141,9 @@ namespace Y4NGZUpgrades.Weapons
             if (_fingerPoseCachedLeftHand != _leftHandBone || _fingerPoseCachedRightHand != _rightHandBone)
             {
                 RebuildFingerPoseBindings(player);
-                LogFingerSkinningDiagnostics(player);
+                // A full SkinnedMeshRenderer scan and five log lines per equip: diagnostics only.
+                if (FingerCurlDiagnostics)
+                    LogFingerSkinningDiagnostics(player);
             }
 
             if (!_onBeforeRenderHooked)
@@ -1038,134 +1304,6 @@ namespace Y4NGZUpgrades.Weapons
             return string.Join("/", segments);
         }
 
-        // ---- Floating-glove renderer bisection (TEMPORARY debug, 2026-07-08) ----
-        // The open glove floating mid-frame has been position-invariant across every
-        // composition/finger/body-clip change (rounds 5-9), so it is not driven by anything
-        // we bake. Candidates: vanilla body LOD1/LOD2 (vanilla only shadow-hides LOD0 for
-        // the local player — the panic-slide mantle work already caught LOD1 drawing at the
-        // camera), the emote mod's scavEmoteSkeleton clone, or the FP arms Circle mesh.
-        // Pressing Insert while holding the weapon cycles disabling each candidate; whichever
-        // step makes the glove vanish names the mesh. Everything restores on drop/cycle-end.
-
-        private static int _gloveBisectStep;
-        private static readonly List<Renderer> _gloveBisectDisabled = new List<Renderer>();
-        private static bool _gloveBisectCandidatesLogged;
-
-        private static void TickGloveBisect(PlayerControllerB player)
-        {
-            Keyboard keyboard = Keyboard.current;
-            if (keyboard == null || !keyboard[Key.Insert].wasPressedThisFrame)
-                return;
-
-            if (!_gloveBisectCandidatesLogged)
-            {
-                _gloveBisectCandidatesLogged = true;
-                LogGloveBisectCandidates(player);
-            }
-
-            RestoreGloveBisect(logRestore: false);
-            _gloveBisectStep = (_gloveBisectStep + 1) % 4;
-
-            switch (_gloveBisectStep)
-            {
-                case 1:
-                    // thisPlayerModel included: the candidates dump showed it enabled with
-                    // shadows=On (camera-visible) — vanilla should have it ShadowsOnly locally.
-                    DisableForBisect(player.thisPlayerModel);
-                    DisableForBisect(player.thisPlayerModelLOD1);
-                    DisableForBisect(player.thisPlayerModelLOD2);
-                    break;
-                case 2:
-                    foreach (Transform t in player.gameObject.GetComponentsInChildren<Transform>(true))
-                    {
-                        if (t != null && t.name.IndexOf("scavEmoteSkeleton", StringComparison.OrdinalIgnoreCase) >= 0)
-                        {
-                            foreach (Renderer r in t.GetComponentsInChildren<Renderer>(true))
-                                DisableForBisect(r);
-                        }
-                    }
-                    break;
-                case 3:
-                    DisableForBisect(player.thisPlayerModelArms);
-                    break;
-            }
-
-            string what = _gloveBisectStep switch
-            {
-                1 => "vanilla body LOD1+LOD2",
-                2 => "emote-clone (scavEmoteSkeleton) renderers",
-                3 => "FP arms (thisPlayerModelArms / Circle)",
-                _ => "nothing (all restored — baseline)"
-            };
-            Plugin.Log?.LogInfo(
-                $"[Y4NGZWeapons.FP] glove-bisect step {_gloveBisectStep}: disabled {what} " +
-                $"({_gloveBisectDisabled.Count} renderer(s)). Screenshot now, then press Insert for the next step.");
-        }
-
-        private static void DisableForBisect(Renderer renderer)
-        {
-            if (renderer == null || !renderer.enabled)
-                return;
-            renderer.enabled = false;
-            _gloveBisectDisabled.Add(renderer);
-        }
-
-        private static void RestoreGloveBisect(bool logRestore = true)
-        {
-            foreach (Renderer renderer in _gloveBisectDisabled)
-            {
-                if (renderer != null)
-                    renderer.enabled = true;
-            }
-
-            if (logRestore && _gloveBisectDisabled.Count > 0)
-                Plugin.Log?.LogInfo($"[Y4NGZWeapons.FP] glove-bisect: restored {_gloveBisectDisabled.Count} renderer(s).");
-
-            _gloveBisectDisabled.Clear();
-            if (logRestore)
-                _gloveBisectStep = 0;
-        }
-
-        /// <summary>One-shot dump of every glove candidate's visibility state. If body
-        /// LOD1/LOD2 report enabled with shadowCastingMode=On, they are camera-visible for
-        /// the local player (vanilla only shadow-hides LOD0) — likely H2 without any toggling.</summary>
-        private static void LogGloveBisectCandidates(PlayerControllerB player)
-        {
-            try
-            {
-                void Dump(string label, Renderer r)
-                {
-                    if (r == null)
-                    {
-                        Plugin.Log?.LogInfo($"[Y4NGZWeapons.FP] glove-candidates: {label}=(null)");
-                        return;
-                    }
-                    Plugin.Log?.LogInfo(
-                        $"[Y4NGZWeapons.FP] glove-candidates: {label} path={BuildPathUnder(player.transform, r.transform)} " +
-                        $"enabled={r.enabled} shadows={r.shadowCastingMode}");
-                }
-
-                Dump("bodyLOD0", player.thisPlayerModel);
-                Dump("bodyLOD1", player.thisPlayerModelLOD1);
-                Dump("bodyLOD2", player.thisPlayerModelLOD2);
-                Dump("fpArms", player.thisPlayerModelArms);
-
-                foreach (Transform t in player.gameObject.GetComponentsInChildren<Transform>(true))
-                {
-                    if (t != null && t.name.IndexOf("scavEmoteSkeleton", StringComparison.OrdinalIgnoreCase) >= 0)
-                    {
-                        foreach (Renderer r in t.GetComponentsInChildren<Renderer>(true))
-                            Dump("emoteClone", r);
-                        break;
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] glove-candidates dump failed: " + ex.Message);
-            }
-        }
-
         private static bool HasActiveInteractionFor(IY4NGZFpWeapon weapon, PlayerControllerB player)
         {
             if (!_activeHandle.IsValid)
@@ -1173,6 +1311,7 @@ namespace Y4NGZUpgrades.Weapons
 
             if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
             {
+                NoteSessionLostIfExternal();
                 ClearInteractionState();
                 return false;
             }
@@ -1213,6 +1352,8 @@ namespace Y4NGZUpgrades.Weapons
             if (!EnsurePackRegistered())
                 return;
 
+            EnsureInteractionEndedHook();
+
             var request = new InteractionAnimationRequest
             {
                 Player = player,
@@ -1234,6 +1375,7 @@ namespace Y4NGZUpgrades.Weapons
             Plugin.ReloadWeaponFpPropConfig();
             _activeHandle = handle;
             _activeWeapon = weapon;
+            _sessionStartedUnscaledTime = Time.unscaledTime;
             RestoreMuzzleParticleTransform();
             ResetPropAttachState();
             ResetLeftHandGunAnchorState();
@@ -1278,13 +1420,61 @@ namespace Y4NGZUpgrades.Weapons
             if (!LCInteractionAnimationAPI.TryBeginInteractionExit(_activeHandle, out string reason))
             {
                 Plugin.Log?.LogWarning("[Y4NGZWeapons.FP] graceful exit rejected: " + reason);
-                LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, InteractionAnimationStopReason.Requested);
-                ClearInteractionState();
+                bool previousInternal = _internalStopInProgress;
+                _internalStopInProgress = true;
+                try
+                {
+                    LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, InteractionAnimationStopReason.Requested);
+                    ClearInteractionState();
+                }
+                finally
+                {
+                    _internalStopInProgress = previousInternal;
+                }
             }
             else
             {
                 _exitRequested = true;
             }
+
+            ResetSelfHealState("betterarmory_exit");
+        }
+
+        /// <summary>
+        /// Ends the first-person session on the drop frame when the weapon leaves the hand for
+        /// the world.
+        ///
+        /// A discard is not a pocket. Vanilla's <c>DiscardItem</c> re-materialises the real
+        /// weapon where it lands, so the graceful 0.3 s exit that <see cref="PocketItem_Postfix"/>
+        /// starts would keep the cloned interaction prop parented to hand.R for that whole
+        /// window — and frozen, because the movement parameter stops updating once the exit is
+        /// requested — leaving the player looking at the gun on the floor and a motionless copy
+        /// in the hand until the session's Stop finally destroys the clone. Stopping outright,
+        /// the same mechanism <see cref="StopForHeldItemStow"/> uses, retires clone and session
+        /// together in the postfix's own frame.
+        ///
+        /// <see cref="PocketItem_Postfix"/> deliberately keeps the graceful path: a holstered
+        /// item's real renderers stay hidden by design, so nothing doubles up there.
+        /// </summary>
+        private static void StopForDiscard(IY4NGZFpWeapon weapon)
+        {
+            // Mirrors BeginInteractionExit's guards: only the session's own weapon may end it,
+            // and a session that is already gone (or was never started, e.g. the Interactions
+            // soft dependency is absent so no handle was ever issued) has nothing to stop.
+            // An exit already requested for this weapon still lands here: the immediate stop
+            // supersedes the in-flight graceful blend, which is exactly the desired outcome.
+            if (!SameWeapon(weapon, _activeWeapon) || !_activeHandle.IsValid)
+                return;
+
+            string configId = weapon.FpConfigId;
+
+            // forceVisible: a discarded item is never pocketed, so RestoreHeldVisuals' keepHidden
+            // branch must not fire — the real weapon has to come back on in the world this frame.
+            StopInteractionImmediate(InteractionAnimationStopReason.Interrupted, forceVisible: true);
+
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeapons.FP] discard_exit_stopped: frame={Time.frameCount} " +
+                $"weapon={configId} immediate=true");
         }
 
         /// <summary>
@@ -1305,24 +1495,47 @@ namespace Y4NGZUpgrades.Weapons
             StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
         }
 
-        private static void StopInteractionImmediate(InteractionAnimationStopReason reason)
+        private static void StopInteractionImmediate(
+            InteractionAnimationStopReason reason,
+            bool forceVisible = false)
         {
-            if (_activeHandle.IsValid)
-                LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, reason);
+            bool previousInternal = _internalStopInProgress;
+            _internalStopInProgress = true;
+            try
+            {
+                if (_activeHandle.IsValid)
+                    LCInteractionAnimationAPI.TryStopInteraction(_activeHandle, reason);
 
-            ClearInteractionState();
+                ClearInteractionState(forceVisible);
+            }
+            finally
+            {
+                _internalStopInProgress = previousInternal;
+            }
+
+            // A stop BetterArmory asked for says nothing about external churn: clear the limiter so
+            // the next legitimate self-heal is not charged for someone else's history.
+            ResetSelfHealState("betterarmory_stop");
         }
 
-        private static void ClearInteractionState()
+        private static void ClearInteractionState(bool forceVisible = false)
         {
-            RestoreGloveBisect();
-            RestoreHeldVisuals();
-            RestoreMuzzleParticleTransform();
-            _activeHandle = InteractionAnimationHandle.Empty;
-            _activeWeapon = null;
-            ResetPropAttachState();
-            ResetLeftHandGunAnchorState();
-            _exitRequested = false;
+            // The restore steps read _activeWeapon, so it cannot be released first. Release it in
+            // finally instead: a restore that throws on a destroyed weapon (the post-disconnect
+            // case, #411) must not leave the stale reference for the per-frame tick to hit again.
+            try
+            {
+                RestoreHeldVisuals(forceVisible);
+                RestoreMuzzleParticleTransform();
+            }
+            finally
+            {
+                _activeHandle = InteractionAnimationHandle.Empty;
+                _activeWeapon = null;
+                ResetPropAttachState();
+                ResetLeftHandGunAnchorState();
+                _exitRequested = false;
+            }
         }
 
         private static bool EnsurePackRegistered()
@@ -2074,7 +2287,7 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void LogLeftHandGunAnchorDiagnostics(PlayerControllerB player, Vector3 targetWorldPosition, float correctionMagnitude)
         {
-            if (Time.time < _nextLeftHandGunAnchorDiagTime)
+            if (!FingerCurlDiagnostics || Time.time < _nextLeftHandGunAnchorDiagTime)
                 return;
 
             _nextLeftHandGunAnchorDiagTime = Time.time + LeftHandGunAnchorDiagIntervalSeconds;
@@ -2146,12 +2359,25 @@ namespace Y4NGZUpgrades.Weapons
             if (!IsAlive(weapon))
                 return;
 
-            Renderer[] renderers = WeaponVisuals.GetVisualRenderers(weapon.FpGrabbable.gameObject);
+            // Vanilla re-enables item meshes on its own schedule, so the hide is re-asserted every
+            // frame; only the resolve is cached. An empty set re-resolves (a model mounted after the
+            // session started), and so does a set holding a destroyed renderer.
+            GameObject owner = weapon.FpGrabbable.gameObject;
+            if (owner != _heldVisualsOwner || _heldVisualRenderers.Length == 0)
+            {
+                _heldVisualsOwner = owner;
+                _heldVisualRenderers = WeaponVisuals.GetVisualRenderers(owner);
+            }
+
+            Renderer[] renderers = _heldVisualRenderers;
             for (int i = 0; i < renderers.Length; i++)
             {
                 Renderer renderer = renderers[i];
                 if (renderer == null)
+                {
+                    _heldVisualsOwner = null;
                     continue;
+                }
 
                 if (!HiddenRendererStates.ContainsKey(renderer))
                     HiddenRendererStates[renderer] = renderer.enabled;
@@ -2160,10 +2386,21 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        private static void RestoreHeldVisuals()
+        /// <summary>Makes the next <see cref="HideHeldVisuals"/> resolve the held model's renderers
+        /// again. For a caller that parents renderers under the world model mid-session (the Flame
+        /// Thrower's stream on its world muzzle), which the per-session cache would not see.</summary>
+        internal static void InvalidateHeldVisuals()
+        {
+            _heldVisualsOwner = null;
+        }
+
+        /// <param name="forceVisible">Restores the recorded renderer states even for an item that
+        /// still reports itself pocketed. Set by the discard path, where the item is leaving the
+        /// hand for the world and must be visible regardless of what <c>isPocketed</c> says.</param>
+        private static void RestoreHeldVisuals(bool forceVisible = false)
         {
             GrabbableObject grabbable = IsAlive(_activeWeapon) ? _activeWeapon.FpGrabbable : null;
-            bool keepHidden = grabbable != null && grabbable.isPocketed;
+            bool keepHidden = !forceVisible && grabbable != null && grabbable.isPocketed;
 
             foreach (KeyValuePair<Renderer, bool> pair in HiddenRendererStates)
             {
@@ -2172,6 +2409,8 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             HiddenRendererStates.Clear();
+            _heldVisualsOwner = null;
+            _heldVisualRenderers = Array.Empty<Renderer>();
         }
 
         /// <summary>
@@ -2201,8 +2440,7 @@ namespace Y4NGZUpgrades.Weapons
             if (player == null)
                 return false;
 
-            PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController
-                ?? StartOfRound.Instance?.localPlayerController;
+            PlayerControllerB local = LocalPlayerLookup.Resolve();
             return player == local || (local == null && player.IsOwner && player.isPlayerControlled);
         }
     }

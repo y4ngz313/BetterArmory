@@ -12,6 +12,9 @@ namespace BetterArmory.Effects
     /// When Y4NGZUpgrades is absent no parkour system exists, and "no session is active" is the
     /// correct answer.
     ///
+    /// The janitor asks every frame, so the resolved method is bound once into a delegate
+    /// (#475): <c>MethodInfo.Invoke</c> allocated an argument array and boxed the result per call.
+    ///
     /// This is the declared cross-plugin bridge surface for this read (#267).
     /// </summary>
     internal static class SlideAnimationBridge
@@ -19,7 +22,7 @@ namespace BetterArmory.Effects
         private const string TypeName = "Y4NGZUpgrades.Effects.SlideAnimationBridge";
 
         private static bool _resolved;
-        private static MethodInfo _isActive;
+        private static Func<PlayerControllerB, bool> _isActive;
 
         internal static bool IsActive(PlayerControllerB player)
         {
@@ -32,7 +35,7 @@ namespace BetterArmory.Effects
 
             try
             {
-                return (bool)_isActive.Invoke(null, new object[] { player });
+                return _isActive(player);
             }
             catch
             {
@@ -54,12 +57,17 @@ namespace BetterArmory.Effects
                     if (type == null)
                         continue;
 
-                    _isActive = type.GetMethod(
+                    MethodInfo isActive = type.GetMethod(
                         "IsActive",
                         BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic,
                         null,
                         new[] { typeof(PlayerControllerB) },
                         null);
+                    if (isActive != null && isActive.ReturnType == typeof(bool))
+                    {
+                        _isActive = (Func<PlayerControllerB, bool>)Delegate.CreateDelegate(
+                            typeof(Func<PlayerControllerB, bool>), isActive);
+                    }
                     return;
                 }
                 catch

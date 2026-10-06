@@ -137,10 +137,17 @@ namespace BetterArmory
         // for the same budget. Two independent copies would silently double the cap the user
         // configured, which is the opposite of what a budget is for.
 
+        //
+        // Bound into delegates once (#475 M4): every live ground-fire patch ticks the budget from
+        // its own Update, and a MethodInfo.Invoke per patch per frame was reflection on the frame
+        // path. The tick is also taken once per frame however many patches ask; the budget's own
+        // 0.25 s throttle made every call after the first a no-op anyway.
+
         private static bool _budgetResolved;
-        private static MethodInfo _budgetRegister;
-        private static MethodInfo _budgetUnregister;
-        private static MethodInfo _budgetTick;
+        private static Action<Light> _budgetRegister;
+        private static Action<Light> _budgetUnregister;
+        private static Action _budgetTick;
+        private static int _budgetTickFrame = -1;
 
         internal static void RegisterFireLight(Light light)
         {
@@ -156,11 +163,15 @@ namespace BetterArmory
 
         internal static void TickFireLightBudget()
         {
+            if (_budgetTickFrame == Time.frameCount)
+                return;
+            _budgetTickFrame = Time.frameCount;
+
             ResolveBudget();
             if (_budgetTick == null)
                 return;
 
-            try { _budgetTick.Invoke(null, null); }
+            try { _budgetTick(); }
             catch { }
         }
 
@@ -171,17 +182,30 @@ namespace BetterArmory
             _budgetResolved = true;
 
             const string typeName = "Y4NGZUpgrades.Effects.BurningFireLightBudget";
-            _budgetRegister = ResolveMethod(typeName, "Register", new[] { typeof(Light) });
-            _budgetUnregister = ResolveMethod(typeName, "Unregister", new[] { typeof(Light) });
-            _budgetTick = ResolveMethod(typeName, "Tick", Type.EmptyTypes);
+            _budgetRegister = BindAction<Action<Light>>(
+                ResolveMethod(typeName, "Register", new[] { typeof(Light) }));
+            _budgetUnregister = BindAction<Action<Light>>(
+                ResolveMethod(typeName, "Unregister", new[] { typeof(Light) }));
+            _budgetTick = BindAction<Action>(ResolveMethod(typeName, "Tick", Type.EmptyTypes));
         }
 
-        private static void Invoke(MethodInfo method, Light light)
+        /// <summary>Null when the method is missing or its shape drifted from the delegate's, which
+        /// is the same "feature not here" answer a missing method has always given.</summary>
+        private static TDelegate BindAction<TDelegate>(MethodInfo method) where TDelegate : Delegate
+        {
+            if (method == null || method.ReturnType != typeof(void))
+                return null;
+
+            try { return (TDelegate)Delegate.CreateDelegate(typeof(TDelegate), method); }
+            catch { return null; }
+        }
+
+        private static void Invoke(Action<Light> method, Light light)
         {
             if (method == null || light == null)
                 return;
 
-            try { method.Invoke(null, new object[] { light }); }
+            try { method(light); }
             catch { }
         }
 

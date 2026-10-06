@@ -12,6 +12,17 @@ namespace Y4NGZUpgrades.HUD
     /// Compact loaded/reserve display for the held Y4NGZ weapon. Ammo is persistent
     /// state rather than a contextual instruction, so it owns a fixed bottom-right
     /// anchor and never participates in prompt fading or the top-right contract stack.
+    ///
+    /// WHERE IT DRAWS (#403). The panel lives INSIDE the vanilla HUD canvas
+    /// (<c>HUDManager.playerScreenTexture.canvas</c>), as a sibling placed BEFORE the pause
+    /// menu's own top-level node, so the quick menu paints over it exactly as it paints over
+    /// every vanilla HUD element. It used to own a ScreenSpaceOverlay canvas at sortingOrder 104,
+    /// and an overlay canvas draws over the vanilla camera-space canvas no matter what sorts
+    /// inside it: with the game paused the readout sat on top of the menu on any install where
+    /// Y4NGZUI's visibility gate was absent to hide it (the Test 3 profile, 2026-09-05). The
+    /// vanilla canvas may scale differently from the 1920x1080 reference this panel is authored
+    /// at, so the root carries a compensating scale and its offsets are expressed in canvas
+    /// units; on a canvas that already scales by height to 1080 the ratio is exactly 1.
     /// </summary>
     internal static class AmmoCounterHud
     {
@@ -28,6 +39,10 @@ namespace Y4NGZUpgrades.HUD
         private const float TickInterval = 0.1f;
 
         private static GameObject _canvasObject;
+        private static Canvas _hostCanvas;
+        private static Transform _pauseMenuAnchor;
+        private static float _scaleRatio = 1f;
+        private static bool _hostLayoutLogged;
         private static RectTransform _root;
         private static Image _rule;
         private static TextMeshProUGUI _header;
@@ -55,8 +70,7 @@ namespace Y4NGZUpgrades.HUD
 
             SetPresentationVisible(true);
 
-            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController
-                ?? StartOfRound.Instance?.localPlayerController;
+            PlayerControllerB player = LocalPlayerLookup.Resolve();
             if (player == null || player.isPlayerDead)
             {
                 Hide();
@@ -73,6 +87,8 @@ namespace Y4NGZUpgrades.HUD
             if (_text == null)
                 return;
 
+            KeepBeneathPauseMenu();
+            ApplyHostScaleIfChanged();
             Show();
             // The permanent second row that read out the hand-grenade reserve and its key was
             // removed on 2026-08-22 (#283): the ability is unregistered, so the row described a
@@ -121,7 +137,7 @@ namespace Y4NGZUpgrades.HUD
 
             _root.anchoredPosition = new Vector2(
                 -Right + _motionOffset.x,
-                Bottom + _motionOffset.y);
+                Bottom + _motionOffset.y) * Mathf.Max(0.001f, _scaleRatio);
         }
 
         private static void OnHudMotionSampled(Vector2 offset)
@@ -189,7 +205,13 @@ namespace Y4NGZUpgrades.HUD
 
         private static void EnsureCounter()
         {
-            if (_text != null)
+            // Unity's overloaded null: a scene teardown that took the vanilla canvas with it
+            // leaves both references destroyed, and the panel rebuilds on the next canvas.
+            if (_text != null && _root != null)
+                return;
+
+            Canvas canvas = ResolveVanillaHudCanvas();
+            if (canvas == null)
                 return;
 
             if (!_motionSubscribed)
@@ -202,23 +224,30 @@ namespace Y4NGZUpgrades.HUD
 
             if (_canvasObject == null)
             {
-                _canvasObject = new GameObject("Y4NGZUpgrades_AmmoCounterCanvas");
-                Object.DontDestroyOnLoad(_canvasObject);
-
-                var canvas = _canvasObject.AddComponent<Canvas>();
-                canvas.renderMode = RenderMode.ScreenSpaceOverlay;
-                canvas.sortingOrder = 104;
-
-                var scaler = _canvasObject.AddComponent<CanvasScaler>();
-                scaler.uiScaleMode = CanvasScaler.ScaleMode.ScaleWithScreenSize;
-                scaler.referenceResolution = new Vector2(1920f, 1080f);
-                scaler.matchWidthOrHeight = 1f;
+                // A plain stretched host under the vanilla canvas - no Canvas component, no
+                // scaler, no sorting order of its own. Everything about WHERE it draws is decided
+                // by hierarchy, which is the one thing an overlay canvas could not express.
+                _canvasObject = new GameObject("Y4NGZUpgrades_AmmoCounterHost", typeof(RectTransform));
+                _canvasObject.layer = canvas.gameObject.layer;
+                RectTransform host = _canvasObject.GetComponent<RectTransform>();
+                host.SetParent(canvas.transform, false);
+                host.anchorMin = Vector2.zero;
+                host.anchorMax = Vector2.one;
+                host.pivot = new Vector2(0.5f, 0.5f);
+                host.offsetMin = Vector2.zero;
+                host.offsetMax = Vector2.zero;
+                host.localScale = Vector3.one;
+                _hostCanvas = canvas;
+                _pauseMenuAnchor = null;
+                _scaleRatio = -1f;
+                KeepBeneathPauseMenu();
                 _canvasObject.SetActive(ArmoryUiStyle.GameplayUiVisible);
             }
 
             var rootObject = new GameObject(
                 "AmmoCounter",
                 typeof(RectTransform));
+            rootObject.layer = _canvasObject.layer;
             rootObject.transform.SetParent(_canvasObject.transform, false);
             _root = rootObject.GetComponent<RectTransform>();
             _root.anchorMin = Anchor;
@@ -274,9 +303,115 @@ namespace Y4NGZUpgrades.HUD
             roundsRect.offsetMin = new Vector2(10f, 8f);
             roundsRect.offsetMax = new Vector2(-6f, -18f);
 
+            foreach (Transform child in _root.GetComponentsInChildren<Transform>(true))
+                child.gameObject.layer = _canvasObject.layer;
+
             _lastAccent = ArmoryUiStyle.CurrentAccentColor;
             ApplyTheme();
+            ApplyHostScaleIfChanged();
             _root.gameObject.SetActive(false);
+        }
+
+        /// <summary>
+        /// The canvas every other Y4NGZ HUD surface in this repository already attaches to (the
+        /// reticle, the player-menu hint, the vignettes): vanilla's own, which hosts the quick
+        /// menu. <c>HUDContainer</c> is the fallback for a HUDManager whose screen texture is not
+        /// wired yet.
+        /// </summary>
+        private static Canvas ResolveVanillaHudCanvas()
+        {
+            HUDManager hud = HUDManager.Instance;
+            if (hud == null)
+                return null;
+            if (hud.playerScreenTexture != null && hud.playerScreenTexture.canvas != null)
+                return hud.playerScreenTexture.canvas;
+            if (hud.HUDContainer != null)
+                return hud.HUDContainer.GetComponentInParent<Canvas>();
+            return null;
+        }
+
+        /// <summary>
+        /// The pause menu's top-level node under the canvas: <c>QuickMenuManager.menuContainer</c>
+        /// walked up to the canvas's direct child. Null until the local player and its quick menu
+        /// exist, which is why the placement is re-checked on the tick rather than decided once.
+        /// </summary>
+        private static Transform ResolvePauseMenuAnchor(Canvas canvas)
+        {
+            PlayerControllerB player = LocalPlayerLookup.Resolve();
+            QuickMenuManager menu = player != null ? player.quickMenuManager : null;
+            GameObject container = menu != null ? menu.menuContainer : null;
+            return container != null ? CanvasLevelAncestor(container.transform, canvas.transform) : null;
+        }
+
+        private static Transform CanvasLevelAncestor(Transform node, Transform canvasRoot)
+        {
+            while (node != null && node.parent != canvasRoot)
+                node = node.parent;
+            return node;
+        }
+
+        /// <summary>
+        /// Sibling order IS draw order inside one canvas: a later sibling paints over an earlier
+        /// one. The host is kept immediately before the pause menu's node, so the menu covers the
+        /// panel and everything vanilla draws after the menu (death screen, cursor) still does.
+        /// Falls back to "just after the in-game HUD container" while the quick menu is not yet
+        /// resolvable, which is before the pause menu in vanilla's own hierarchy.
+        /// </summary>
+        private static void KeepBeneathPauseMenu()
+        {
+            if (_canvasObject == null || _hostCanvas == null)
+                return;
+
+            Transform host = _canvasObject.transform;
+            if (_pauseMenuAnchor == null)
+                _pauseMenuAnchor = ResolvePauseMenuAnchor(_hostCanvas);
+
+            if (_pauseMenuAnchor != null)
+            {
+                int anchorIndex = _pauseMenuAnchor.GetSiblingIndex();
+                if (host.GetSiblingIndex() > anchorIndex)
+                    host.SetSiblingIndex(anchorIndex);
+                return;
+            }
+
+            GameObject hudContainer = HUDManager.Instance != null ? HUDManager.Instance.HUDContainer : null;
+            Transform hudAnchor = hudContainer != null
+                ? CanvasLevelAncestor(hudContainer.transform, _hostCanvas.transform)
+                : null;
+            if (hudAnchor != null && host.GetSiblingIndex() > hudAnchor.GetSiblingIndex() + 1)
+                host.SetSiblingIndex(hudAnchor.GetSiblingIndex() + 1);
+        }
+
+        /// <summary>
+        /// The panel is authored in 1920x1080 units scaled by screen HEIGHT (the overlay canvas it
+        /// used to own ran ScaleWithScreenSize, match 1). The vanilla canvas applies its own scale
+        /// factor to everything under it, so the root is scaled by the ratio of the two and its
+        /// anchored offsets are multiplied the same way. Re-evaluated on the 10 Hz tick because a
+        /// resolution change moves both terms.
+        /// </summary>
+        private static void ApplyHostScaleIfChanged()
+        {
+            if (_root == null || _hostCanvas == null)
+                return;
+
+            float reference = Mathf.Max(0.001f, Screen.height / 1080f);
+            float canvasScale = Mathf.Max(0.001f, _hostCanvas.scaleFactor);
+            float ratio = reference / canvasScale;
+            if (Mathf.Abs(ratio - _scaleRatio) <= 0.0005f)
+                return;
+
+            _scaleRatio = ratio;
+            _root.localScale = Vector3.one * ratio;
+            ApplyRootPosition();
+
+            if (!_hostLayoutLogged)
+            {
+                _hostLayoutLogged = true;
+                BetterArmory.Plugin.Log?.LogInfo(
+                    $"[AmmoCounterHud] hosted under vanilla canvas '{_hostCanvas.name}' " +
+                    $"({_hostCanvas.renderMode}, scaleFactor {canvasScale:F3}); panel scale ratio " +
+                    $"{ratio:F3}; pause-menu anchor {(_pauseMenuAnchor != null ? _pauseMenuAnchor.name : "unresolved")}.");
+            }
         }
 
         private static Image CreateRule(RectTransform parent)

@@ -79,7 +79,7 @@ namespace Y4NGZUpgrades.Weapons
 
                 // REAL pack audio — the FPSAnimationPack ships the MX16A4's own six WAVs
                 // (S_MX16A4_Fire_A..D + both reloads), so unlike the M1911 (X18 stand-ins,
-                // issue #97's gap) nothing here is a placeholder. Mandated by the maintainer 2026-07-29:
+                // issue #97's gap) nothing here is a placeholder. Mandated by Lawson 2026-07-29:
                 // "make sure we are using the correct sound effects that it has".
                 FireClipNames = new[]
                 {
@@ -318,10 +318,22 @@ namespace Y4NGZUpgrades.Weapons
         {
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
-                if (loaded == null)
+                // LoadAsset on a streamed scene bundle throws (BetterArmory-public #1), and after a
+                // lobby cycle LethalLevelLoader keeps moon scene bundles in this list.
+                if (loaded == null || loaded.isStreamedSceneAssetBundle)
                     continue;
 
-                var asset = loaded.LoadAsset<T>(assetName);
+                T asset;
+                try
+                {
+                    asset = loaded.LoadAsset<T>(assetName);
+                }
+                catch (System.Exception)
+                {
+                    // Foreign bundle in an unknown state — a probe miss, not an error.
+                    continue;
+                }
+
                 if (asset != null)
                 {
                     SourceByAsset[assetName] = "already-loaded:" + loaded.name;

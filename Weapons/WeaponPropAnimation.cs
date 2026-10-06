@@ -56,6 +56,15 @@ namespace Y4NGZUpgrades.Weapons
         private bool _hasReloadEmpty;
         private readonly bool[] _hasReloadRounds = new bool[5];
         private Coroutine _lockRoutine;
+        /// <summary>The reload state <see cref="PlayReload"/> started when it is the take for exactly
+        /// the transaction being reloaded, else 0. The clock <see cref="TryGetReloadClipSeconds"/>
+        /// publishes is only meaningful for that state.</summary>
+        private int _reloadClockState;
+        private float _reloadPlaybackSpeed = 1f;
+        /// <summary>The frame <see cref="PlayReload"/> ran on. Until the Animator's own update that
+        /// frame, it still reports the state it was in before, which after a back-to-back reload can
+        /// be the same take far into its playhead.</summary>
+        private int _reloadClockFrame = -1;
 
         /// <summary>
         /// Attach to a live weapon, or return null when this weapon has no animated prop. Null is a
@@ -130,6 +139,8 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             CancelPendingLock();
+            _reloadClockState = 0;
+            _animator.speed = 1f;
             _animator.Play(FireHash, 0, 0f);
 
             if (lockSlideBack && _hasLocked)
@@ -140,22 +151,63 @@ namespace Y4NGZUpgrades.Weapons
         /// Play the weapon-side reload that matches the gameplay transaction. Kar98K publishes an
         /// authored empty sequence and one-through-four-round composites; older prop controllers
         /// simply report no matching state and continue using their existing Rest/Fire behavior.
+        /// <paramref name="playbackSpeed"/> is the speed the third-person body is actually running
+        /// this reload at (#443 Sleight of Hand; 1 unless the Interactions session accepted a
+        /// faster one), so the moving parts stay with the hands that work them;
+        /// <see cref="PlayRest"/> and <see cref="PlayFire"/> put it back to 1.
         /// </summary>
-        internal void PlayReload(bool wasEmpty, int roundsDrawn)
+        internal void PlayReload(bool wasEmpty, int roundsDrawn, float playbackSpeed)
         {
             if (_animator == null)
                 return;
 
             CancelPendingLock();
+            _reloadClockState = 0;
+            _reloadPlaybackSpeed = playbackSpeed;
+            _reloadClockFrame = Time.frameCount;
+            _animator.speed = playbackSpeed;
             if (wasEmpty && _hasReloadEmpty)
             {
                 _animator.Play(ReloadEmptyHash, 0, 0f);
+                _reloadClockState = ReloadEmptyHash;
                 return;
             }
 
             int rounds = Mathf.Clamp(roundsDrawn, 1, 4);
             if (_hasReloadRounds[rounds])
+            {
                 _animator.Play(ReloadRoundHashes[rounds], 0, 0f);
+                // A clamped count shows the four-round take for a longer transaction; its playhead
+                // would run out a whole beat early, so it is shown but never used as the clock.
+                if (rounds == roundsDrawn)
+                    _reloadClockState = ReloadRoundHashes[rounds];
+            }
+        }
+
+        /// <summary>
+        /// Seconds into the reload take the prop is showing, in the take's own authored time (#473).
+        /// <see cref="Y4NGZWeaponBase"/> schedules its staged reload cues and round commits on this
+        /// instead of a parallel timer. False — the caller keeps its timer — when no reload take is
+        /// playing for this exact transaction, before the Animator has applied the state
+        /// <see cref="PlayReload"/> asked for (the frame of the call itself), after anything else
+        /// replaced it, or when the take runs at a different pace than
+        /// <paramref name="expectedPlaybackSpeed"/>, the pace the reload's gameplay timeline is on.
+        /// </summary>
+        internal bool TryGetReloadClipSeconds(float expectedPlaybackSpeed, out float seconds)
+        {
+            seconds = 0f;
+            if (_reloadClockState == 0 || _animator == null || !_animator.isActiveAndEnabled
+                || Time.frameCount == _reloadClockFrame)
+                return false;
+            if (Mathf.Abs(_reloadPlaybackSpeed - expectedPlaybackSpeed) > 0.01f)
+                return false;
+
+            AnimatorStateInfo state = _animator.GetCurrentAnimatorStateInfo(0);
+            if (state.shortNameHash != _reloadClockState)
+                return false;
+
+            seconds = state.normalizedTime * state.length;
+            return true;
         }
 
         /// <summary>Return to the carry pose, releasing a locked-back slide. Called when a reload
@@ -166,6 +218,8 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             CancelPendingLock();
+            _reloadClockState = 0;
+            _animator.speed = 1f;
             _animator.Play(RestHash, 0, 0f);
         }
 

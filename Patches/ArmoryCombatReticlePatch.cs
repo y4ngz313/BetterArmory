@@ -15,6 +15,10 @@ namespace BetterArmory
     /// size come from <see cref="CombatItemClassifier"/> and <c>WeaponConfig</c> — so it moved here
     /// whole and this class re-establishes only the hooks it needs. Y4NGZUpgrades keeps the
     /// danger-feedback half on identical hooks; both are postfixes, so they compose.
+    /// #660 keeps the weapon knowledge and hooks here but host-selects the renderer:
+    /// <see cref="CombatReticleHostBridge"/> feeds Y4NGZUI when available and the retained local
+    /// <c>CombatReticleHud</c> otherwise.
+    ///
     ///
     /// The 0.05 s sample throttle is duplicated rather than shared, which reproduces the original
     /// cadence on each side exactly.
@@ -37,7 +41,7 @@ namespace BetterArmory
             if (localPlayer == null) return;
             if (!CombatItemClassifier.IsLikelyLocalAimedWeaponHit(playerWhoHit) && playerWhoHit != localPlayer) return;
 
-            CombatReticleHud.PulseHit();
+            CombatReticleHostBridge.PulseHit();
         }
 
         [HarmonyPatch(typeof(PlayerControllerB), "LateUpdate")]
@@ -47,12 +51,12 @@ namespace BetterArmory
             if (__instance == null) return;
             if (__instance != GameNetworkManager.Instance?.localPlayerController) return;
 
-            CombatReticleHud.CaptureInteractionState(__instance);
+            CombatReticleHostBridge.CaptureInteractionState(__instance);
 
             if (Time.unscaledTime < _nextFeedbackSampleTime) return;
             _nextFeedbackSampleTime = Time.unscaledTime + FeedbackSampleInterval;
 
-            CombatReticleHud.UpdateWeaponState(__instance);
+            CombatReticleHostBridge.UpdateWeaponState(__instance);
         }
 
         /// <summary>Per-round reset, dispatched by <see cref="ArmoryRoundLifecycle"/>.</summary>
@@ -73,12 +77,12 @@ namespace BetterArmory
             _nextFeedbackSampleTime = 0f;
             CombatItemClassifier.ClearCache();
             CrosshairSignals.Reset();
-            CombatReticleHud.DestroyInstance();
+            CombatReticleHostBridge.ResetPresentation();
         }
 
         internal static void Shutdown()
         {
-            CombatReticleHud.DestroyInstance();
+            CombatReticleHostBridge.Shutdown();
             CombatItemClassifier.ClearCache();
             CrosshairSignals.Reset();
         }

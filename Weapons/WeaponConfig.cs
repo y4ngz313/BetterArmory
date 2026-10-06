@@ -10,7 +10,7 @@ namespace Y4NGZUpgrades.Weapons
     /// model are stable when the remaining five weapons land (P3).
     /// </summary>
     /// <summary>
-    /// The five ammo families (#148). The maintainer, 2026-08-04: <i>"real firearms should all use small
+    /// The five ammo families (#148). Lawson, 2026-08-04: <i>"real firearms should all use small
     /// calliber rounds, or large calliber rounds, or shotgun shells, additionally the flamethrower
     /// will have its own fuel type, and the grenade launcher will use grenades as ammo."</i>
     ///
@@ -39,10 +39,8 @@ namespace Y4NGZUpgrades.Weapons
         SmallCaliberRounds,
 
         /// <summary>
-        /// The MX16A4 and Kar98K family. Named by an explicit instruction from the maintainer on
-        /// 2026-07-30 (#104), re-confirmed on 2026-08-04 against the looser "large calliber"
-        /// phrasing of the consolidation verdict — the name is user-visible in config keys, the
-        /// HUD, pickup names and the purchase menu, and it stays "Heavy".
+        /// The MX16A4 and Kar98K family. The enum and legacy config section retain their
+        /// Heavy Caliber Rounds identity; player-facing labels use Rifle Rounds (#493).
         /// </summary>
         HeavyCaliberRounds,
     }
@@ -91,9 +89,9 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Stable id used for the DawnLib item key and the network-hash seed. kebab/snake, lowercase.</summary>
         public string Id;
 
-        /// <summary>Player-facing item name. Free text — no token constraint. Both native and
-        /// first-generation cloned Y4NGZ weapons resolve their reticle from this config before the
-        /// classifier considers any name heuristic.</summary>
+        /// <summary>Player-facing item name. Registered shop items need unique first words for
+        /// vanilla terminal matching. Both native and first-generation cloned Y4NGZ weapons
+        /// resolve their reticle from this config before the classifier considers name heuristics.</summary>
         public string DisplayName;
 
         public WeaponAmmoType AmmoType = WeaponAmmoType.ShotgunShells;
@@ -272,6 +270,19 @@ namespace Y4NGZUpgrades.Weapons
         /// <see cref="FireCooldownSeconds"/> is ignored.</summary>
         public float RoundsPerMinute = 0f;
 
+        /// <summary>
+        /// Seconds the weapon's visible/audible post-shot cycle occupies — the pump rack, the bolt
+        /// throw, the cylinder settle. Owner-local INPUT gating only (#355): the trigger is refused
+        /// until the longest of this and <see cref="ResolveFireInterval"/> has elapsed, so no weapon
+        /// can be spammed faster than the cycle the player can see and hear. Nothing replicated
+        /// depends on it — remote clients replay published shots and never consult it.
+        ///
+        /// Zero means "the cadence already IS the cycle", which is the honest answer for a weapon
+        /// whose authored fire rate is faster than any one cycle animation can be (full auto), and
+        /// the safe answer for a weapon whose Fire take has never been measured.
+        /// </summary>
+        public float FireCycleSeconds = 0f;
+
         /// <summary>Hitscan range in metres. Beyond this a shot resolves as a miss.</summary>
         public float MaxRangeMeters = 60f;
 
@@ -307,9 +318,10 @@ namespace Y4NGZUpgrades.Weapons
         public Vector3 HeldPositionOffset = Vector3.zero;
         public bool MeshOffset;
 
-        /// <summary>Hydrate non-serializable presentation references (icon and grab/drop Foley)
-        /// from the vanilla shotgun once that asset is available. Used only by migrations whose
-        /// clone previously inherited those references.</summary>
+        /// <summary>Hydrate non-serializable presentation references (a missing icon, the throw
+        /// and clink Foley) from the vanilla shotgun once that asset is available. Grab, pocket and
+        /// drop are not among them: every weapon takes those from
+        /// <see cref="WeaponSoundRegistry"/>'s pool (#473).</summary>
         public bool ReuseVanillaShotgunItemAssets;
 
         /// <summary>Keep the clone-generation network hash during an in-place migration. The old
@@ -335,6 +347,39 @@ namespace Y4NGZUpgrades.Weapons
         public float ReloadPerRoundSeconds;
         public float ReloadEndSeconds;
         public float ReloadEmptySeconds;
+
+        /// <summary>
+        /// Seconds after the last per-round beat before <c>ReloadStageEndClip</c> plays, inside
+        /// <see cref="ReloadEndSeconds"/>. Zero (the default, and every weapon but the Heavy
+        /// Shotgun) plays the closing cue on the last round's beat, which is where a bolt closes or
+        /// a cylinder swings shut. A pump shotgun's closing action is not on that beat: the
+        /// authored end segment first returns the support hand from the tube to the fore-end and
+        /// only then racks, so the rack cue owes the animation that travel. Clamped to the end
+        /// phase at runtime; it never lengthens the reload.
+        /// </summary>
+        public float ReloadEndCueDelaySeconds;
+
+        /// <summary>
+        /// Seconds after the reload starts before <c>ReloadStageStartClip</c> plays, inside
+        /// <see cref="ReloadStartSeconds"/> (#473). Zero (the default) plays the opening cue on the
+        /// reload's first frame, which is where a bolt opens. A revolver's opening sound is the crane
+        /// reaching its stop, which the authored take gets to only after swinging it out. Clamped to
+        /// the start phase at runtime; it never lengthens the reload.
+        /// </summary>
+        public float ReloadStartCueDelaySeconds;
+
+        /// <summary>
+        /// The per-round loop of a staged reload is a sequence of INDEPENDENT insertions — a tube
+        /// magazine thumbed one shell at a time — so a trigger press part way through is a decision
+        /// to stop loading and shoot, not an input to swallow (#79). Owner-local input handling
+        /// only: the press aborts the remaining rounds, keeps every round already committed, and
+        /// closes the trigger for <see cref="ReloadEndSeconds"/> so the closing rack still runs.
+        ///
+        /// False is the correct default and the correct value for every magazine-fed weapon here.
+        /// A detached magazine is one indivisible action: there is no state in which half of it has
+        /// happened, so aborting one would have to invent where the rounds and the magazine went.
+        /// </summary>
+        public bool ReloadIsInterruptible;
 
         /// <summary>Weapon-specific RVFX selection. The global BepInEx scale remains an overall
         /// accessibility/tuning multiplier; this pair chooses the authored shape and its relative
@@ -402,9 +447,53 @@ namespace Y4NGZUpgrades.Weapons
             AmmoType = WeaponAmmoType.ShotgunShells,
             FireMode = WeaponFireMode.HitscanPellets,
             MagazineSize = 4,
-            ReloadFillsMagazine = false,
+            // TUBE MAGAZINE (#79). One reload input now loads every shell the tube has room for and
+            // the reserve can supply, one at a time, through the base's staged per-round loop. It
+            // drew exactly one shell per input before, so refilling from empty cost four separate
+            // presses of four separate 3.167 s takes.
+            ReloadFillsMagazine = true,
+            ReloadIsInterruptible = true, // a shell tube can be abandoned part-loaded; see below
             FireCooldownSeconds = 0.7f, // extracted vanilla ShotgunItem prefab useCooldown
-            ReloadSeconds = 3.167f,     // approved HeavyShotgun_FirstPersonArms_Reload take
+            // The rack lives inside the authored Fire take, which is 1.133333 s — measured, from
+            // the bake profile in Y4NGZHeavyShotgunAnimationBundleBuilder (Fire 0.000-1.133) and
+            // confirmed against the shipped bundle in
+            // docs/animation-previews/heavy-shotgun-thirdperson-validation.md. The vanilla 0.7 s
+            // useCooldown is 0.433333 s shorter than that, so before #355 the trigger reopened
+            // mid-rack and the shotgun could out-fire its own pump.
+            FireCycleSeconds = 1.133333f,
+            ReloadSeconds = 3.167f,     // non-staged fallback only; HasStagedReload wins
+            // STAGED, ONE SHELL PER BEAT (#79). The TOTAL for a single shell is measured and is
+            // preserved exactly: 0.650 + 1 x 0.866667 + 1.650 = 3.166667, the approved
+            // HeavyShotgun_FirstPersonArms_Reload take (bake profile Reload 1.133-4.300, read back
+            // out of the shipped bundle). A one-shell reload therefore times identically to the
+            // behavior this replaces; only the second and later shells are new, at 0.866667 s each.
+            //
+            // The SPLIT IS MEASURED (2026-09-05), from the accepted bake's own curves
+            // (Y4NGZ_IKT_HeavyShotgun_Reload_Prop.anim `slug` / `pump`, 30 fps), and the bundle is
+            // now sliced and re-composed on the same frames (Y4NGZHeavyShotgunAnimationBundleBuilder,
+            // ReloadN = start + N x loop + end):
+            //   shell cycle  = frames 14-40 = 26 frames = 0.866667 s   -> ReloadPerRoundSeconds
+            //   shell home   = frame 24 = 0.800 s; the slug-in clip's transient sits 0.15 s into
+            //                  the file, so the cue (and the commit it announces, #356) fires at
+            //                  0.650 s                                   -> ReloadStartSeconds
+            //   end          = 3.166667 - 0.650 - 0.866667                -> ReloadEndSeconds
+            //   rack         = pump rearward frames 75-77 (hits the stop at 2.567 s), forward
+            //                  frames 82-86; the racking clip's first clack peaks 0.20 s in, so
+            //                  the cue starts at 2.367 s on a one-shell take = last beat
+            //                  (0.650 + 0.866667) + 0.85                   -> ReloadEndCueDelaySeconds
+            // Every later shell adds one 0.866667 s cycle to all four marks. Re-measured 2026-09-28
+            // (#473) on the shipped Reload1..4 prop composites: the pump stops at
+            // start + N x loop + 1.233333 s in all four, the racking clip's rear clack is 0.20 s in,
+            // and the six-weapon recording's rack landed on that schedule to within 0.03 s, so
+            // 0.85 stands. The support hand's IK target racks on the same frames (75-77).
+            ReloadStartSeconds = 0.65f,
+            ReloadPerRoundSeconds = 0.866667f,
+            ReloadEndSeconds = 1.65f,
+            ReloadEndCueDelaySeconds = 0.85f,
+            // Left at zero deliberately, same reason as the Revolver: an empty tube is the COMMON
+            // reload here, and a non-zero value would route it down the base's single-motion empty
+            // branch and commit all four shells at once with one shell sound.
+            ReloadEmptySeconds = 0f,
             RecoilPitchDegrees = 4.4f,   // heavier kick than a stock shotgun
             RecoilYawDegrees = 1.1f,
             RecoilRecoverySpeed = 7f,
@@ -421,7 +510,7 @@ namespace Y4NGZUpgrades.Weapons
             PlayerDamageClose = 100,    // unchanged effective friendly fire (was DamageClose)
             PlayerDamageFar = 25,
 
-            // "The Shotgun takes no movement penalty" (the maintainer, 2026-07-31) — a spread weapon is
+            // "The Shotgun takes no movement penalty" (Lawson, 2026-07-31) — a spread weapon is
             // already a spread weapon, and blooming an 11 deg cone communicates nothing. Only the
             // airborne term survives, and only so jumping reads as a stance loss on every weapon.
             CrosshairFamily = WeaponCrosshairFamily.ShotgunBracket,
@@ -492,35 +581,57 @@ namespace Y4NGZUpgrades.Weapons
             Id = RevolverId,
             DisplayName = "Revolver", // "revolver" is in the reticle classifier's aimed list
             Native = true,
-            // Moved off its own PistolRounds family by #148: the maintainer put the revolver, the X18 and
+            // Moved off its own PistolRounds family by #148: Lawson put the revolver, the X18 and
             // one unnamed future weapon on one small-caliber tier.
             AmmoType = WeaponAmmoType.SmallCaliberRounds,
             FireMode = WeaponFireMode.HitscanSingle,
             MagazineSize = 5,
             ReloadFillsMagazine = true, // the authored reload ejects + loads every chamber
             FireCooldownSeconds = 0.7f, // extracted vanilla ShotgunItem prefab useCooldown
+            // Y4NGZ_IKT_Revolver_Fire is 0.5000 s (bake profile Fire 0.000-0.500, read back out of
+            // the shipped bundle). Shorter than the 0.7 s cooldown, so the cooldown still governs
+            // and #355's gate changes nothing here — recorded so the relation stays visible if
+            // either number is ever retuned.
+            FireCycleSeconds = 0.5f,
 
-            // STAGED, FIVE CHAMBERS (the maintainer, 2026-08-16). The clone reloaded on vanilla's
+            // STAGED, FIVE CHAMBERS (Lawson, 2026-08-16). The clone reloaded on vanilla's
             // coroutine — 0.3 + 0.95 + 0.95 + 0.45 = 2.65 s with all five chambers committed at
             // 2.20 s — while the authored arms take ran on for another 5.85 s. The staged path
             // finally makes the three agree, and gives revolver_reload_round_in.ogg the per-round
             // hook WeaponSoundRegistry recorded it never had.
             //
-            // The TOTAL is measured: Y4NGZ_IKT_Revolver_Reload is 8.5000 s
-            // (docs/animation-previews/revolver-thirdperson-validation.md). The SPLIT is an even
-            // 1.60 + 5 x 1.08 + 1.50 = 8.50 — the take's internal beats live inside
-            // y4ngz-interactions-revolver-iktargets.animationbundle and were not measured, so
-            // where each chamber lands against the animation is a live-verdict item, not a
-            // derived one.
+            // The TOTAL and the SPLIT are measured (#473, 2026-09-28), from the accepted bake
+            // Y4NGZ_IKT_Revolver_Reload_Prop.anim (30 fps, 8.5000 s; the curves the shipped
+            // iktargets bundle was built from):
+            //   crane     `release` swings 0 -> 90 deg over frames 10-15 and stops at 0.500 s; it
+            //             closes over frames 186-190 and stops at 6.333 s
+            //   rounds    `bullet1..6` seat at frames 49, 72, 95, 118, 141, 164: every 23 frames
+            //             (0.766667 s) from 1.633333 s
+            //   clips     transient peaks, 10 ms envelope: barrel_out 0.16 s, round_in 0.08 s,
+            //             barrel_in 0.14 s into the file
+            //   start     1.633333 - 0.08                              -> ReloadStartSeconds
+            //   per round 23 frames                                    -> ReloadPerRoundSeconds
+            //   end       8.5 - 1.553333 - 5 x 0.766667                -> ReloadEndSeconds
+            //   close cue 6.333333 - 0.14 - (1.553333 + 5 x 0.766667)  -> ReloadEndCueDelaySeconds
+            //   open cue  0.5 - 0.16                                   -> ReloadStartCueDelaySeconds
+            // It replaces #354's 1.10 + 5 x 1.00 + 2.40, which was reasoned from the reported
+            // lateness and put the first chamber 0.45 s ahead of its round and the close 0.90 s
+            // ahead of the crane. The five-chamber semantics stay: these marks describe the full
+            // take, which is the only one the Revolver has (no Reload{N} composites). A reload of N
+            // < 5 rounds therefore cues and commits on the first N rounds of the take, and its
+            // close cue and its end come (5 - N) x 0.766667 s before the take's; and the take seats
+            // a sixth round the five-round cylinder never announces.
             //
             // ReloadEmptySeconds is deliberately left at zero. An empty cylinder is the COMMON
             // case on a five-shot revolver, and a non-zero value would route it down the base's
             // single-commit empty branch — one loop clip, all five rounds at once. Zero keeps the
             // per-round loop running for the empty reload too.
             ReloadSeconds = 8.5f, // non-staged fallback only; HasStagedReload wins
-            ReloadStartSeconds = 1.6f,
-            ReloadPerRoundSeconds = 1.08f,
-            ReloadEndSeconds = 1.5f,
+            ReloadStartSeconds = 1.553333f,
+            ReloadPerRoundSeconds = 0.766667f,
+            ReloadEndSeconds = 3.113333f, // 1.553333 + 5 x 0.766667 + 3.113333 = 8.50, the take
+            ReloadStartCueDelaySeconds = 0.34f,
+            ReloadEndCueDelaySeconds = 0.806667f,
 
             RecoilPitchDegrees = 3.0f,
             RecoilYawDegrees = 0.7f,
@@ -532,7 +643,7 @@ namespace Y4NGZUpgrades.Weapons
             // five-shot handgun belongs. Y4NGZ, NOT YET DETERMINED.
             RecoilPermanentClimbFraction = 0.2f,
             PelletCount = 1,
-            SpreadDegrees = 2f,        // #113 open decision: the maintainer to confirm 2.0 -> 1.2
+            SpreadDegrees = 2f,        // #113 open decision: Lawson to confirm 2.0 -> 1.2
             MaxRangeMeters = 60f,      // was dead data on the clone; live from this build on
             // Two force per round, flat: three rounds kill a 5 HP Bracken, two a 3 HP Hoarding Bug.
             // The heaviest per-round figure in the small-calibre tier, which is what a five-shot
@@ -542,7 +653,7 @@ namespace Y4NGZUpgrades.Weapons
             PlayerDamageClose = 60,    // unchanged effective friendly fire (was DamageClose)
             PlayerDamageFar = 30,
 
-            // "The Revolver less so" (the maintainer, 2026-07-31) — a deliberate one-handed shot should
+            // "The Revolver less so" (Lawson, 2026-07-31) — a deliberate one-handed shot should
             // suffer from movement, but nothing like a rifle does.
             CrosshairFamily = WeaponCrosshairFamily.Pistol,
             MoveBloomMaxDegrees = 0.5f,
@@ -553,7 +664,7 @@ namespace Y4NGZUpgrades.Weapons
             ShotBloomMaxDegrees = 1.2f,     // Y4NGZ, NOT YET DETERMINED
             // CLEARED BY THE MIGRATION, exactly as this flag's own doc comment always said it
             // would be. The 2 deg cone now reaches a bullet, and vanilla's 100/40/20 distance
-            // bands and 5 m spherecast are gone. Accepted consequence (the maintainer, 2026-08-16):
+            // bands and 5 m spherecast are gone. Accepted consequence (Lawson, 2026-08-16):
             // close-range damage drops 100 -> 60.
             SpreadIsCosmetic = false,
 
@@ -581,8 +692,8 @@ namespace Y4NGZUpgrades.Weapons
             HeldPositionOffset = new Vector3(0f, 0.39f, 0f),
             MeshOffset = true,
             // Without this the from-scratch Item drops the icon (the HUD draws a white box for a
-            // null sprite) and the grab/pocket/throw Foley the clone inherited — and grabSFX and
-            // pocketSFX are NOT null-checked by PlayerControllerB's slot-switch paths.
+            // null sprite) and the throw/clink Foley the clone inherited. Grab, pocket and drop come
+            // from WeaponSoundRegistry's pool (#473).
             ReuseVanillaShotgunItemAssets = true,
             // ".Weapon.revolver", not ".NativeWeapon.revolver": existing saves already carry the
             // clone's identity and the retired clone is never registered in the same build.
@@ -592,7 +703,7 @@ namespace Y4NGZUpgrades.Weapons
             // overwrite the authored mount above.
             NativeVisualConfigIsDelta = true,
 
-            // A revolver is a pistol; the X18 ships this exact pair (the maintainer, 2026-08-17). The
+            // A revolver is a pistol; the X18 ships this exact pair (Lawson, 2026-08-17). The
             // unset default would have inherited rifle-sized MuzzleFlash01 at 1.0.
             MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
             MuzzleFlashScale = 0.65f,
@@ -626,8 +737,8 @@ namespace Y4NGZUpgrades.Weapons
             FireCooldownSeconds = 0f,
             // INERT on this weapon, and authored anyway so the field is stated rather than inherited.
             // The flame thrower never enters Y4NGZWeaponBallistics: FlamethrowerStreamDriver resolves
-            // its own truncated cone and applies its own per-tick damage (see that class's
-            // EnemyDamagePerTick / DamageTickInterval, which is what the config actually binds).
+            // its own truncated cone and applies its own rate-limited damage (see that class's
+            // DamagePerSecond, which is what the config's "Enemy Damage Per Second" actually binds).
             EnemyDamageClose = 1,
             EnemyDamageFar = 1,
             PlayerDamageClose = 1,
@@ -659,7 +770,7 @@ namespace Y4NGZUpgrades.Weapons
                 "off fuel tanks, not rounds. Mind the tank on your back.",
         };
 
-        // The Crossbow was removed on 2026-08-04 by the maintainer's verdict (#150): it fires none of the
+        // The Crossbow was removed on 2026-08-04 by Lawson's verdict (#150): it fires none of the
         // five ammo families, so it was cut rather than retargeted. Its bolt family went with it.
         // Precedent for the removal shape: the M1911, scrapped 2026-07-29 (commit 1c9e6af).
 
@@ -714,10 +825,10 @@ namespace Y4NGZUpgrades.Weapons
         // Y4NGZWeaponBase items built from scratch by NativeWeaponRegistry.
         // -----------------------------------------------------------------------------------------
 
-        // M1911 removed 2026-07-29 (the maintainer: "simply not re-targetable for Lethal Company and must
+        // M1911 removed 2026-07-29 (Lawson: "simply not re-targetable for Lethal Company and must
         // be scrapped") — ten live FP rejections plus the grip-feasibility experiments proved the
         // root cause is LC glove geometry, not any tunable. Deregistered per the Heavy Pistol
-        // precedent: evidence, ledger (.planning/debug/m1911-live-composition-grip.md, resolved),
+        // precedent: evidence, the resolved live-composition grip ledger,
         // GripPoseLab and the frozen preview artifacts all stay; the config, registration, bundles
         // and FP profile are gone from the shipped set. Its ".45 ACP ROUNDS" ammo family
         // (SmallCaliberRounds) is now orphaned — see the enum comment.
@@ -725,7 +836,7 @@ namespace Y4NGZUpgrades.Weapons
         internal const string MX16A4Id = WeaponLandmarkCatalog.MX16A4Id;
 
         /// <summary>
-        /// MX16A4 — the native rifle (the maintainer, 2026-07-29: "We will move onto getting the MX16A4
+        /// MX16A4 — the native rifle (Lawson, 2026-07-29: "We will move onto getting the MX16A4
         /// in-game"). Cadence and magazine are the pack's own authored values from
         /// <c>Settings/Weapons/MX16A4_Settings.asset</c> (ammo 30, fireRate 750, fullAuto 1) — the
         /// M1911 rule: authored settings are the source, READ per weapon, never copied from
@@ -736,7 +847,7 @@ namespace Y4NGZUpgrades.Weapons
         internal static readonly WeaponConfig MX16A4 = new WeaponConfig
         {
             Id = MX16A4Id,
-            // Player-facing rename 2026-08-06 (the maintainer, release prep): the in-game item reads
+            // Player-facing rename 2026-08-06 (Lawson, release prep): the in-game item reads
             // "Assault Rifle". The Id, profile keys, bundle names and asset paths keep the
             // MX16A4 spelling on purpose — they are internal identity pinned by suites and
             // provenance (pack='y4ngz.upgrades.mx16a4.thirdperson' etc.).
@@ -753,10 +864,15 @@ namespace Y4NGZUpgrades.Weapons
             ReloadSeconds = 2.7f,
 
             RoundsPerMinute = 750f,     // authored: MX16A4_Settings.asset fireRate: 750
+            // Left at zero deliberately (#355). 750 RPM is an 0.08 s interval and the authored
+            // A_W_MX16A4_Fire prop take is 0.1 s: on a full-auto weapon the cycle is not a discrete
+            // beat the next shot waits on, it is the loop the authored fire rate already describes.
+            // A non-zero value here would silently cap the rifle at 600 RPM.
+            FireCycleSeconds = 0f,
             PelletCount = 1,
             // #113 open decision, NOT APPLIED: raise to 3.2 so full-auto hip fire is looser than a
             // deliberate revolver shot. Unlike the Revolver's, this value IS consumed by ballistics,
-            // so changing it is a real accuracy change and needs the maintainer's explicit yes.
+            // so changing it is a real accuracy change and needs Lawson's explicit yes.
             SpreadDegrees = 2.0f,       // Y4NGZ, NOT YET DETERMINED (full-auto hip fire)
             MaxRangeMeters = 80f,       // Y4NGZ, NOT YET DETERMINED (rifle > pistol's 60)
             // One force per round, flat. The rifle's damage is its CADENCE: 750 RPM means a 5 HP
@@ -803,13 +919,9 @@ namespace Y4NGZUpgrades.Weapons
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
             // #284. Not for the icon — mx16a4.png is authored and the copy is null-guarded — but for
-            // the Foley: a from-scratch Item has null grabSFX/pocketSFX, and PlayerControllerB's
-            // slot-switch paths do NOT null-check either one, so switching to or away from this
-            // weapon threw. The vanilla shotgun's Item is the only source available at that point.
-            // Its dropSFX comes across too, and is immediately overwritten by the authored clip:
-            // TryApplyWeaponAudio ends with WeaponSoundRegistry.TryApplyAll() (NativeWeaponRegistry
-            // "Reapply after the vanilla/bundle fallback pass so resolved legacy clips win"), and
-            // ApplyToInstance tops it up again on every equip.
+            // the throw and clink Foley a from-scratch Item has none of. Grab, pocket and drop, which
+            // PlayerControllerB's slot-switch paths play without a null check, come from
+            // WeaponSoundRegistry's pool instead (#473), independent of the vanilla shotgun.
             ReuseVanillaShotgunItemAssets = true,
             MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
             MuzzleFlashScale = 1f,
@@ -832,7 +944,7 @@ namespace Y4NGZUpgrades.Weapons
         internal static readonly WeaponConfig Kar98K = new WeaponConfig
         {
             Id = Kar98KId,
-            // Player-facing rename 2026-08-06 (the maintainer, release prep): the in-game item reads
+            // Player-facing rename 2026-08-06 (Lawson, release prep): the in-game item reads
             // "Bolt-Action Rifle". The Id, profile keys, bundle names and asset paths keep the
             // Kar98K spelling on purpose — internal identity, pinned by suites and provenance.
             DisplayName = "Bolt-Action Rifle",
@@ -843,6 +955,14 @@ namespace Y4NGZUpgrades.Weapons
             MagazineSize = 5,           // authored: Kar98k_Settings.asset ammo: 5
             ReloadFillsMagazine = true, // one action inserts every missing round
             RoundsPerMinute = 200f,     // authored: Kar98k_Settings.asset fireRate: 200
+            // The bolt cycle, measured off the source FBX: A_W_Kar98K_Firing.FBX carries two
+            // PlayWeaponSound events, open at 0.000000 s and close at 0.329133 s (normalized
+            // 0.21942168 of the 1.5 s take). 200 RPM reopens the trigger at 0.300 s — 29 ms BEFORE
+            // the bolt-close Foley plays — so at max cadence the mechanical clips used to overlap
+            // themselves. Same number as the second FireMechanicalClipDelaySeconds entry in
+            // WeaponModelRuntimeAssets, which Y4NGZWeaponBase also folds in at runtime; authored
+            // here as well so the gate survives the bundle failing to load.
+            FireCycleSeconds = 0.329133f,
 
             // Authored character/weapon clips: empty 4.6667; staged partial
             // start 1.2667 + N * 0.7667 insert + end 2.0.
@@ -885,9 +1005,8 @@ namespace Y4NGZUpgrades.Weapons
             TwoHandedAnimation = true,
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
-            // #284, same reason as the MX16A4's: vanilla grab/pocket/throw Foley for an Item that
-            // has none, with the authored kar98k.png icon preserved by the null guard and the
-            // authored drop clip re-applied after this pass.
+            // #284, same reason as the MX16A4's: vanilla throw/clink Foley for an Item that has
+            // none, with the authored kar98k.png icon preserved by the null guard.
             ReuseVanillaShotgunItemAssets = true,
 
             // RVFX 03 is the largest smoke-bearing rifle burst in the shipped three-effect set.
@@ -907,15 +1026,15 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// X18 semi-automatic pistol. Capacity and cadence come from the pack's X18 settings, while
-        /// the original full-auto behavior is deliberately overridden by the maintainer's 2026-08-02
+        /// the original full-auto behavior is deliberately overridden by Lawson's 2026-08-02
         /// direction: one shot per click. The two reload durations come from its authored
         /// first-person takes. Combat and economy values are provisional Y4NGZ tuning pending
-        /// The maintainer's first in-game verdict.
+        /// Lawson's first in-game verdict.
         /// </summary>
         internal static readonly WeaponConfig X18 = new WeaponConfig
         {
             Id = X18Id,
-            // Player-facing rename 2026-08-06 (the maintainer, release prep): the in-game item reads
+            // Player-facing rename 2026-08-06 (Lawson, release prep): the in-game item reads
             // "Pistol". The Id, profile keys, bundle names and asset paths keep the X18
             // spelling on purpose — internal identity, pinned by suites and provenance.
             DisplayName = "Pistol",
@@ -931,6 +1050,12 @@ namespace Y4NGZUpgrades.Weapons
             // Preserve the authored 900 RPM as the minimum interval between accepted clicks; the
             // single-shot fire mode means holding LMB never repeats a shot.
             RoundsPerMinute = 900f,
+            // Left at zero (#355): the X18 publishes no measured Fire take anywhere in the repo —
+            // its slide cycle lives inside y4ngz-upgrades-x18.armorybundle and has never been read
+            // back — and the pistol ships no FireMechanicalClips, so there is nothing to gate on.
+            // Guessing a number here would be a balance change dressed as a fix; the authored
+            // 900 RPM governs until a Fire length is measured.
+            FireCycleSeconds = 0f,
             PelletCount = 1,
             SpreadDegrees = 2.2f,       // Y4NGZ, NOT YET DETERMINED
             MaxRangeMeters = 55f,       // Y4NGZ, NOT YET DETERMINED
@@ -960,9 +1085,8 @@ namespace Y4NGZUpgrades.Weapons
             TwoHandedAnimation = false,
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
-            // #284, same reason as the MX16A4's: vanilla grab/pocket/throw Foley for an Item that
-            // has none, with the authored x18.png icon preserved by the null guard and the authored
-            // drop clip re-applied after this pass.
+            // #284, same reason as the MX16A4's: vanilla throw/clink Foley for an Item that has
+            // none, with the authored x18.png icon preserved by the null guard.
             ReuseVanillaShotgunItemAssets = true,
             MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
             MuzzleFlashScale = 0.65f,

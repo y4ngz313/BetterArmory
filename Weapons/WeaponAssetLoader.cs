@@ -152,6 +152,10 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
+                if (string.IsNullOrWhiteSpace(path)) return null;
+                Texture2D bundled = WeaponTextureAssets.Load(Path.GetFileName(path));
+                if (bundled != null) return bundled;
+
                 if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
                 {
                     Plugin.Log?.LogWarning($"[Y4NGZWeapons] texture missing: {path ?? "<null>"}");
@@ -163,7 +167,7 @@ namespace Y4NGZUpgrades.Weapons
                 {
                     hideFlags = HideFlags.HideAndDontSave,
                 };
-                if (!texture.LoadImage(bytes))
+                if (!texture.LoadImage(bytes, markNonReadable: true))
                 {
                     UnityEngine.Object.Destroy(texture);
                     return null;
@@ -215,7 +219,7 @@ namespace Y4NGZUpgrades.Weapons
                         hideFlags = HideFlags.HideAndDontSave,
                     };
 
-                    if (texture.LoadImage(bytes))
+                    if (texture.LoadImage(bytes, markNonReadable: true))
                     {
                         sprite = Sprite.Create(
                             texture,

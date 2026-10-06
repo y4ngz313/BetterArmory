@@ -24,6 +24,12 @@ namespace Y4NGZUpgrades.Weapons
     /// <c>PlayerControllerB</c>, and is NOT part of this API — a host rig has its own bones and must
     /// place the visual itself from <see cref="TryGetMuzzle"/> and <see cref="TryGetModelBounds"/>.
     ///
+    /// <b>Incoming firearm damage.</b> A host that damages a player with a gun hands the victim's
+    /// own client that damage through <see cref="ResolveIncomingFirearmDamage"/> first, so the
+    /// player's Late Game Upgrades Bullet Resistance applies to the host's rounds exactly as it does
+    /// to this pack's. Both members are optional additions to protocol 1: a consumer binds them
+    /// separately and treats their absence (an older pack) as no resistance.
+    ///
     /// House style, following <see cref="ProgressionApi"/> and <see cref="ExternalTokenGrantApi"/>:
     /// a versioned protocol constant, Try-pattern bools, delegation-only bodies, and Unity/BCL types
     /// only across the boundary — no <c>WeaponConfig</c>, <c>WeaponLandmarks</c> or
@@ -130,13 +136,26 @@ namespace Y4NGZUpgrades.Weapons
         /// before or after the weapon's own assets resolved costs the same either way.
         /// </summary>
         /// <returns>The instance, or null when the weapon has no model, the bundle is missing, or
-        /// <paramref name="parent"/> is null.</returns>
+        /// <paramref name="parent"/> is null or a prefab asset rather than a scene object.</returns>
         public static GameObject InstantiateWorldModel(string configId, Transform parent)
         {
             try
             {
                 if (parent == null)
                     return null;
+
+                // A parent in no scene is a prefab asset. Unity refuses to parent under one and
+                // creates the instance loose in the active scene instead (#475 M12: Contracted's
+                // Blacksite soldier build, log "Cannot instantiate objects with a parent which is
+                // persistent"), which handed the host an orphaned model it never placed. Null is
+                // the contract's "no model"; the host retries against its scene instance.
+                if (!parent.gameObject.scene.IsValid())
+                {
+                    ReportOnce("model:persistent-parent:" + configId,
+                        $"parent '{parent.name}' is a prefab asset, not a scene object; no model was " +
+                        "instantiated. Pass a parent from a spawned instance.");
+                    return null;
+                }
 
                 WeaponModelAssetSet set = WeaponModelRuntimeAssets.ById(configId);
                 if (set == null)
@@ -437,6 +456,52 @@ namespace Y4NGZUpgrades.Weapons
             catch (Exception e)
             {
                 ReportOnce("drop", e);
+                return false;
+            }
+        }
+
+        // ---------------------------------------------------------------------------------------
+        // Incoming firearm damage
+        // ---------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// <paramref name="damage"/> after the LOCAL player's Late Game Upgrades Bullet Resistance,
+        /// never below 0 and never above <paramref name="damage"/>.
+        ///
+        /// <b>Call it on the victim's own client, once per hit, immediately before that client's
+        /// <c>DamagePlayer</c>.</b> The rank read is the local player's, so the host must not call
+        /// this for someone else, and a hit applied twice would be resisted twice. Pass bullet
+        /// damage only: fire, blades, blunt hits and explosions are not what the upgrade resists.
+        /// </summary>
+        /// <returns><paramref name="damage"/> unchanged when resistance is unavailable, the local
+        /// player owns no rank, or anything fails.</returns>
+        public static int ResolveIncomingFirearmDamage(int damage)
+        {
+            try
+            {
+                return BetterArmory.LguFirearmBridge.ResolveIncomingFirearmDamage(damage);
+            }
+            catch (Exception e)
+            {
+                ReportOnce("incomingfirearm", e);
+                return damage;
+            }
+        }
+
+        /// <summary>
+        /// Whether <see cref="ResolveIncomingFirearmDamage"/> can reduce anything on this client:
+        /// the <c>Apply Firearm Upgrades</c> switch is on and Late Game Upgrades is loaded, ready and
+        /// exposes Bullet Resistance. Says nothing about whether the local player owns a rank.
+        /// </summary>
+        public static bool IsIncomingFirearmResistanceAvailable()
+        {
+            try
+            {
+                return BetterArmory.LguFirearmBridge.IncomingFirearmResistanceAvailable;
+            }
+            catch (Exception e)
+            {
+                ReportOnce("incomingfirearm:available", e);
                 return false;
             }
         }

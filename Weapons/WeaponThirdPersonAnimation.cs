@@ -49,11 +49,17 @@ namespace Y4NGZUpgrades.Weapons
             public string ReloadRoundsTriggerPrefix = string.Empty;
             public string ContinuousFiringBool = string.Empty;
 
+            /// <summary>The rest-pose bool (#474). Every profile names one; a pack whose controller
+            /// does not carry it yet (#476) rejects the set, which leaves the weapon raised.</summary>
+            public string LoweredBool = string.Empty;
+
             public bool PackRegistered;
             public bool ManifestMissingPermanent;
             public bool MissingManifestLogged;
             public bool RegistrationFailureLogged;
             public bool PreloadFailureLogged;
+            public bool RestPoseMissingLogged;
+            public bool RestPoseAcceptedLogged;
         }
 
         private sealed class RemoteSession
@@ -65,6 +71,11 @@ namespace Y4NGZUpgrades.Weapons
             public WeaponThirdPersonVisualCarrier VisualCarrier;
             public bool ContinuousFiring;
             public bool Reloading;
+
+            /// <summary>Idle clock on <c>Time.time</c>, stamped at session start and on every shot,
+            /// reload start and reload end. Every client stamps it from the edges it already
+            /// receives.</summary>
+            public ThirdPersonRestPose RestPose;
         }
 
         private sealed class ReplicatedContinuousState
@@ -82,8 +93,13 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-interactions-heavyshotgun-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ Heavy Shotgun Remote Third Person",
             ActiveBool = "Y4NGZ_HeavyShotgunTP_Active",
+            LoweredBool = "Y4NGZ_HeavyShotgunTP_Lowered",
             FireTrigger = "Y4NGZ_HeavyShotgunTP_Fire",
             ReloadTrigger = "Y4NGZ_HeavyShotgunTP_Reload",
+            // Reload1..4 (#79, 2026-09-05): the third-person bundle transfers the first-person
+            // composites, so remote observers see N shell cycles and one rack, in step with the
+            // owner's staged reload. Selected from the same roundsDrawn the owner published.
+            ReloadRoundsTriggerPrefix = "Y4NGZ_HeavyShotgunTP_Reload",
         };
 
         /// <summary>
@@ -102,6 +118,7 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-interactions-revolver-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ Revolver Remote Third Person",
             ActiveBool = "Y4NGZ_RevolverTP_Active",
+            LoweredBool = "Y4NGZ_RevolverTP_Lowered",
             FireTrigger = "Y4NGZ_RevolverTP_Fire",
             ReloadTrigger = "Y4NGZ_RevolverTP_Reload",
         };
@@ -133,6 +150,7 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-interactions-flamethrower-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ Flamethrower Remote Third Person",
             ActiveBool = "Y4NGZ_FlamethrowerTP_Active",
+            LoweredBool = "Y4NGZ_FlamethrowerTP_Lowered",
             ReloadTrigger = "Y4NGZ_FlamethrowerTP_Reload",
             ContinuousFiringBool = "Y4NGZ_FlamethrowerTP_Firing",
         };
@@ -145,6 +163,7 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-upgrades-kar98k-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ Kar98K Remote Third Person",
             ActiveBool = "Y4NGZ_Kar98KTP_Active",
+            LoweredBool = "Y4NGZ_Kar98KTP_Lowered",
             FireTrigger = "Y4NGZ_Kar98KTP_Fire",
             ReloadEmptyTrigger = "Y4NGZ_Kar98KTP_ReloadEmpty",
             ReloadRoundsTriggerPrefix = "Y4NGZ_Kar98KTP_Reload",
@@ -158,6 +177,7 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-upgrades-x18-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ X18 Remote Third Person",
             ActiveBool = "Y4NGZ_X18TP_Active",
+            LoweredBool = "Y4NGZ_X18TP_Lowered",
             FireTrigger = "Y4NGZ_X18TP_Fire",
             ReloadTrigger = "Y4NGZ_X18TP_Reload",
             ReloadEmptyTrigger = "Y4NGZ_X18TP_ReloadEmpty",
@@ -168,8 +188,8 @@ namespace Y4NGZUpgrades.Weapons
         /// rifle's authored first-person suite has no character-space fire clip — the shipped
         /// livebody manifest maps its FP Fire slot to the HOLD clip because the recoil is authored
         /// in the PROP — so a third-person Fire state could only be a copy of Hold that interrupts a
-        /// reload. The world prop keeps its own fire animation, and
-        /// <see cref="OnNativeWeaponFired"/> skips a profile with no fire trigger.
+        /// reload. The world prop keeps its own fire animation, and <see cref="BeginAction"/> sets no
+        /// trigger for a profile without one; the shot still raises the rifle from its rest pose.
         /// </summary>
         private static readonly TpWeaponProfile MX16A4Profile = new TpWeaponProfile
         {
@@ -179,6 +199,7 @@ namespace Y4NGZUpgrades.Weapons
             ManifestFileName = "y4ngz-upgrades-mx16a4-thirdperson.manifest.json",
             PackDisplayName = "Y4NGZ MX16A4 Remote Third Person",
             ActiveBool = "Y4NGZ_MX16A4TP_Active",
+            LoweredBool = "Y4NGZ_MX16A4TP_Lowered",
             ReloadTrigger = "Y4NGZ_MX16A4TP_Reload",
             ReloadEmptyTrigger = "Y4NGZ_MX16A4TP_ReloadEmpty",
         };
@@ -250,19 +271,11 @@ namespace Y4NGZUpgrades.Weapons
                     __instance != null ? __instance.GetComponent<Y4NGZWeaponItem>() : null;
                 PlayerControllerB player = __instance != null ? __instance.playerHeldBy : null;
                 TpWeaponProfile profile = ProfileFor(weapon);
-                if (profile == null ||
-                    string.IsNullOrWhiteSpace(profile.FireTrigger) ||
-                    !ShouldPresentPlayer(player, profile))
-                {
+                if (profile == null || !ShouldPresentPlayer(player, profile))
                     return;
-                }
 
                 if (TryGetActiveSession(player, weapon, out RemoteSession session))
-                {
-                    LCInteractionAnimationAPI.TryFireInteractionTrigger(
-                        session.Handle,
-                        profile.FireTrigger);
-                }
+                    BeginAction(session, profile.FireTrigger);
             }
             catch (Exception exception)
             {
@@ -295,11 +308,7 @@ namespace Y4NGZUpgrades.Weapons
                 }
 
                 if (TryGetActiveSession(player, weapon, out RemoteSession session))
-                {
-                    LCInteractionAnimationAPI.TryFireInteractionTrigger(
-                        session.Handle,
-                        profile.ReloadTrigger);
-                }
+                    BeginAction(session, profile.ReloadTrigger);
             }
             catch (Exception exception)
             {
@@ -320,20 +329,14 @@ namespace Y4NGZUpgrades.Weapons
             try
             {
                 TpWeaponProfile profile = ProfileFor(weapon);
-                // A native profile may legitimately carry no fire trigger — the MX16A4 authors its
-                // recoil in the world prop, not in the arms — and firing an unnamed trigger would
-                // be a silent no-op at best.
                 if (!IsNativeThirdPersonProfile(profile) ||
-                    string.IsNullOrWhiteSpace(profile.FireTrigger) ||
                     !ShouldPresentPlayer(player, profile))
                     return;
 
+                // A profile with no fire trigger (MX16A4) still gets here: its shot is activity and
+                // must raise the rifle out of the rest pose. BeginAction skips the unnamed trigger.
                 if (TryGetActiveSession(player, weapon, out RemoteSession session))
-                {
-                    LCInteractionAnimationAPI.TryFireInteractionTrigger(
-                        session.Handle,
-                        profile.FireTrigger);
-                }
+                    BeginAction(session, profile.FireTrigger);
             }
             catch (Exception exception)
             {
@@ -347,20 +350,26 @@ namespace Y4NGZUpgrades.Weapons
         /// Native reload edge. The existing reload message already carries the post-reload
         /// magazine count, so both owner and observers can select the same authored action
         /// without expanding the wire format. Kar98K selects empty or one-through-four-round
-        /// sequences; X18 selects its tactical or empty reload sequence.
+        /// sequences; X18 selects its tactical or empty reload sequence. <paramref name="playbackSpeed"/>
+        /// is the reload's Sleight of Hand speed-up (#443), carried on the same message; it takes
+        /// effect only when the Interactions build can set a session's playback speed.
         /// </summary>
-        internal static void OnNativeReloadStarted(
+        /// <returns>The playback speed the body is actually running this reload at: the requested
+        /// speed when a session accepted it, otherwise 1. The world prop follows this, because the
+        /// body's hands work its moving parts.</returns>
+        internal static float OnNativeReloadStarted(
             Y4NGZWeaponBase weapon,
             PlayerControllerB player,
             bool wasEmpty,
-            int roundsDrawn)
+            int roundsDrawn,
+            float playbackSpeed = 1f)
         {
             try
             {
                 TpWeaponProfile profile = ProfileFor(weapon);
                 if (!IsNativeThirdPersonProfile(profile) ||
                     !ShouldPresentPlayer(player, profile))
-                    return;
+                    return 1f;
 
                 string trigger;
                 if (wasEmpty && !string.IsNullOrWhiteSpace(profile.ReloadEmptyTrigger))
@@ -376,16 +385,65 @@ namespace Y4NGZUpgrades.Weapons
                 {
                     trigger = profile.ReloadTrigger;
                 }
-                if (string.IsNullOrWhiteSpace(trigger))
-                    return;
 
-                if (TryGetActiveSession(player, weapon, out RemoteSession session))
-                    LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, trigger);
+                // One line per presented reload, because the 2026-09-28 revolver verdict ("the
+                // third-person reload did not play") could not tell from the log whether the
+                // trigger was never sent, sent to no session, or accepted and the clip was the
+                // problem. Reloads are rare enough that this never becomes noise.
+                if (!TryGetActiveSession(player, weapon, out RemoteSession session))
+                {
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' not sent " +
+                        $"for player {player.playerClientId}: no active third-person session.");
+                    return 1f;
+                }
+
+                session.Reloading = true;
+                bool accepted = BeginAction(session, trigger);
+                Plugin.Log?.LogMessage(
+                    $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' " +
+                    $"{(accepted ? "accepted" : "rejected")} by the third-person controller for " +
+                    $"player {player.playerClientId} ({(IsLocalPlayer(player) ? "local" : "remote")}).");
+                if (playbackSpeed != 1f && InteractionPlaybackSpeed.TrySet(session.Handle, playbackSpeed))
+                    return playbackSpeed;
             }
             catch (Exception exception)
             {
                 Plugin.Log?.LogWarning(
                     "[Y4NGZWeapons.TP] native reload gesture failed safely: " +
+                    exception.Message);
+            }
+
+            return 1f;
+        }
+
+        /// <summary>Return a native weapon's body animation to its authored pace when its reload
+        /// ends or is cancelled (#443), and start the rest-pose idle clock from here rather than
+        /// from the reload's start (#474). Found by weapon, not by holder, so a drop or disconnect
+        /// that has already cleared the holder still restores the session; reads the session table
+        /// directly, so ending a reload never starts or refreshes a session.</summary>
+        internal static void OnNativeReloadEnded(Y4NGZWeaponBase weapon)
+        {
+            if (weapon == null)
+                return;
+
+            try
+            {
+                foreach (RemoteSession session in Sessions.Values)
+                {
+                    if (session == null || session.Weapon != weapon)
+                        continue;
+
+                    session.Reloading = false;
+                    MarkActivity(session);
+                    if (InteractionPlaybackSpeed.Available)
+                        InteractionPlaybackSpeed.TrySet(session.Handle, 1f);
+                }
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.TP] native reload speed restore failed safely: " +
                     exception.Message);
             }
         }
@@ -453,7 +511,7 @@ namespace Y4NGZUpgrades.Weapons
             // indistinguishable from a build that had the weapon and failed to load it, which cost a
             // verdict round to tell apart. One line at Message level (the profile's disk log stops
             // at Message, so LogInfo would not survive) makes the question answerable from the log
-            // the maintainer already sends.
+            // Lawson already sends.
             Plugin.Log?.LogMessage(
                 "[Y4NGZWeapons.TP] build knows " + Profiles.Length + " third-person profiles: " +
                 string.Join(", ", Array.ConvertAll(Profiles, p => p.ConfigId)) + ".");
@@ -509,7 +567,10 @@ namespace Y4NGZUpgrades.Weapons
                     session.Profile == heldProfile;
 
                 if (stillActive && stillMatches)
+                {
+                    UpdateRestPose(session);
                     return;
+                }
 
                 if (stillActive)
                 {
@@ -577,12 +638,15 @@ namespace Y4NGZUpgrades.Weapons
                 handle,
                 heldProfile.ActiveBool,
                 true);
+            // An equip is activity: a fresh session starts raised (the controller's Lowered default
+            // is false) and idles from here.
             session = new RemoteSession
             {
                 Player = player,
                 Weapon = heldWeapon,
                 Profile = heldProfile,
                 Handle = handle,
+                RestPose = new ThirdPersonRestPose(UnityEngine.Time.time),
             };
             // Weapons whose third-person Hold was derived THROUGH the carrier's own solve
             // (pipeline §4.6.1) must be placed by that carrier: the aim, scale and contact gates
@@ -694,6 +758,15 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            // Stamped on a live stream or reload and on either edge, NOT on every message: the host
+            // re-broadcasts this state once a second while idle, and stamping those would keep the
+            // weapon up forever.
+            if (firing || reloading ||
+                session.ContinuousFiring != firing || session.Reloading != reloading)
+            {
+                MarkActivity(session);
+            }
+
             if (session.ContinuousFiring != firing)
             {
                 LCInteractionAnimationAPI.TrySetInteractionBool(
@@ -710,6 +783,101 @@ namespace Y4NGZUpgrades.Weapons
                     session.Profile.ReloadTrigger);
             }
             session.Reloading = reloading;
+        }
+
+        /// <summary>
+        /// Every discrete body action goes through here. The action is activity, so the weapon is
+        /// raised out of the rest pose BEFORE the trigger is set; otherwise the action's completion
+        /// back to Hold would drop straight into Rest again.
+        /// </summary>
+        /// <returns>True when the controller accepted the trigger.</returns>
+        private static bool BeginAction(RemoteSession session, string trigger)
+        {
+            MarkActivity(session);
+
+            // A profile may legitimately carry no trigger for this action — the MX16A4 authors its
+            // recoil in the world prop, not in the arms — and firing an unnamed trigger would be a
+            // silent no-op at best. The shot above still counted as activity.
+            if (string.IsNullOrWhiteSpace(trigger))
+                return false;
+            return LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, trigger);
+        }
+
+        /// <summary>Restart the idle clock and raise the weapon if it was lowered.</summary>
+        private static void MarkActivity(RemoteSession session)
+        {
+            if (!session.RestPose.MarkActivity(UnityEngine.Time.time))
+                return;
+
+            LCInteractionAnimationAPI.TrySetInteractionBool(
+                session.Handle,
+                session.Profile.LoweredBool,
+                false);
+        }
+
+        /// <summary>
+        /// Lower the weapon once the holder has been idle for the configured delay (#474). Third
+        /// person only: this runs for sessions this bridge owns, and the first-person arms are a
+        /// separate pack. No message is sent — every client derives it from the shot and reload
+        /// edges it already receives, so observers agree to within their own message latency.
+        /// </summary>
+        private static void UpdateRestPose(RemoteSession session)
+        {
+            TpWeaponProfile profile = session.Profile;
+            if (string.IsNullOrWhiteSpace(profile.LoweredBool))
+                return;
+
+            float delay = Plugin.WeaponsThirdPersonRestDelaySeconds != null
+                ? Plugin.WeaponsThirdPersonRestDelaySeconds.Value
+                : ThirdPersonRestPose.DefaultDelaySeconds;
+            if (session.RestPose.Lowered)
+            {
+                // Turning the rest pose off mid-game raises a weapon it had already lowered.
+                if (delay <= 0f)
+                    MarkActivity(session);
+                return;
+            }
+
+            // The weapon's own flag as well as the edge-tracked one: a session that starts during a
+            // reload never saw its start edge.
+            bool reloading = session.Reloading ||
+                (session.Weapon is Y4NGZWeaponBase native && native.IsReloading);
+
+            // Requested once per idle spell whether or not the controller takes it, so a pack with
+            // no rest state yet (#476) costs one rejected set per idle spell, not one per frame.
+            if (!session.RestPose.TryLower(
+                    UnityEngine.Time.time,
+                    delay,
+                    session.VisualCarrier != null && session.VisualCarrier.IsCalibrated,
+                    reloading,
+                    session.ContinuousFiring))
+            {
+                return;
+            }
+
+            bool accepted = LCInteractionAnimationAPI.TrySetInteractionBool(
+                session.Handle,
+                profile.LoweredBool,
+                true);
+            if (accepted ? profile.RestPoseAcceptedLogged : profile.RestPoseMissingLogged)
+                return;
+
+            if (accepted)
+            {
+                profile.RestPoseAcceptedLogged = true;
+                Plugin.Log?.LogMessage(
+                    $"[Y4NGZWeapons.TP] {profile.ConfigId} lowered to its rest pose after " +
+                    $"{UnityEngine.Time.time - session.RestPose.LastActivity:F1}s idle " +
+                    $"(first time this game; later lowerings are not logged).");
+            }
+            else
+            {
+                profile.RestPoseMissingLogged = true;
+                Plugin.Log?.LogMessage(
+                    $"[Y4NGZWeapons.TP] {profile.ConfigId} rest pose requested but the " +
+                    $"third-person controller has no '{profile.LoweredBool}' bool; the weapon stays " +
+                    "raised until the pack ships a rest state.");
+            }
         }
 
         private static bool TryGetActiveSession(
@@ -821,7 +989,7 @@ namespace Y4NGZUpgrades.Weapons
             // Adding the Revolver and the Flamethrower to that method alone was not enough: this
             // filter still refused them, and because it returns BEFORE
             // TryReadDebugToolsThirdPerson, it also stopped the debug-tools probe from ever
-            // running. The symptom was diagnostic poison — the maintainer's 14:55 log had NO
+            // running. The symptom was diagnostic poison — Lawson's 14:55 log had NO
             // `debug-tools third-person toggle resolved` line at all, which reads like the toggle
             // itself broke, when in fact no held weapon had ever got far enough to look for it.
             //
@@ -930,9 +1098,9 @@ namespace Y4NGZUpgrades.Weapons
         ///
         /// THE REVOLVER'S ABSENCE HERE WAS THE MEASURED CAUSE OF ITS 2026-08-07 LIVE REJECTION
         /// (#68), and it was mine: the pack was rebuilt correctly and then scoped "remote-only", so
-        /// when the maintainer tested the way they actually test — one client, debug-tools third-person
+        /// when Lawson tested the way he actually tests — one client, debug-tools third-person
         /// toggle — `ShouldPresentPlayer` returned false, no session started, no carrier ran, and
-        /// what they saw was Lethal Company's own `HoldOneHandedItem` with the world revolver on the
+        /// what he saw was Lethal Company's own `HoldOneHandedItem` with the world revolver on the
         /// ordinary held-item hierarchy at the legacy `WeaponVisuals` mount. That is the "revolver
         /// lying flat across an open palm" in the screenshot. His own log proves it: the session
         /// carries `heavy_shotgun world visual calibrated` and NO revolver line of EITHER kind — not
@@ -941,7 +1109,7 @@ namespace Y4NGZUpgrades.Weapons
         /// THE FLAMETHROWER JOINS ON THE SAME EVIDENCE (#69). Its rebuild landed independently on
         /// 2026-08-07 — corrected §4.6.1 pack, `WeaponLandmarks.Flamethrower`, carrier guard entry,
         /// all deployed — and it was scoped "remote observers" in the same breath and for the same
-        /// reason as the Revolver. The maintainer's log shows the consequence twice over: the run that
+        /// reason as the Revolver. Lawson's log shows the consequence twice over: the run that
         /// carried BOTH rebuilds produced a `heavy_shotgun world visual calibrated` line and
         /// nothing at all for either of these two, so both were judged as Lethal Company's own
         /// held-item presentation. His flamethrower verdict — "still floating, only one hand on the

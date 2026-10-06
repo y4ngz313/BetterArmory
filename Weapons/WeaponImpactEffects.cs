@@ -8,7 +8,7 @@ namespace Y4NGZUpgrades.Weapons
     /// Surface impact bursts — gate 4's first consumer (issue #86). Dust and mesh debris where a
     /// shot lands, spawned from the <see cref="WeaponHit"/> list that
     /// <see cref="Y4NGZWeaponBallistics.ResolveShot"/> already produced, so this system never
-    /// re-traces a shot ("one shared hit-resolution pass" in <c>WORKFLOW_Y4NGZ_WEAPONS.md</c>).
+    /// re-traces a shot ("one shared hit-resolution pass" in <c>docs/weapons/README.md</c>).
     ///
     /// <b>Placement follows the pack's own spawner.</b> RVFX's <c>DecalSpawn_Demo</c> is the
     /// authored reference for how these prefabs expect to be placed: +Z out along the hit normal
@@ -141,14 +141,19 @@ namespace Y4NGZUpgrades.Weapons
                 return WeaponWorldImpactFamily.Wood;
 
             // Net for tags outside the vanilla table: modded interiors and moons author their own.
-            string lower = tag.ToLowerInvariant();
-            if (lower.Contains("metal") || lower.Contains("steel") || lower.Contains("alumin")
-                || lower.Contains("catwalk") || lower.Contains("grate"))
+            // Case-insensitive in place rather than through a lowered copy: this runs per hit (#475 L1).
+            if (TagContains(tag, "metal") || TagContains(tag, "steel") || TagContains(tag, "alumin")
+                || TagContains(tag, "catwalk") || TagContains(tag, "grate"))
                 return WeaponWorldImpactFamily.Metal;
-            if (lower.Contains("wood") || lower.Contains("plank") || lower.Contains("tree"))
+            if (TagContains(tag, "wood") || TagContains(tag, "plank") || TagContains(tag, "tree"))
                 return WeaponWorldImpactFamily.Wood;
 
             return WeaponWorldImpactFamily.Default;
+        }
+
+        private static bool TagContains(string tag, string fragment)
+        {
+            return tag.IndexOf(fragment, System.StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private static string[] BurstFamilyFor(WeaponWorldImpactFamily family)
@@ -458,7 +463,8 @@ namespace Y4NGZUpgrades.Weapons
             string prefabName,
             GameObject prefab,
             Vector3 origin,
-            Quaternion orientation)
+            Quaternion orientation,
+            Transform stagingParent = null)
         {
             if (Cache.TryRent(prefabName, out VfxInstanceCache.Entry burst))
             {
@@ -466,7 +472,11 @@ namespace Y4NGZUpgrades.Weapons
                 return burst;
             }
 
-            GameObject instance = Object.Instantiate(prefab, origin, orientation);
+            // The fire path never passes a parent, so its clone stays byte-identical; only the
+            // round-start prewarm stages the clone under an inactive root (#385).
+            GameObject instance = stagingParent != null
+                ? Object.Instantiate(prefab, origin, orientation, stagingParent)
+                : Object.Instantiate(prefab, origin, orientation);
             ParticleSystem[] systems = instance.GetComponentsInChildren<ParticleSystem>(true);
             for (int i = 0; i < systems.Length; i++)
             {
@@ -481,6 +491,46 @@ namespace Y4NGZUpgrades.Weapons
                 PoolKey = prefabName,
                 BaseScale = instance.transform.localScale,
             };
+        }
+
+        /// <summary>
+        /// Bank one inactive instance of every burst prefab before the first shot (#385) — the
+        /// concrete, metal and wood families, which between them cover every world surface and the
+        /// creature route (a robot draws the metal burst). Clones are created under an inactive
+        /// <paramref name="stagingParent"/> and deactivated before the cache banks them, so nothing
+        /// plays, draws or runs a collision query. Idempotent: an already-banked prefab is rented
+        /// and re-banked. Returns how many prefabs were cycled through the pool.
+        /// </summary>
+        internal static int Prewarm(Transform stagingParent)
+        {
+            int warmed = 0;
+            warmed += PrewarmFamily(DefaultFamily, stagingParent);
+            warmed += PrewarmFamily(MetalFamily, stagingParent);
+            warmed += PrewarmFamily(WoodFamily, stagingParent);
+
+            // A zero lifetime expires immediately, and Release unparents and banks the instance.
+            Cache.RetireExpired();
+            return warmed;
+        }
+
+        private static int PrewarmFamily(string[] family, Transform stagingParent)
+        {
+            int warmed = 0;
+            for (int i = 0; i < family.Length; i++)
+            {
+                string prefabName = family[i];
+                GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
+                if (prefab == null)
+                    continue;
+
+                VfxInstanceCache.Entry burst =
+                    RentBurst(prefabName, prefab, Vector3.zero, Quaternion.identity, stagingParent);
+                burst.Instance.SetActive(false);
+                Cache.Track(burst, 0f);
+                warmed++;
+            }
+
+            return warmed;
         }
 
         /// <summary>

@@ -70,6 +70,44 @@ namespace Y4NGZUpgrades.Weapons
         internal const string BulletHoleWood04 = "Y4NGZ_BulletHole_Wood_04";
         internal const string BulletHoleWood05 = "Y4NGZ_BulletHole_Wood_05";
 
+        /// <summary>
+        /// Every prefab the fire path can ask for on a first shot (#385): the three muzzle flashes
+        /// weapon configs choose between, the world-impact burst families in
+        /// <see cref="WeaponImpactEffects"/> (the creature route reuses the metal burst), and the
+        /// bullet-hole families in <see cref="WeaponBulletHoleDecals"/>. <see cref="Prewarm"/> walks
+        /// this list at round start so the bundle open and each prefab's deserialization land in the
+        /// load phase instead of on the first rendered gameplay frame that fires a gun.
+        /// </summary>
+        internal static readonly string[] PrewarmAssetNames =
+        {
+            MuzzleFlash01,
+            MuzzleFlash02,
+            MuzzleFlash03,
+            HitImpactConcrete01,
+            HitImpactConcrete02,
+            HitImpactMetal01,
+            HitImpactWood01,
+            HitImpactWood02,
+            BulletHoleDefault01,
+            BulletHoleDefault02,
+            BulletHoleDefault03,
+            BulletHoleDefault04,
+            BulletHoleDefault05,
+            BulletHoleMetal01,
+            BulletHoleMetal02,
+            BulletHoleMetal03,
+            BulletHoleMetal04,
+            BulletHoleWood01,
+            BulletHoleWood02,
+            BulletHoleWood03,
+            BulletHoleWood04,
+            BulletHoleWood05,
+        };
+
+        /// <summary>A load slower than this is reported (#385). The first shot's hitch was about
+        /// half a second, so anything under a frame of budget is noise not worth a log line.</summary>
+        private const double SlowLoadThresholdMs = 5d;
+
         private static readonly Dictionary<string, GameObject> PrefabCache =
             new Dictionary<string, GameObject>();
 
@@ -79,14 +117,17 @@ namespace Y4NGZUpgrades.Weapons
         /// <c>.lethalbundle</c> and LethalLevelLoader auto-loaded it in the plugins folder before our
         /// code ran, so <see cref="LoadFromAnyBundle"/> normally found the prefab in a bundle we never
         /// opened — which worked by accident rather than by design, and eventually did not work at
-        /// all. Now that the file is a <c>.armorybundle</c> only our own <c>LoadFromFile</c> opens it;
-        /// the already-loaded search is kept as the cheap first probe, and naming the source keeps
-        /// which route actually ran observable rather than assumed.</summary>
+        /// all. Now that the file is a <c>.armorybundle</c> only our own <c>LoadFromFile</c> opens it,
+        /// so that is probed first and the already-loaded search is the fallback (#385: probing every
+        /// foreign bundle before our own put a try/catch <c>LoadAsset</c> per loaded bundle on the
+        /// first shot). Naming the source keeps which route actually ran observable rather than
+        /// assumed.</summary>
         private static readonly Dictionary<string, string> SourceByAsset =
             new Dictionary<string, string>();
 
         private static AssetBundle _bundle;
         private static bool _loadAttempted;
+        private static bool _loadSucceeded;
         private static float _nextMissingLogAt;
 
         /// <summary>Name of the bundle a prefab resolved from, or null if it never resolved.</summary>
@@ -97,6 +138,40 @@ namespace Y4NGZUpgrades.Weapons
                 : null;
         }
 
+        /// <summary>
+        /// Open the bundle and resolve every prefab in <see cref="PrewarmAssetNames"/> off the fire
+        /// path (#385). Idempotent: a second call is cache hits only. Never throws for a missing or
+        /// unreadable bundle — the per-asset warning in <see cref="LoadPrefab"/> already covers
+        /// that, rate-limited — and returns how many prefabs resolved so the caller can decide
+        /// whether instance warm-up is worth attempting.
+        /// </summary>
+        internal static int Prewarm()
+        {
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
+            int loaded = 0;
+            for (int i = 0; i < PrewarmAssetNames.Length; i++)
+            {
+                if (LoadPrefab(PrewarmAssetNames[i]) != null)
+                    loaded++;
+            }
+
+            double elapsedMs = ElapsedMs(started);
+            if (loaded == PrewarmAssetNames.Length)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeaponVfx] Prewarmed {loaded}/{PrewarmAssetNames.Length} VFX prefabs " +
+                    $"from {(_bundle != null ? _bundle.name : "already-loaded bundles")} in {elapsedMs:F1} ms.");
+            }
+            else
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeaponVfx] Prewarmed only {loaded}/{PrewarmAssetNames.Length} VFX prefabs " +
+                    $"in {elapsedMs:F1} ms; the first shot will retry the missing ones.");
+            }
+
+            return loaded;
+        }
+
         internal static GameObject LoadPrefab(string assetName)
         {
             if (string.IsNullOrWhiteSpace(assetName))
@@ -105,7 +180,18 @@ namespace Y4NGZUpgrades.Weapons
             if (PrefabCache.TryGetValue(assetName, out GameObject cached) && cached != null)
                 return cached;
 
+            // Timed only on a cache miss, with the allocation-free timestamp API: the hit path above
+            // is per shot and stays a dictionary lookup.
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             GameObject prefab = LoadFromAnyBundle(assetName);
+            double elapsedMs = ElapsedMs(started);
+            if (elapsedMs > SlowLoadThresholdMs)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeaponVfx] LoadPrefab '{assetName}' took {elapsedMs:F1} ms " +
+                    $"(source={SourceFor(assetName) ?? "<unresolved>"}).");
+            }
+
             if (prefab != null)
             {
                 PrefabCache[assetName] = prefab;
@@ -126,12 +212,36 @@ namespace Y4NGZUpgrades.Weapons
 
         private static GameObject LoadFromAnyBundle(string assetName)
         {
+            // Our own bundle first. It is where every prefab actually lives since #292, so the
+            // foreign-bundle walk below only runs when it genuinely missed (#385).
+            EnsureBundleLoaded();
+            GameObject own = _bundle != null ? _bundle.LoadAsset<GameObject>(assetName) : null;
+            if (own != null)
+            {
+                SourceByAsset[assetName] = "LoadFromFile:" + _bundle.name;
+                return own;
+            }
+
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
-                if (loaded == null)
+                // LoadAsset on a streamed scene bundle throws InvalidOperationException, and after
+                // a lobby cycle LethalLevelLoader keeps moon scene bundles in this list — which
+                // aborted the whole resolve and, unhandled, cancelled the shot's ballistics
+                // (BetterArmory-public #1: animation and sound but no pellets after rejoining).
+                if (loaded == null || loaded.isStreamedSceneAssetBundle || loaded == _bundle)
                     continue;
 
-                GameObject prefab = loaded.LoadAsset<GameObject>(assetName);
+                GameObject prefab;
+                try
+                {
+                    prefab = loaded.LoadAsset<GameObject>(assetName);
+                }
+                catch (System.Exception)
+                {
+                    // Foreign bundle — another mod's, in an unknown state. A probe miss, not an error.
+                    continue;
+                }
+
                 if (prefab != null)
                 {
                     SourceByAsset[assetName] = "already-loaded:" + loaded.name;
@@ -139,19 +249,29 @@ namespace Y4NGZUpgrades.Weapons
                 }
             }
 
-            EnsureBundleLoaded();
-            GameObject own = _bundle != null ? _bundle.LoadAsset<GameObject>(assetName) : null;
-            if (own != null)
-                SourceByAsset[assetName] = "LoadFromFile:" + _bundle.name;
-            return own;
+            return null;
+        }
+
+        private static double ElapsedMs(long startedTimestamp)
+        {
+            long ticks = System.Diagnostics.Stopwatch.GetTimestamp() - startedTimestamp;
+            return ticks * 1000d / System.Diagnostics.Stopwatch.Frequency;
         }
 
         private static void EnsureBundleLoaded()
         {
-            if (_loadAttempted)
+            if (_bundle != null)
+                return;
+
+            // A bundle that loaded once and is now a destroyed reference was unloaded externally
+            // (lobby teardown); retry from file rather than staying latched dead for the rest of
+            // the process. A load that never succeeded stays attempted-once so a genuinely
+            // missing file does not re-log per shot.
+            if (_loadAttempted && !_loadSucceeded)
                 return;
 
             _loadAttempted = true;
+            _loadSucceeded = false;
             string dllDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
             string bundlePath = Path.Combine(dllDir ?? string.Empty, BundleName);
             if (!File.Exists(bundlePath))
@@ -160,14 +280,22 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            long started = System.Diagnostics.Stopwatch.GetTimestamp();
             _bundle = AssetBundle.LoadFromFile(bundlePath);
+            double elapsedMs = ElapsedMs(started);
             if (_bundle == null)
             {
                 Plugin.Log?.LogWarning($"[Y4NGZWeaponVfx] Failed to load bundle at {bundlePath}.");
                 return;
             }
 
+            _loadSucceeded = true;
             Plugin.Log?.LogInfo($"[Y4NGZWeaponVfx] Loaded {BundleName} ({_bundle.name}).");
+            if (elapsedMs > SlowLoadThresholdMs)
+            {
+                Plugin.Log?.LogInfo(
+                    $"[Y4NGZWeaponVfx] Bundle open took {elapsedMs:F1} ms (source=LoadFromFile:{_bundle.name}).");
+            }
         }
     }
 }

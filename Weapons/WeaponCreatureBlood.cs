@@ -42,8 +42,8 @@ namespace Y4NGZUpgrades.Weapons
         /// <c>Weapons / Creature Blood Burst Scale</c> (#147).
         ///
         /// <b>Defaults to 1.0, which is today's size, so this change draws nothing new until it is
-        /// turned up.</b> That is the point of it: the maintainer asked "is there a chance it is too
-        /// small?" and until #147 nothing in config could answer them, because the system had no
+        /// turned up.</b> That is the point of it: Lawson asked "is there a chance it is too
+        /// small?" and until #147 nothing in config could answer him, because the system had no
         /// size control on any path — <c>IntensityMultiplier</c> and the Small/Medium/Heavy tier
         /// both rewrite particle COUNT. This is the one number to move to settle that question;
         /// <see cref="AmmoScale"/> is the per-weapon spread layered on top.
@@ -51,7 +51,7 @@ namespace Y4NGZUpgrades.Weapons
         internal static float BurstScale = 1f;
 
         /// <summary>
-        /// How much bigger a wound each ammo family makes (#147). The maintainer, 2026-08-04: <i>"Could we
+        /// How much bigger a wound each ammo family makes (#147). Lawson, 2026-08-04: <i>"Could we
         /// make its size dependent on the type of weapon used?"</i>
         ///
         /// <b>Authored, not measured — a starting position for a verdict.</b> The same standing as

@@ -36,8 +36,6 @@ namespace Y4NGZUpgrades.Weapons
         private static bool _pickupSoundLoadAttempted;
         private static bool _missingPickupSoundWarned;
         private static AudioClip _pickupSound;
-        private static AudioClip _fallbackGrabSound;
-        private static AudioClip _fallbackDropSound;
         private static Sprite _simpleIcon;
 
         internal static GameObject PrefabFor(string configId)
@@ -75,7 +73,6 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
-                RefreshFallbackSounds();
                 if (_registered)
                 {
                     ApplySoundsToRegisteredItems();
@@ -233,7 +230,7 @@ namespace Y4NGZUpgrades.Weapons
             prop.rotateObject = false;
             prop.propBody = body;
             prop.originalScale = Vector3.one;
-            prop.customGrabTooltip = "Collect ammunition";
+            prop.customGrabTooltip = AmmoPickupItem.CollectTooltip;
 
             VisualBuildResult visual = BuildVisual(root, config);
             BoxCollider pickupCollider = root.AddComponent<BoxCollider>();
@@ -471,8 +468,8 @@ namespace Y4NGZUpgrades.Weapons
                 // so a missing PNG keeps today's visuals rather than a white box.
                 item.itemIcon = WeaponAssetLoader.LoadIconSprite(config.Id) ?? GetSimpleIcon();
                 item.grabAnimationTime = 0.25f;
-                item.grabSFX = _pickupSound != null ? _pickupSound : _fallbackGrabSound;
-                item.dropSFX = _fallbackDropSound;
+                // grabSFX / dropSFX / pocketSFX are written by ApplySoundsToRegisteredItems, which
+                // runs right after registration and again whenever a clip lands.
                 item.syncGrabFunction = true;
                 item.syncUseFunction = false;
                 item.syncDiscardFunction = true;
@@ -500,51 +497,37 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        private static void RefreshFallbackSounds()
+        /// <summary>
+        /// The single writer of the boxes' Foley (#473). Grab keeps the shared
+        /// <see cref="PickupSoundFileName"/>; drop and pocket take the pistol clip of
+        /// <see cref="WeaponSoundRegistry"/>'s pool (decision 5 of #469), replacing the first
+        /// non-null <c>dropSFX</c> a <c>Resources.FindObjectsOfTypeAll</c> sweep happened to meet,
+        /// which depended on load order, and a pocket that was never set at all. The item source
+        /// joins the vanilla shotgun's mixer group. Called by <see cref="WeaponSoundRegistry"/> when
+        /// the pool lands, so it runs whichever finishes last.
+        /// </summary>
+        internal static void ApplySoundsToRegisteredItems()
         {
             try
             {
-                if (_fallbackGrabSound != null && _fallbackDropSound != null)
-                    return;
-
-                foreach (Item candidate in Resources.FindObjectsOfTypeAll<Item>())
+                AudioClip foley = WeaponSoundRegistry.FoleyClip(FoleyFamily.Pistol);
+                foreach (KeyValuePair<string, Item> entry in Items)
                 {
-                    if (candidate == null || candidate.spawnPrefab == null
-                        || candidate.spawnPrefab.GetComponent<AmmoPickupItem>() != null)
-                        continue;
-
-                    if (_fallbackGrabSound == null && candidate.grabSFX != null)
-                        _fallbackGrabSound = candidate.grabSFX;
-                    if (_fallbackDropSound == null && candidate.dropSFX != null)
-                        _fallbackDropSound = candidate.dropSFX;
-                    if (_fallbackGrabSound != null && _fallbackDropSound != null)
-                        break;
-                }
-
-                AudioClip[] genericGrabSounds = StartOfRound.Instance?.playerGrabSFX;
-                if (_fallbackGrabSound == null && genericGrabSounds != null && genericGrabSounds.Length > 0)
-                    _fallbackGrabSound = genericGrabSounds[0];
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Could not resolve vanilla pickup sounds: {e.Message}");
-            }
-        }
-
-        private static void ApplySoundsToRegisteredItems()
-        {
-            try
-            {
-                foreach (Item item in Items.Values)
-                {
+                    Item item = entry.Value;
                     if (item == null)
                         continue;
                     if (_pickupSound != null)
                         item.grabSFX = _pickupSound;
-                    else if (item.grabSFX == null)
-                        item.grabSFX = _fallbackGrabSound;
-                    if (item.dropSFX == null)
-                        item.dropSFX = _fallbackDropSound;
+                    if (foley != null)
+                    {
+                        item.dropSFX = foley;
+                        item.pocketSFX = foley;
+                    }
+
+                    GameObject prefab = PrefabFor(entry.Key);
+                    AudioSource source = prefab != null ? prefab.GetComponent<AudioSource>() : null;
+                    WeaponSoundRegistry.ApplyFoleyBusGroup(source);
+                    WeaponSoundRegistry.LogFoley("[Y4NGZAmmo]", item.itemName, item, source);
                 }
             }
             catch (Exception e)
@@ -555,6 +538,10 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void TryBeginPickupSoundLoad()
         {
+            // The boxes' drop and pocket come from the weapon pool, so its decode starts here, at
+            // pre-host registration, rather than at the first StartOfRound.Awake.
+            WeaponSoundRegistry.TryBeginFoleyLoad();
+
             try
             {
                 if (_pickupSoundLoadAttempted || _pickupSound != null)
@@ -568,7 +555,7 @@ namespace Y4NGZUpgrades.Weapons
                     if (!_missingPickupSoundWarned)
                     {
                         _missingPickupSoundWarned = true;
-                        Plugin.Log?.LogWarning($"[Y4NGZAmmo] {PickupSoundFileName} is missing; ammo pickups will keep a vanilla/default grab sound.");
+                        Plugin.Log?.LogWarning($"[Y4NGZAmmo] {PickupSoundFileName} is missing; ammo pickups will have no grab sound.");
                     }
                     return;
                 }
@@ -578,12 +565,12 @@ namespace Y4NGZUpgrades.Weapons
                 // object and may already be destroyed by the time this runs, which would abandon the
                 // load with no sound and no error (#277).
                 if (Y4NGZPersistentRunner.Run(LoadPickupSound(path)) == null)
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Could not start the pickup sound load; keeping defaults.");
+                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Could not start the pickup sound load; ammo pickups have no grab sound.");
             }
             catch (Exception e)
             {
                 _pickupSoundLoadAttempted = true;
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound load could not start; keeping defaults: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound load could not start; ammo pickups have no grab sound: {e.Message}");
             }
         }
 
@@ -599,7 +586,7 @@ namespace Y4NGZUpgrades.Weapons
             catch (Exception e)
             {
                 request?.Dispose();
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound request failed to start; keeping defaults: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound request failed to start; ammo pickups have no grab sound: {e.Message}");
                 yield break;
             }
 
@@ -609,14 +596,14 @@ namespace Y4NGZUpgrades.Weapons
             {
                 if (request.result != UnityWebRequest.Result.Success)
                 {
-                    Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound failed to load; keeping defaults: {request.error}");
+                    Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound failed to load; ammo pickups have no grab sound: {request.error}");
                     yield break;
                 }
 
                 AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
                 if (clip == null)
                 {
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Pickup sound decoded as null; keeping defaults.");
+                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Pickup sound decoded as null; ammo pickups have no grab sound.");
                     yield break;
                 }
 
@@ -627,7 +614,7 @@ namespace Y4NGZUpgrades.Weapons
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound processing failed; keeping defaults: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup sound processing failed; ammo pickups have no grab sound: {e.Message}");
             }
             finally
             {

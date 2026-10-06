@@ -17,9 +17,9 @@ namespace BetterArmory
     /// in the plugin guaranteed to keep ticking for a whole session, and anything with the same
     /// lifetime requirement belongs on it.
     ///
-    /// It polls Company's gameplay-UI visibility (see <see cref="ArmoryUiStyle"/>) so the ammo
-    /// counter and the weapon reticle still hide with the rest of the HUD. Y4NGZUpgrades used to
-    /// push that in through an event subscription this assembly cannot take.
+    /// It polls the Y4NGZUI-first gameplay visibility bridge (see <see cref="ArmoryUiStyle"/>) so
+    /// the ammo counter and whichever reticle renderer is active hide with the rest of the HUD.
+    /// Y4NGZUpgrades used to push that through an event subscription this assembly cannot take.
     /// </summary>
     internal static class ArmoryPersistentRunner
     {
@@ -103,7 +103,7 @@ namespace BetterArmory
 
                 _lastVisible = visible;
                 AmmoCounterHud.SetPresentationVisible(visible);
-                CombatReticleHud.SetPresentationVisible(visible);
+                CombatReticleHostBridge.SetPresentationVisible(visible);
             }
         }
     }

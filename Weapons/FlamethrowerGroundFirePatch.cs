@@ -16,12 +16,13 @@ namespace Y4NGZUpgrades.Weapons
     {
         /// <summary>Radius the vanilla LingeringFire is authored to fill, used to fit the clone.</summary>
         private const float AuthoredRadius = 2.5f;
-        private const float BurnTickInterval = 1f;
+        /// <summary>
+        /// How often the patch is swept for creatures. Damage itself is rate-limited per creature by
+        /// <see cref="FlamethrowerStreamDriver.TouchEnemy"/>, shared with the stream (#401).
+        /// </summary>
+        private const float SweepInterval = 0.25f;
         private const float FadeSeconds = 1f;
         private const float VerticalReach = 2.5f;
-        private const float BurnDurationSeconds = 3f;
-        private const int BurnDamagePerTick = 1;
-        private const float BurnTickIntervalSeconds = 1f;
         private const float MinScale = 0.15f;
         private const float MaxScale = 2f;
 
@@ -140,14 +141,15 @@ namespace Y4NGZUpgrades.Weapons
 
             if (IsServer() && Time.time >= _nextBurnTime)
             {
-                _nextBurnTime = Time.time + BurnTickInterval;
+                _nextBurnTime = Time.time + SweepInterval;
                 BurnEnemiesInside();
             }
         }
 
         /// <summary>
-        /// Server-only. Re-applying each tick is intentional: standing in fire should keep the burn
-        /// topped up rather than expire while the creature is still in the flames.
+        /// Server-only. Every creature standing in the patch is handed to the flame thrower's one
+        /// damage channel each sweep; the limiter there decides whether this sweep lands a hit and
+        /// keeps the cosmetic burn topped up, so ground fire never stacks on the stream (#401).
         /// </summary>
         private void BurnEnemiesInside()
         {
@@ -175,8 +177,7 @@ namespace Y4NGZUpgrades.Weapons
                 if (Mathf.Abs(point.y - center.y) > VerticalReach)
                     continue;
 
-                EnemyStatusEffects.ApplyBurning(
-                    enemy, source, BurnDurationSeconds, BurnDamagePerTick, BurnTickIntervalSeconds);
+                FlamethrowerStreamDriver.TouchEnemy(enemy, source, "ground fire");
             }
         }
 

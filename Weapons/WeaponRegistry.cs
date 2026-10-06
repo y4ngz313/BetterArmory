@@ -152,6 +152,10 @@ namespace Y4NGZUpgrades.Weapons
                 item.twoHanded = config.TwoHanded;
                 item.twoHandedAnimation = config.TwoHandedAnimation;
                 item.toolTips = new[] { "Fire : [LMB]", WeaponReloadInput.Tooltip("Reload fuel") };
+                // This shell uses the Fuel reserve, never vanilla shotgun ammunition. Mods such
+                // as ScienceBirdTweaks identify shotguns by ammo id 211 and otherwise write a
+                // third (safety) tooltip into our two-entry fuel UI (BetterArmory #3).
+                shotgun.gunCompatibleAmmoID = FlamethrowerStreamDriver.FuelAmmoCompatibilityId;
                 clone.AddComponent<FlamethrowerStreamDriver>();
                 shotgun.safetyOn = true;
                 shotgun.hasHitGroundWithSafetyOff = false;

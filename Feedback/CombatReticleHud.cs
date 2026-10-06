@@ -17,7 +17,6 @@ namespace Y4NGZUpgrades.Interactive.Feedback
         private const float HitBarThickness = 3f;
         private const float FirePulseGapBoost = 6f;
         private const float StreamOpenGapBoost = 3f;
-        private const float DefaultVerticalFov = 66f;
         private const float WeaponAlpha = 0.78f;
         private const float ActiveTargetAlpha = 0.90f;
         private const float DisabledTargetAlpha = 0.40f;
@@ -122,10 +121,15 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                     capturedColor);
             }
 
+            // Weapon-context only (#384): the cue replaces the vanilla icon solely while a
+            // configured Y4NGZ weapon or a ShotgunItem is held. Evaluated against the live held
+            // item every frame, not the 20 Hz weapon sample, so a swap cannot strand a hidden icon.
             bool interactionEnabled = Plugin.WorldFeedbackEnabled != null
                                       && Plugin.WorldFeedbackEnabled.Value
                                       && Plugin.WorldFeedbackInteractionReticleEnabled != null
-                                      && Plugin.WorldFeedbackInteractionReticleEnabled.Value;
+                                      && Plugin.WorldFeedbackInteractionReticleEnabled.Value
+                                      && CombatItemClassifier.PresentsWeaponReticle(
+                                          player.currentlyHeldObjectServer);
             if (!interactionEnabled || !capturedEnabled || cursorIcon == null)
             {
                 if (_instance != null)
@@ -640,22 +644,28 @@ namespace Y4NGZUpgrades.Interactive.Feedback
 
         private void DrawCombinedGeometry(float weaponRadius, float targetScale)
         {
+            bool targetVisible = _targetShape != ReticleShape.None && _targetAlpha > 0.001f;
+
             int weaponCount = 0;
             if (_weaponShape != ReticleShape.None && _weaponAlpha > 0.001f)
             {
+                // The weapon yields its centre element while a target cue is drawn there, so the
+                // two never overlap and stack alpha (#384).
                 weaponCount = ReticleGeometry.BuildWeapon(
                     _weaponShape,
                     weaponRadius,
                     _segments,
-                    0);
+                    0,
+                    reserveCentreForTarget: targetVisible);
             }
 
             int targetCount = 0;
-            if (_targetShape != ReticleShape.None && _targetAlpha > 0.001f)
+            if (targetVisible)
             {
                 targetCount = ReticleGeometry.BuildTarget(
                     _targetShape,
                     targetScale,
+                    weaponCount > 0 ? weaponRadius : ReticleGeometry.UnboundedInnerRadius,
                     _segments,
                     weaponCount);
             }
@@ -735,80 +745,18 @@ namespace Y4NGZUpgrades.Interactive.Feedback
 
         /// <summary>
         /// Radius of the held weapon's current cone in rendered-view units, or -1 when there is no
-        /// configured cone. FOV, rendered height, movement, recoil bloom and shot bloom are sampled
-        /// every rendered frame through the same WeaponAccuracy authority used by ballistics.
+        /// configured cone. Shared with the Y4NGZUI provider path through
+        /// <see cref="ReticleSizing"/>, which samples FOV, rendered height, movement, recoil bloom
+        /// and shot bloom every rendered frame through the same WeaponAccuracy authority used by
+        /// ballistics.
         /// </summary>
         private float ResolveConeViewRadius()
         {
-            if (!_weaponRequested || _weaponConfig == null)
+            if (!_weaponRequested)
                 return -1f;
-            if (Plugin.CrosshairAccuracySizingEnabled != null
-                && !Plugin.CrosshairAccuracySizingEnabled.Value)
-            {
-                return -1f;
-            }
-            if (HUDManager.Instance == null || HUDManager.Instance.playerScreenTexture == null)
-                return -1f;
-
-            RectTransform screenRect = HUDManager.Instance.playerScreenTexture.rectTransform;
-            if (screenRect == null)
-                return -1f;
-
-            float viewHeight = screenRect.rect.height;
-            if (viewHeight <= 0f)
-                return -1f;
-
-            FamilySizing sizing = SizingFor(_weaponConfig.CrosshairFamily);
-            bool honestOnly = Plugin.CrosshairHonestSizingOnly == null
-                              || Plugin.CrosshairHonestSizingOnly.Value;
-            if (_weaponConfig.SpreadIsCosmetic && honestOnly)
-                return viewHeight * sizing.CosmeticFraction;
 
             PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
-            Camera camera = player != null ? player.gameplayCamera : null;
-            float fov = camera != null ? camera.fieldOfView : DefaultVerticalFov;
-
-            float radius = WeaponAccuracy.HalfAngleToViewRadius(
-                WeaponAccuracy.Sample(player, _weaponConfig),
-                viewHeight,
-                fov);
-            return Mathf.Clamp(
-                radius,
-                viewHeight * sizing.MinFraction,
-                viewHeight * sizing.MaxFraction);
-        }
-
-        private readonly struct FamilySizing
-        {
-            internal readonly float MinFraction;
-            internal readonly float MaxFraction;
-            internal readonly float CosmeticFraction;
-
-            internal FamilySizing(float minFraction, float maxFraction, float cosmeticFraction)
-            {
-                MinFraction = minFraction;
-                MaxFraction = maxFraction;
-                CosmeticFraction = cosmeticFraction;
-            }
-        }
-
-        private static FamilySizing SizingFor(WeaponCrosshairFamily family)
-        {
-            switch (family)
-            {
-                case WeaponCrosshairFamily.Marksman:
-                    return new FamilySizing(0.0056f, 0.10f, 0.012f);
-                case WeaponCrosshairFamily.Pistol:
-                    return new FamilySizing(0.0056f, 0.12f, 0.017f);
-                case WeaponCrosshairFamily.ShotgunBracket:
-                    return new FamilySizing(0.0200f, 0.34f, 0.150f);
-                case WeaponCrosshairFamily.Stream:
-                    return new FamilySizing(0.0200f, 0.34f, 0.060f);
-                case WeaponCrosshairFamily.Projectile:
-                    return new FamilySizing(0.0056f, 0.12f, 0.018f);
-                default:
-                    return new FamilySizing(0.0056f, 0.14f, 0.027f);
-            }
+            return ReticleSizing.ResolveViewRadius(player, _weaponConfig, _weaponShape);
         }
 
         private static Sprite GetPixelSprite()

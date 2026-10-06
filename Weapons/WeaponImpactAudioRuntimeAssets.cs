@@ -118,7 +118,23 @@ namespace Y4NGZUpgrades.Weapons
             // cheap and because it makes a re-entrant load a no-op rather than a duplicate.
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
-                if (loaded == null || loaded.LoadAsset<AudioClip>(sentinel) == null)
+                // LoadAsset on a streamed scene bundle throws (BetterArmory-public #1), and after a
+                // lobby cycle LethalLevelLoader keeps moon scene bundles in this list.
+                if (loaded == null || loaded.isStreamedSceneAssetBundle)
+                    continue;
+
+                AudioClip probe;
+                try
+                {
+                    probe = loaded.LoadAsset<AudioClip>(sentinel);
+                }
+                catch (System.Exception)
+                {
+                    // Foreign bundle in an unknown state — a probe miss, not an error.
+                    continue;
+                }
+
+                if (probe == null)
                     continue;
 
                 _bundle = loaded;

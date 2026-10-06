@@ -20,7 +20,7 @@ namespace Y4NGZUpgrades.Weapons
     /// guard above cannot make that call, and did not: it asks whether the landmarks resolve against
     /// the right object, not whether the right object is the one on screen.
     ///
-    /// Lifetime rules follow the weapon VFX section of <c>WORKFLOW_Y4NGZ_WEAPONS.md</c>:
+    /// Lifetime rules follow the weapon VFX section of <c>docs/weapons/README.md</c>:
     /// every instance gets a lifetime and there is a global live cap that retires oldest first,
     /// because sustained automatic fire is the stress case this pack is built for. Nothing here
     /// allocates or logs on the per-shot path. That bookkeeping now lives in
@@ -200,7 +200,7 @@ namespace Y4NGZUpgrades.Weapons
 
             // Per-shot variation. LookRotation alone spawns every flash with an identical roll and
             // size, and at 750 RPM those overlapping identical petals strobe into what reads as one
-            // static image (the maintainer, live, 2026-07-30: "just one static image rather than something
+            // static image (Lawson, live, 2026-07-30: "just one static image rather than something
             // that is reactive towards the actual firing"). A random roll about the bore plus a
             // small size jitter makes each shot's flash its own event — the same trick the RVFX
             // demo scenes get from their (stripped) helper scripts' start-rotation randomisation.
@@ -298,12 +298,19 @@ namespace Y4NGZUpgrades.Weapons
         /// prefab, walking its particle hierarchy, capturing authored layers — happens only on a
         /// pool miss; per shot we only move, relayer, clear and replay the cached systems.
         /// </summary>
-        private static VfxInstanceCache.Entry RentFlash(string prefabName, GameObject prefab)
+        private static VfxInstanceCache.Entry RentFlash(
+            string prefabName,
+            GameObject prefab,
+            Transform stagingParent = null)
         {
             if (Cache.TryRent(prefabName, out VfxInstanceCache.Entry flash))
                 return flash;
 
-            GameObject instance = Object.Instantiate(prefab);
+            // The fire path never passes a parent, so its clone stays byte-identical; only the
+            // round-start prewarm stages the clone under an inactive root (#385).
+            GameObject instance = stagingParent != null
+                ? Object.Instantiate(prefab, stagingParent)
+                : Object.Instantiate(prefab);
             var layers = new List<int>();
             CaptureLayersRecursively(instance, layers);
 
@@ -316,6 +323,42 @@ namespace Y4NGZUpgrades.Weapons
                 State = new FlashState { AuthoredLayers = layers.ToArray() },
             };
         }
+
+        /// <summary>
+        /// Bank one inactive instance of every flash prefab before the first shot (#385), so the
+        /// first <c>Play</c> of a round rents from the pool instead of paying the clone and
+        /// hierarchy walk on a rendered frame. Clones are created under an inactive
+        /// <paramref name="stagingParent"/> and deactivated before the cache banks them, so nothing
+        /// ever plays or draws. Idempotent: an already-banked prefab is rented and re-banked.
+        /// Returns how many prefabs were cycled through the pool.
+        /// </summary>
+        internal static int Prewarm(Transform stagingParent)
+        {
+            int warmed = 0;
+            for (int i = 0; i < PrewarmPrefabNames.Length; i++)
+            {
+                string prefabName = PrewarmPrefabNames[i];
+                GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
+                if (prefab == null)
+                    continue;
+
+                VfxInstanceCache.Entry flash = RentFlash(prefabName, prefab, stagingParent);
+                flash.Instance.SetActive(false);
+                Cache.Track(flash, 0f);
+                warmed++;
+            }
+
+            // A zero lifetime expires immediately, and Release unparents and banks the instance.
+            Cache.RetireExpired();
+            return warmed;
+        }
+
+        private static readonly string[] PrewarmPrefabNames =
+        {
+            WeaponVfxRuntimeAssets.MuzzleFlash01,
+            WeaponVfxRuntimeAssets.MuzzleFlash02,
+            WeaponVfxRuntimeAssets.MuzzleFlash03,
+        };
 
         private static void CaptureLayersRecursively(GameObject root, List<int> layers)
         {

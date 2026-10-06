@@ -228,6 +228,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 // Move controller/clip/prop bundle IO and deserialization into the round's load
                 // phase so the first actual EquipItem cannot stall a rendered gameplay frame.
                 WeaponFirstPersonAnimation.PreloadPacks();
+                // #385: the VFX bundle open and first clones must also happen here. OnRoundStarted hangs
+                // off openingDoorsSequence (ship landed), so a shot fired in orbit still paid the cost.
+                WeaponVfxPrewarm.Run();
             }
             catch (Exception e)
             {
@@ -268,11 +271,26 @@ namespace Y4NGZUpgrades.Weapons.Patches
         internal static void OnRoundStarted()
         {
             Y4NGZWeaponNet.RegisterHandlers();
+            FlamethrowerStreamDriver.ResetEnemyTouches();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();
             WeaponImpactAudio.StopAll();
             WeaponImpactAudio.Prewarm();
+
+            // Same moment, same reason as the audio prewarm and the animation pack preload: the
+            // VFX bundle open and the first clone of each flash/burst/decal hierarchy otherwise land
+            // on the first shot's rendered frame (#385). After the StopAll calls above, which empty
+            // the pools this refills.
+            try
+            {
+                WeaponVfxPrewarm.Run();
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"[Y4NGZWeaponVfx] VFX prewarm threw safely: {e}");
+            }
+
             // One fresh VFX report per round rather than per process: a diagnostic that only ever
             // fires on the first landing of a session is no use on the second.
             WeaponVfxDiagnostics.Reset();
@@ -303,6 +321,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static void Disconnect_Postfix()
         {
             Y4NGZWeaponNet.Reset();
+            FlamethrowerStreamDriver.ResetNetworkHandlers();
+            FlamethrowerStreamDriver.ResetEnemyTouches();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();

@@ -24,6 +24,16 @@ namespace Y4NGZUpgrades.Interactive.Feedback
             return held != null && GetClassification(held).Interactive;
         }
 
+        /// <summary>
+        /// True when the held item draws a weapon reticle: any configured Y4NGZ weapon or a
+        /// ShotgunItem. This is the weapon-context gate for the interaction cue (#384): the
+        /// vanilla interaction icon is only replaced while one of these is in hand.
+        /// </summary>
+        internal static bool PresentsWeaponReticle(GrabbableObject held)
+        {
+            return held != null && GetClassification(held).Shape != ReticleShape.None;
+        }
+
         internal static ReticleShape ResolveReticleShape(
             GrabbableObject held,
             out WeaponConfig weaponConfig)
@@ -152,9 +162,10 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 Aimed = aimed,
                 Melee = melee,
                 Interactive = interactive,
-                // A non-Y4NGZ aimed heuristic does not carry enough information for a specialised
-                // family. Pistol is intentionally the compact, safe fallback.
-                Shape = aimed ? ReticleShape.Pistol : ReticleShape.None,
+                // A name-heuristic aimed weapon keeps its Aimed/Melee classification for hit
+                // feedback, but draws no reticle (#384): the crosshair and the interaction cue are
+                // reserved for configured Y4NGZ weapons and the ShotgunItem type above.
+                Shape = ReticleShape.None,
             };
         }
 

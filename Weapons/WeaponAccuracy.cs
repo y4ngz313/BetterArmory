@@ -67,7 +67,7 @@ namespace Y4NGZUpgrades.Weapons
         /// only from movement.
         ///
         /// <b>This is the ADS seam.</b> Aiming down sights is explicitly out of scope for now
-        /// (the maintainer: crouch and stand-still only), but when it lands it raises this scalar rather than
+        /// (Lawson: crouch and stand-still only), but when it lands it raises this scalar rather than
         /// adding a term — which is why the movement bloom below is expressed against it instead of
         /// against speed directly.
         /// </summary>

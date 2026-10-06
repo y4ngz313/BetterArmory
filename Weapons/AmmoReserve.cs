@@ -25,7 +25,7 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// RETIRED with the crossbow by #150 (2026-08-04). Same read-for-migration role as
-        /// <see cref="pistolRounds"/>, but the balance is DROPPED rather than folded: the maintainer's
+        /// <see cref="pistolRounds"/>, but the balance is DROPPED rather than folded: Lawson's
         /// ruling, and nothing left in the game fires a bolt. The migration logs the drop rather
         /// than performing it silently.
         /// </summary>
@@ -154,6 +154,15 @@ namespace Y4NGZUpgrades.Weapons
             return true;
         }
 
+        /// <summary>Rounds this family can still take: <c>int.MaxValue</c> when uncapped, 0 when
+        /// full. The ammo pickup asks before it sends a collect request, so the host never despawns
+        /// a box this reserve could not bank.</summary>
+        internal static int RoomFor(WeaponAmmoType t)
+        {
+            int maximum = MaximumFor(t);
+            return maximum == int.MaxValue ? int.MaxValue : Mathf.Max(0, maximum - Get(t));
+        }
+
         /// <summary>Remove <paramref name="amount"/> if available; returns false (unchanged) if short.</summary>
         internal static bool TryConsume(WeaponAmmoType t, int amount)
         {
@@ -280,7 +289,7 @@ namespace Y4NGZUpgrades.Weapons
         /// memory and never persist it — the fold would then re-run every session and, because the
         /// retired field is zeroed in the same pass, quietly succeed at doing nothing.
         ///
-        /// <b>Pistol rounds are kept; bolts are dropped.</b> The maintainer's ruling. The revolver moved to
+        /// <b>Pistol rounds are kept; bolts are dropped.</b> Lawson's ruling. The revolver moved to
         /// small caliber, so its reserve has somewhere to go and the player keeps ammo they paid
         /// for. Nothing fires a bolt any more, so that balance has no honest destination — it is
         /// discarded, and LOGGED, because a silently vanishing reserve is indistinguishable from a

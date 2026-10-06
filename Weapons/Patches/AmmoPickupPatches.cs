@@ -1,136 +1,228 @@
 using System;
-using System.Collections;
-using System.Collections.Generic;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
 
 namespace Y4NGZUpgrades.Weapons.Patches
 {
-    /// <summary>Moon distribution and owner-local consume-on-grab behavior for ammo pickups.</summary>
+    /// <summary>
+    /// E on an ammo pickup collects it into the reserve through <see cref="AmmoPickupNet"/> (#472).
+    /// The box never enters a hotbar slot: vanilla's grab refused it outright while a two-handed
+    /// weapon was held, and with a one-handed weapon it pocketed the weapon and left the player on
+    /// the box's emptied slot once the old consume-after-grab destroyed it.
+    /// </summary>
     [HarmonyPatch]
     internal static class AmmoPickupPatches
     {
+        private const string InventoryFullTip = "Inventory full!";
+        private const string ReserveFullTip = "Reserve full";
+
+        // Vanilla BeginGrabObject's literals: the room-collider mask for the line-of-sight test,
+        // the layer it never grabs from, and the sinking depth past which a grab is refused.
+        private const int RoomMask = 1073741824;
+        private const int UngrabbableLayer = 8;
+        private const float MaxSinkingValue = 0.73f;
+
+        private const float ReserveFullTipCooldownSeconds = 1.5f;
+
+        private static float _lastReserveFullTipAt = float.NegativeInfinity;
+        private static bool _hoverFailureLogged;
+
         /// <summary>
-        /// The verified owner grab path plays item.grabSFX before calling GrabItemOnClient. Consuming
-        /// here therefore preserves vanilla audio on the picker and all remote clients, while still
-        /// using the vanilla slot-destroy RPC after one frame.
+        /// Replaces vanilla's grab when the crosshair is on an ammo pickup, whatever the player holds.
+        /// Priority.Low puts this after NativeFistsPatch and FieldOperationsTabletPatch. HarmonyX runs
+        /// every prefix even after one has returned false, and <paramref name="__runOriginal"/>
+        /// carries the verdict of those that ran first, so a punch in progress or an open tablet
+        /// still blocks the collect, and a fist pose is interrupted first as it is for any grab.
+        /// <c>twoHanded</c> is read and written by other prefixes here and is never touched by this
+        /// one.
         /// </summary>
-        [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.GrabItemOnClient))]
-        [HarmonyPostfix]
-        private static void GrabItemOnClient_Postfix(GrabbableObject __instance)
+        [HarmonyPatch(typeof(PlayerControllerB), "BeginGrabObject")]
+        [HarmonyPrefix]
+        [HarmonyPriority(Priority.Low)]
+        private static bool BeginGrabObject_Prefix(PlayerControllerB __instance, bool __runOriginal)
         {
+            if (!__runOriginal)
+                return false;
+
+            AmmoPickupItem pickup;
+            GrabbableObject grabbable;
+            bool collectable;
             try
             {
-                if (__instance == null || !__instance.IsOwner)
-                    return;
-
-                AmmoPickupItem pickup = __instance.GetComponent<AmmoPickupItem>();
-                if (pickup == null || pickup.ConsumptionStarted)
-                    return;
-
-                PlayerControllerB player = __instance.playerHeldBy ?? StartOfRound.Instance?.localPlayerController;
-                if (player == null || !player.IsOwner)
-                    return;
-
-                pickup.ConsumptionStarted = true;
-                player.StartCoroutine(ConsumeAfterGrab(player, __instance, pickup));
+                if (!IsLocalPlayer(__instance))
+                    return true;
+                pickup = FindAmmoTarget(__instance, out grabbable, out collectable);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Consume-on-grab hook failed; pickup remains ordinary scrap: {e}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Ammo target lookup failed; vanilla grab runs: {e.Message}");
+                return true;
             }
-        }
 
-        private static IEnumerator ConsumeAfterGrab(
-            PlayerControllerB player,
-            GrabbableObject grabbable,
-            AmmoPickupItem pickup)
-        {
-            yield return null;
+            if (pickup == null)
+                return true;
 
-            bool reserveAdded = false;
             try
             {
-                if (player == null || grabbable == null || pickup == null || !player.IsOwner)
+                AmmoPickupConfig config = pickup.Config;
+                // A pickup configured to grant nothing is ordinary scrap and keeps the vanilla grab.
+                if (config.RoundsGranted <= 0)
+                    return true;
+
+                if (!collectable)
+                    return false;
+
+                if (AmmoReserve.RoomFor(config.AmmoType) <= 0)
                 {
-                    if (pickup != null)
-                        pickup.ConsumptionStarted = false;
-                    yield break;
+                    ShowReserveFullTip(config.AmmoType);
+                    return false;
                 }
 
-                int slot = FindHeldSlot(player, grabbable);
-                if (slot < 0)
+                AmmoPickupNet.RequestCollect(grabbable);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Ammo collect failed safely; the pickup stays in the world: {e}");
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// Vanilla labels an ammo pickup with its custom tooltip, or "Inventory full!" when the
+        /// hotbar is full. Neither slot state matters now, so the label says whether E will collect.
+        /// The two-string test keeps the raycast off every frame that is not an item hover.
+        /// </summary>
+        [HarmonyPatch(typeof(PlayerControllerB), "SetHoverTipAndCurrentInteractTrigger")]
+        [HarmonyPostfix]
+        private static void SetHoverTipAndCurrentInteractTrigger_Postfix(PlayerControllerB __instance)
+        {
+            try
+            {
+                if (__instance == null || __instance.cursorTip == null)
+                    return;
+
+                string text = __instance.cursorTip.text;
+                if (!string.Equals(text, AmmoPickupItem.CollectTooltip, StringComparison.Ordinal)
+                    && !string.Equals(text, InventoryFullTip, StringComparison.Ordinal))
                 {
-                    pickup.ConsumptionStarted = false;
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Grab completed without a normal hotbar slot; pickup remains ordinary scrap.");
-                    yield break;
+                    return;
                 }
+
+                if (!IsLocalPlayer(__instance))
+                    return;
+
+                AmmoPickupItem pickup = FindAmmoTarget(__instance, out _, out bool collectable);
+                if (pickup == null || !collectable)
+                    return;
 
                 AmmoPickupConfig config = pickup.Config;
-                int rounds = config?.RoundsGranted ?? 0;
-                if (config == null || rounds <= 0)
-                {
-                    pickup.ConsumptionStarted = false;
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Pickup has no positive rounds grant; it remains ordinary scrap.");
-                    yield break;
-                }
+                if (config.RoundsGranted <= 0)
+                    return;
 
-                rounds = Mathf.Max(rounds, Mathf.RoundToInt(rounds * BetterArmory.UpgradesBridge.GetAmmoMultiplier()));
-                if (!AmmoReserve.TryAdd(config.AmmoType, rounds, out int added))
-                {
-                    pickup.ConsumptionStarted = false;
-                    if (config.AmmoType == WeaponAmmoType.Grenades)
-                    {
-                        int cap = AmmoReserve.MaximumFor(WeaponAmmoType.Grenades);
-                        HUDManager.Instance?.DisplayTip(
-                            "GRENADE INVENTORY",
-                            $"Full ({cap}/{cap}).",
-                            isWarning: true);
-
-                        // This pickup is ammunition, not an equippable hotbar item. Return it to the
-                        // world through the normal discard path when the grenade reserve is full.
-                        player.DiscardHeldObject();
-                    }
-                    yield break;
-                }
-                reserveAdded = true;
-
-                player.DestroyItemInSlotAndSync(slot);
-                Plugin.Log?.LogInfo($"[Y4NGZAmmo] Collected {config.DisplayName}: +{added} {config.AmmoType}.");
+                __instance.cursorTip.text = AmmoReserve.RoomFor(config.AmmoType) > 0
+                    ? AmmoPickupItem.CollectTooltip
+                    : ReserveFullTip;
             }
             catch (Exception e)
             {
-                if (!reserveAdded && pickup != null)
-                    pickup.ConsumptionStarted = false;
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Pickup consumption failed safely; item remains scrap where possible: {e}");
+                if (!_hoverFailureLogged)
+                {
+                    _hoverFailureLogged = true;
+                    Plugin.Log?.LogWarning($"[Y4NGZAmmo] Ammo hover tip failed; vanilla tip kept: {e.Message}");
+                }
             }
         }
 
-        private static int FindHeldSlot(PlayerControllerB player, GrabbableObject grabbable)
+        /// <summary>Handlers bind on every machine as its player connects, host included; the same
+        /// hook the weapon and flamethrower messages use.</summary>
+        [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
+        [HarmonyPostfix]
+        private static void ConnectClientToPlayerObject_Postfix()
         {
-            try
-            {
-                if (player?.ItemSlots == null || grabbable == null)
-                    return -1;
+            AmmoPickupNet.RegisterHandlers();
+        }
 
-                for (int i = 0; i < player.ItemSlots.Length; i++)
-                {
-                    if (player.ItemSlots[i] == grabbable)
-                        return i;
-                }
+        [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.Disconnect))]
+        [HarmonyPostfix]
+        private static void Disconnect_Postfix()
+        {
+            AmmoPickupNet.Reset();
+            _lastReserveFullTipAt = float.NegativeInfinity;
+        }
 
-                // Ammo items disallow the utility slot. If another mod forces one into it, leave it
-                // as scrap rather than exercising vanilla's unsafe HUD index path for slot 50.
-                if (player.ItemOnlySlot == grabbable)
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Ammo pickup entered utility slot 50 unexpectedly; not consuming it.");
-                return -1;
-            }
-            catch (Exception e)
+        /// <summary>
+        /// The ammo pickup under the crosshair, or null when the crosshair is on anything else and
+        /// vanilla should handle the press. <paramref name="collectable"/> is vanilla
+        /// BeginGrabObject's own target gate with two deliberate omissions: its
+        /// <c>twoHanded</c> refusal and its free-slot test, since the box never takes a slot.
+        /// </summary>
+        private static AmmoPickupItem FindAmmoTarget(
+            PlayerControllerB player, out GrabbableObject grabbable, out bool collectable)
+        {
+            grabbable = null;
+            collectable = false;
+
+            Camera camera = player.gameplayCamera;
+            if (camera == null)
+                return null;
+
+            Transform eye = camera.transform;
+            if (!Physics.Raycast(new Ray(eye.position, eye.forward), out RaycastHit hit,
+                    player.grabDistance, player.interactableObjectsMask))
             {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Held-slot lookup failed: {e.Message}");
-                return -1;
+                return null;
             }
+
+            Collider collider = hit.collider;
+            if (collider == null || collider.gameObject.layer == UngrabbableLayer || !collider.CompareTag("PhysicsProp"))
+                return null;
+
+            GrabbableObject target = collider.transform.gameObject.GetComponent<GrabbableObject>();
+            AmmoPickupItem pickup = target != null ? target.GetComponent<AmmoPickupItem>() : null;
+            if (pickup == null)
+                return null;
+
+            grabbable = target;
+            GameNetworkManager network = GameNetworkManager.Instance;
+            StartOfRound round = StartOfRound.Instance;
+            collectable = player.sinkingValue <= MaxSinkingValue
+                && !Physics.Linecast(eye.position, collider.transform.position + player.transform.up * 0.16f,
+                    RoomMask, QueryTriggerInteraction.Ignore)
+                && ((network != null && network.gameHasStarted)
+                    || (target.itemProperties != null && target.itemProperties.canBeGrabbedBeforeGameStart)
+                    || (round != null && round.testRoom != null))
+                && !player.inSpecialInteractAnimation
+                && target.grabbable
+                && !target.isHeld
+                && !target.isPocketed
+                && target.NetworkObject != null
+                && target.NetworkObject.IsSpawned;
+            return pickup;
+        }
+
+        private static void ShowReserveFullTip(WeaponAmmoType type)
+        {
+            float now = Time.unscaledTime;
+            if (now - _lastReserveFullTipAt < ReserveFullTipCooldownSeconds)
+                return;
+            _lastReserveFullTipAt = now;
+
+            int cap = AmmoReserve.MaximumFor(type);
+            HUDManager hud = HUDManager.Instance;
+            if (hud != null)
+            {
+                hud.DisplayTip(
+                    ArmoryContentConfig.FamilyName(type).ToUpperInvariant(),
+                    $"Reserve full ({cap}/{cap}).",
+                    isWarning: true);
+            }
+        }
+
+        private static bool IsLocalPlayer(PlayerControllerB player)
+        {
+            GameNetworkManager network = GameNetworkManager.Instance;
+            return player != null && network != null && player == network.localPlayerController;
         }
 
         // InjectScrapPools was removed here on 2026-08-21 (#269). It walked StartOfRound.levels and
