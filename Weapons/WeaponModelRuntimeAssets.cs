@@ -10,14 +10,15 @@ namespace Y4NGZUpgrades.Weapons
     /// <see cref="WeaponConfig.Id"/>: the model prefab addressable and the authored audio slots.
     /// Mirrored from the weapon's <c>BuildY4NGZ&lt;Weapon&gt;Bundle</c> builder in the HDRP
     /// authoring project — a rename on either side drops that slot back to its fallback (vanilla
-    /// audio / placeholder box), which is audible or visible but not fatal.
+    /// audio on a hitscan firearm, silence on any other weapon / placeholder box), which is audible
+    /// or visible but not fatal.
     /// </summary>
     internal sealed class WeaponModelAssetSet
     {
         /// <summary>Matches <see cref="WeaponConfig.Id"/>.</summary>
         public string WeaponId;
 
-        /// <summary>The <c>.armorybundle</c> file the assets ship in. Since #292 this is the ONLY
+        /// <summary>The <c>.armorybundle</c> file the assets ship in. This is the ONLY
         /// route: nothing else opens the file for us, so the <c>LoadFromFile</c> path below is the
         /// main road rather than a fallback. See the type doc for why the extension is not
         /// <c>.lethalbundle</c>.</summary>
@@ -26,8 +27,9 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>World-model prefab addressable, or null for a weapon with no model yet.</summary>
         public string ModelAssetName;
 
-        /// <summary>Authored fire variations, cycled by <see cref="Y4NGZWeaponBase"/>. Null/empty =
-        /// the weapon has none bundled and the vanilla fallback fills the slot.</summary>
+        /// <summary>Authored fire variations, cycled by <see cref="Y4NGZWeaponBase"/> (picked at random
+        /// when <see cref="WeaponConfig.RandomizeFireClips"/> is set). Null/empty = the weapon has
+        /// none bundled and the vanilla fallback fills the slot.</summary>
         public string[] FireClipNames;
 
         /// <summary>
@@ -44,6 +46,19 @@ namespace Y4NGZUpgrades.Weapons
         public string ReloadStageStartClipName;
         public string ReloadStageLoopClipName;
         public string ReloadStageEndClipName;
+
+        /// <summary>Projectile prefab addressable in the same bundle, or null for a weapon that
+        /// fires no projectile. Forward is +Z and the pivot sits at the nose; loaded by
+        /// <see cref="WeaponModelRuntimeAssets.LoadProjectilePrefab"/>.</summary>
+        public string ProjectileAssetName;
+
+        /// <summary>The world model's controller is driven by the <c>FireOut</c>/<c>Fire</c>/<c>Reload</c>
+        /// triggers instead of the Rest/Fire/Reload state names. Opt-in per weapon:
+        /// <see cref="WeaponPropAnimation"/> uses trigger mode only when this is set AND the
+        /// controller has the parameter, so every other weapon keeps the state-name path. A shot
+        /// sets <c>FireOut</c> when present (the launcher keeps priority), else <c>Fire</c>, else
+        /// plays the <c>Fire</c> state.</summary>
+        public bool WorldPropUsesTriggers;
     }
 
     /// <summary>
@@ -53,22 +68,19 @@ namespace Y4NGZUpgrades.Weapons
     /// magenta under Lethal Company's HDRP, so each builder ports them to flat HDRP/Lit
     /// (the pack ships no textures — every map slot is empty).
     ///
-    /// <b>Why <c>.armorybundle</c> and not <c>.lethalbundle</c> (#292 — do not rename back).</b>
+    /// <b>Why <c>.armorybundle</c> and not <c>.lethalbundle</c>.</b>
     /// LethalLevelLoader claims the <c>.lethalbundle</c> extension: at chainloader time it async-loads
     /// EVERY file matching that glob anywhere under <c>plugins/</c>, whether or not the bundle holds
     /// LLL content — and none of Better Armory's five bundles do. That produced a same-file double
     /// load against our synchronous <c>Awake</c> load (the <c>GetAllLoadedAssetBundles</c> guard
     /// cannot see an LLL load still in flight), which Unity rejects as a duplicate-bundle error, and
     /// with DiFFoZ's Faster Load AssetBundles patcher in the mix the resulting failures tripped an
-    /// LLL 1.7.11 counting bug that softlocked the main menu on the second boot
-    /// (Y4NGZCompany-public #2). Renaming the files off the claimed extension means only we open
+    /// LLL 1.7.11 counting bug that softlocked the main menu on the second boot. Renaming the files
+    /// off the claimed extension means only we open
     /// them. The <c>.animationbundle</c> files are unaffected and keep their extension.
     /// </summary>
     internal static class WeaponModelRuntimeAssets
     {
-        // M1911 entry removed 2026-07-29 with the weapon's scrap (its bundle
-        // y4ngz-upgrades-m1911.lethalbundle left the deploy set the same day).
-
         private static readonly WeaponModelAssetSet[] Catalog =
         {
             new WeaponModelAssetSet
@@ -77,10 +89,8 @@ namespace Y4NGZUpgrades.Weapons
                 BundleName = "y4ngz-upgrades-mx16a4.armorybundle",
                 ModelAssetName = "Y4NGZ_MX16A4",
 
-                // REAL pack audio — the FPSAnimationPack ships the MX16A4's own six WAVs
-                // (S_MX16A4_Fire_A..D + both reloads), so unlike the M1911 (X18 stand-ins,
-                // issue #97's gap) nothing here is a placeholder. Mandated by Lawson 2026-07-29:
-                // "make sure we are using the correct sound effects that it has".
+                // Real pack audio: the FPSAnimationPack ships the MX16A4's own six WAVs
+                // (S_MX16A4_Fire_A..D + both reloads), so nothing here is a placeholder.
                 FireClipNames = new[]
                 {
                     "Y4NGZ_MX16A4_Fire_0",
@@ -104,16 +114,20 @@ namespace Y4NGZUpgrades.Weapons
                     "Y4NGZ_Kar98K_Fire_3",
                 },
 
-                // A_W_Kar98K_Firing.FBX owns two PlayWeaponSound events: index 0 (bolt open)
-                // at 0.000000 s and index 2 (bolt close) at 0.329133 s. The generated prop clip
-                // deliberately copies animation curves only, so publish those events here rather
-                // than silently losing the mechanical half of the authored firing take.
+                // Seconds from the shot, the same t=0 as the prop Y4NGZ_Kar98K_Fire clip. The
+                // clips have lead-in: Bolt_Open handle click 0.36 s, back stop onset 0.58 s;
+                // Bolt_Close forward hit 0.46-0.50 s, lock 0.71-0.73 s (measured offline). Prop bolt keys:
+                // handle lift 0.433-0.500 s, fully back 0.633 s,
+                // fully forward 0.833 s, locked 0.967 s. Open at 0.053333 puts the back stop on
+                // 0.633 s (handle click 0.413 s). Close at 0.3 puts the forward hit at 0.80 s and
+                // the lock at 1.01 s (at most 33 ms early, 63 ms late). Both stay below the
+                // 0.966667 s bolt-cycle fire gate.
                 FireMechanicalClipNames = new[]
                 {
                     "Y4NGZ_Kar98K_Reload_Open",
                     "Y4NGZ_Kar98K_Reload_Close",
                 },
-                FireMechanicalClipDelaySeconds = new[] { 0f, 0.329133f },
+                FireMechanicalClipDelaySeconds = new[] { 0.053333f, 0.3f },
                 ReloadStageStartClipName = "Y4NGZ_Kar98K_Reload_Open",
                 ReloadStageLoopClipName = "Y4NGZ_Kar98K_Reload_Insert",
                 ReloadStageEndClipName = "Y4NGZ_Kar98K_Reload_Close",
@@ -139,7 +153,99 @@ namespace Y4NGZUpgrades.Weapons
                 ReloadStageLoopClipName = "Y4NGZ_X18_Reload_MagIn",
                 ReloadStageEndClipName = "Y4NGZ_X18_Reload_Slide",
             },
+            new WeaponModelAssetSet
+            {
+                // One bundle carries the launcher, its rocket and its audio, so a single
+                // missing file is the whole availability question (WeaponConfig.RequiresWorldBundle).
+                WeaponId = WeaponLandmarkCatalog.Rpg7Id,
+                BundleName = "ba-rpg7-world.armorybundle",
+                ModelAssetName = "BA_RPG7_World",
+                ProjectileAssetName = "BA_RPG7_Rocket",
+                // Four launch takes, picked at random per shot (WeaponConfig.RandomizeFireClips).
+                FireClipNames = new[]
+                {
+                    "RPG7_Fire_01",
+                    "RPG7_Fire_02",
+                    "RPG7_Fire_03",
+                    "RPG7_Fire_04",
+                },
+                // One authored reload recording serves both cases: the tube is empty after every
+                // shot, so the tactical reload never happens in practice.
+                ReloadTacClipName = "RPG7_Reload",
+                ReloadEmptyClipName = "RPG7_Reload",
+                WorldPropUsesTriggers = true,
+            },
+            new WeaponModelAssetSet
+            {
+                // One bundle carries the saw and its five engine/pull clips (Chainsaw_IdleLoop,
+                // Chainsaw_RunningLoop, Chainsaw_Rev, Chainsaw_PullCatch, Chainsaw_PullFail).
+                // The four cut loops ship separately in ba-chainsaw-cut-audio.armorybundle.
+                // The engine/pull clips are loaded by name through LoadClip by the chainsaw driver, not through the
+                // fire and reload slots below, because the saw never fires and its pull is not a reload.
+                WeaponId = WeaponLandmarkCatalog.ChainsawId,
+                BundleName = "ba-chainsaw-world.armorybundle",
+                ModelAssetName = "BA_Chainsaw_World",
+                // The world prop's controller carries one `Revving` bool and no FireOut/Reload
+                // triggers.
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                // The axe's bundle carries the model only; its swing and hit sounds come from
+                // MeleeImpactAudioRules, not from this bundle. A swing is not a shot and
+                // the axe never reloads, so the fire and reload slots below stay empty. Absent, the
+                // axe stays hidden from the shop and the interiors.
+                WeaponId = WeaponLandmarkCatalog.FireAxeId,
+                BundleName = "ba-fireaxe-world.armorybundle",
+                ModelAssetName = "BA_FireAxe_World",
+                // Rigid prop: no Animator-driven parts, so no FireOut/Reload triggers.
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                // One bundle carries the extinguisher; its spray hiss is the shared
+                // extinguish_hiss fire cue, played by its own driver, not through the fire and
+                // reload slots below: a spray is not a shot and the extinguisher never reloads.
+                // The bundle ships in runtime-assets-armory; when it is missing the extinguisher
+                // stays hidden from the shop and the interiors.
+                WeaponId = WeaponLandmarkCatalog.ExtinguisherId,
+                BundleName = "ba-extinguisher-world.armorybundle",
+                ModelAssetName = "BA_Extinguisher_World",
+                // Rigid prop: no Animator-driven parts, so no FireOut/Reload triggers.
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                // The crowbar's bundle carries the model only; its swing and hit sounds come
+                // from MeleeImpactAudioRules, not from this bundle. Absent, the crowbar
+                // stays hidden from the shop and the interiors.
+                WeaponId = WeaponLandmarkCatalog.CrowbarId,
+                BundleName = "ba-crowbar-world.armorybundle",
+                ModelAssetName = "BA_Crowbar_World",
+                // Rigid prop: no Animator-driven parts, so no FireOut/Reload triggers.
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                // The machete's bundle carries the model only; its swing and hit sounds come
+                // from MeleeImpactAudioRules, not from this bundle. Absent, the machete
+                // stays hidden from the shop and the interiors.
+                WeaponId = WeaponLandmarkCatalog.MacheteId,
+                BundleName = "ba-machete-world.armorybundle",
+                ModelAssetName = "BA_Machete_World",
+                // Rigid prop: no Animator-driven parts, so no FireOut/Reload triggers.
+                WorldPropUsesTriggers = false,
+            },
         };
+
+        /// <summary>Asset sets registered by external weapons, checked after
+        /// <see cref="Catalog"/>.</summary>
+        private static readonly List<WeaponModelAssetSet> ExternalSets = new List<WeaponModelAssetSet>();
+
+        /// <summary>The folder each external bundle ships in, by bundle name. A bundle not
+        /// listed here resolves beside Better Armory's own DLL.</summary>
+        private static readonly Dictionary<string, string> ExternalBundleDirectories =
+            new Dictionary<string, string>(System.StringComparer.Ordinal);
 
         internal static WeaponModelAssetSet ById(string weaponId)
         {
@@ -152,7 +258,40 @@ namespace Y4NGZUpgrades.Weapons
                     return set;
             }
 
+            for (int i = 0; i < ExternalSets.Count; i++)
+            {
+                WeaponModelAssetSet set = ExternalSets[i];
+                if (string.Equals(set.WeaponId, weaponId, System.StringComparison.Ordinal))
+                    return set;
+            }
+
             return null;
+        }
+
+        /// <summary>
+        /// Adds an external weapon's asset set. Its bundle resolves in
+        /// <paramref name="directory"/>, the registering assembly's folder, instead of beside Better
+        /// Armory's DLL. A null set or one without a <see cref="WeaponModelAssetSet.WeaponId"/> is
+        /// ignored.
+        /// </summary>
+        internal static void AddExternal(WeaponModelAssetSet set, string directory)
+        {
+            if (set == null || string.IsNullOrEmpty(set.WeaponId))
+                return;
+
+            ExternalSets.Add(set);
+            if (!string.IsNullOrWhiteSpace(set.BundleName) && !string.IsNullOrEmpty(directory))
+                ExternalBundleDirectories[set.BundleName] = directory;
+        }
+
+        /// <summary>The folder <paramref name="bundleName"/> ships in: the one its external weapon
+        /// registered, else Better Armory's own.</summary>
+        private static string BundleDirectory(string bundleName)
+        {
+            if (bundleName != null && ExternalBundleDirectories.TryGetValue(bundleName, out string directory))
+                return directory;
+
+            return Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
         }
 
         private static readonly Dictionary<string, GameObject> PrefabCache =
@@ -175,6 +314,15 @@ namespace Y4NGZUpgrades.Weapons
 
         private static readonly HashSet<string> LoadAttempted = new HashSet<string>();
 
+        /// <summary>Projectile addressables that failed to resolve, so the miss warns once and a
+        /// per-shot caller does not re-probe every loaded bundle after the first failure.</summary>
+        private static readonly HashSet<string> ProjectileMisses = new HashSet<string>();
+
+        /// <summary>Named prefabs that failed to resolve, per (weapon, asset), so a miss is probed
+        /// and warned about once; see <see cref="LoadNamedPrefab"/>.</summary>
+        private static readonly HashSet<(string WeaponId, string AssetName)> NamedPrefabMisses =
+            new HashSet<(string WeaponId, string AssetName)>();
+
         /// <summary>Name of the bundle an asset resolved from, or null if it never resolved.</summary>
         internal static string SourceFor(string assetName)
         {
@@ -185,7 +333,7 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Whether this weapon's world model could be produced, WITHOUT producing it — the question
-        /// <see cref="WeaponHostingApi.IsWeaponAvailable"/> asks (#168) so an external host can
+        /// <see cref="WeaponHostingApi.IsWeaponAvailable"/> asks so an external host can
         /// decide whether to build an actor around the rifle before it needs the mesh.
         ///
         /// Three cheap answers in the order they become true: it is already resolved and cached; a
@@ -215,7 +363,7 @@ namespace Y4NGZUpgrades.Weapons
             if (string.IsNullOrWhiteSpace(set.BundleName))
                 return false;
 
-            string dllDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            string dllDir = BundleDirectory(set.BundleName);
             return File.Exists(Path.Combine(dllDir ?? string.Empty, set.BundleName));
         }
 
@@ -239,6 +387,73 @@ namespace Y4NGZUpgrades.Weapons
             Plugin.Log?.LogWarning(
                 $"[Y4NGZWeaponModel] '{set.ModelAssetName}' could not be loaded. Missing {set.BundleName}? " +
                 "The weapon will fall back to its placeholder box.");
+            return null;
+        }
+
+        /// <summary>
+        /// The weapon's projectile prefab, cached; null when the weapon fires no projectile
+        /// or its bundle does not provide it. Never throws. A miss warns once per asset and is
+        /// remembered: our own bundle is opened at most once per session, so a failed lookup cannot
+        /// start succeeding later, and the shot path asks on every launch.
+        /// </summary>
+        internal static GameObject LoadProjectilePrefab(string weaponId)
+        {
+            WeaponModelAssetSet set = ById(weaponId);
+            if (set == null || string.IsNullOrWhiteSpace(set.ProjectileAssetName))
+                return null;
+
+            string assetName = set.ProjectileAssetName;
+            if (PrefabCache.TryGetValue(assetName, out GameObject cached) && cached != null)
+                return cached;
+            if (ProjectileMisses.Contains(assetName))
+                return null;
+
+            GameObject prefab = LoadFromAnyBundle<GameObject>(assetName, set.BundleName);
+            if (prefab != null)
+            {
+                PrefabCache[assetName] = prefab;
+                return prefab;
+            }
+
+            ProjectileMisses.Add(assetName);
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZWeaponModel] Projectile '{assetName}' could not be loaded. Missing {set.BundleName}? " +
+                $"'{weaponId}' cannot launch until it is present.");
+            return null;
+        }
+
+        /// <summary>
+        /// Any other prefab from this weapon's own bundle (e.g. a surface the weapon spawns
+        /// itself), cached; null when the weapon or the asset is unknown. Never throws. A missing
+        /// bundle FILE stays silent here, because <see cref="EnsureBundleLoaded"/> already warned
+        /// once for it; a bundle that is there but lacks the asset warns once per (weapon, asset).
+        /// Either miss is remembered, for the same reason as <see cref="LoadProjectilePrefab"/>'s.
+        /// </summary>
+        internal static GameObject LoadNamedPrefab(string weaponId, string assetName)
+        {
+            WeaponModelAssetSet set = ById(weaponId);
+            if (set == null || string.IsNullOrWhiteSpace(assetName))
+                return null;
+
+            if (PrefabCache.TryGetValue(assetName, out GameObject cached) && cached != null)
+                return cached;
+            if (NamedPrefabMisses.Contains((weaponId, assetName)))
+                return null;
+
+            GameObject prefab = LoadFromAnyBundle<GameObject>(assetName, set.BundleName);
+            if (prefab != null)
+            {
+                PrefabCache[assetName] = prefab;
+                return prefab;
+            }
+
+            NamedPrefabMisses.Add((weaponId, assetName));
+            if (OwnBundleLoaded(set.BundleName))
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeaponModel] '{assetName}' is not in {set.BundleName}; '{weaponId}' uses its " +
+                    "placeholder for it.");
+            }
             return null;
         }
 
@@ -290,8 +505,9 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Load an authored clip, or null when this weapon has none. Null is a supported outcome:
-        /// the registry fills that one slot from the vanilla shotgun rather than leaving the weapon
-        /// silent, and only the slots that actually resolved stop sounding like a shotgun.
+        /// on a hitscan firearm the registry fills the six vanilla-backed slots from the vanilla
+        /// shotgun rather than leaving the weapon silent, and only the slots that actually resolved
+        /// stop sounding like a shotgun; every other weapon's missing clip is silent.
         /// </summary>
         internal static AudioClip LoadClip(WeaponModelAssetSet set, string assetName)
         {
@@ -308,17 +524,34 @@ namespace Y4NGZUpgrades.Weapons
                 return clip;
             }
 
-            Plugin.Log?.LogWarning(
-                $"[Y4NGZWeaponModel] Audio '{assetName}' could not be loaded from {set.BundleName}. " +
-                "That slot falls back to the vanilla shotgun clip.");
+            // A missing bundle FILE was already warned about once by EnsureBundleLoaded; repeating
+            // it here for every slot of a weapon that ships no bundle yet is noise.
+            if (OwnBundleLoaded(set.BundleName))
+            {
+                string fallback = NativeWeaponRegistry.BorrowsVanillaShotgunAudio(WeaponCatalog.ById(set.WeaponId))
+                    ? "That sound is silent unless its slot is one the vanilla shotgun fills."
+                    : "That sound is silent.";
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeaponModel] Audio '{assetName}' could not be loaded from {set.BundleName}. {fallback}");
+            }
             return null;
+        }
+
+        /// <summary>True once this weapon's own bundle file has been opened. False after a lookup
+        /// means the file was absent or failed to load, which <see cref="EnsureBundleLoaded"/>
+        /// has already warned about once.</summary>
+        private static bool OwnBundleLoaded(string bundleName)
+        {
+            return !string.IsNullOrWhiteSpace(bundleName)
+                && OwnBundles.TryGetValue(bundleName, out AssetBundle own)
+                && own != null;
         }
 
         private static T LoadFromAnyBundle<T>(string assetName, string bundleName) where T : Object
         {
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
-                // LoadAsset on a streamed scene bundle throws (BetterArmory-public #1), and after a
+                // LoadAsset on a streamed scene bundle throws, and after a
                 // lobby cycle LethalLevelLoader keeps moon scene bundles in this list.
                 if (loaded == null || loaded.isStreamedSceneAssetBundle)
                     continue;
@@ -359,7 +592,7 @@ namespace Y4NGZUpgrades.Weapons
             if (!LoadAttempted.Add(bundleName))
                 return null;
 
-            string dllDir = Path.GetDirectoryName(Assembly.GetExecutingAssembly().Location);
+            string dllDir = BundleDirectory(bundleName);
             string bundlePath = Path.Combine(dllDir ?? string.Empty, bundleName);
             if (!File.Exists(bundlePath))
             {

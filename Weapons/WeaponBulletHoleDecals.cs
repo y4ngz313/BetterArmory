@@ -6,9 +6,15 @@ namespace Y4NGZUpgrades.Weapons
     /// Pooled, fading mesh-quad bullet holes for issue #85.
     ///
     /// This consumes the same <see cref="WeaponHit"/> that already drives impact bursts and audio;
-    /// it never traces the shot again. Each mark is parented to the collider it struck, uses a
-    /// <see cref="MaterialPropertyBlock"/> for per-instance fade (no material clones), and lives in
-    /// an Upgrades-owned FIFO cache so bullet holes never evict Y4NGZCompany's blood decals.
+    /// it never traces the shot again. Each mark is parented to the collider it struck (a hit
+    /// with no collider is placed unparented); a mark whose parent is destroyed, detached or
+    /// deactivated is released early (#680). It uses a <see cref="MaterialPropertyBlock"/> for
+    /// per-instance fade (no material clones), and lives in an Upgrades-owned FIFO cache so
+    /// bullet holes never evict Y4NGZCompany's blood decals.
+    ///
+    /// The same cache, cap, lifetime, fade and scale also carry the melee marks of
+    /// <see cref="WeaponMeleeMarkDecals"/> (#722): both paths place through <c>PlaceDecal</c>, and
+    /// each decal carries a class so a mark never replaces a bullet hole in place, or the reverse.
     /// </summary>
     internal static class WeaponBulletHoleDecals
     {
@@ -33,19 +39,10 @@ namespace Y4NGZUpgrades.Weapons
         private const float OverlapRadiusMeters = 0.08f;
         private const float SameSurfaceNormalDot = 0.94f;
 
-        private static readonly int ColorProperty = Shader.PropertyToID("_Color");
+        // The tint of the lit transparent Shader Graph Y4NGZ/WeaponVFX/ParticleLit that the decal
+        // materials ship on (#680); its alpha is the opacity the fade scales.
+        private static readonly int BaseColorProperty = Shader.PropertyToID("_BaseColor");
         private static readonly System.Action<VfxInstanceCache.Entry, float> FadeVisitor = UpdateFade;
-
-        /// <summary>Diagnostic keys hoisted per family: <c>Once</c> callers must not compose strings
-        /// on the per-shot path (the <see cref="WeaponVfxDiagnostics"/> discipline), and
-        /// <c>"decal.instance." + family.ToString().ToLowerInvariant()</c> allocated per decal even
-        /// with diagnostics off. Indexed by <see cref="WeaponWorldImpactFamily"/>.</summary>
-        private static readonly string[] InstanceDiagnosticKeys =
-        {
-            "decal.instance.default",
-            "decal.instance.metal",
-            "decal.instance.wood",
-        };
 
         private static readonly string[] DefaultFamily =
         {
@@ -75,13 +72,21 @@ namespace Y4NGZUpgrades.Weapons
 
         private static VfxInstanceCache _cache;
         private static bool _enabled = true;
+        private static bool _marksEnabled = MeleeMarkRules.DefaultMarksEnabled;
         private static float _lifetimeSeconds = DefaultLifetimeSeconds;
         private static float _fadeSeconds = DefaultFadeSeconds;
         private static float _scale = DefaultScale;
         private static int _maxLive = DefaultMaxLive;
 
+        /// <summary>Whether melee marks (#722) are drawn on this peer. Bullet holes do not read it.</summary>
+        internal static bool MarksEnabled => _marksEnabled;
+
+        /// <param name="enabled">Draws bullet holes.</param>
+        /// <param name="marksEnabled">Draws melee marks (#722). The cache is shared and exists while
+        /// either is on; the lifetime, fade, cap and scale are shared too.</param>
         internal static void Configure(
             bool enabled,
+            bool marksEnabled,
             float lifetimeSeconds,
             float fadeSeconds,
             int maxLive,
@@ -91,6 +96,7 @@ namespace Y4NGZUpgrades.Weapons
             bool rebuildCache = _cache == null || clampedMaxLive != _maxLive;
 
             _enabled = enabled;
+            _marksEnabled = marksEnabled;
             _lifetimeSeconds = Mathf.Clamp(
                 lifetimeSeconds,
                 MinimumLifetimeSeconds,
@@ -104,60 +110,114 @@ namespace Y4NGZUpgrades.Weapons
                 _cache?.StopAll();
                 _cache = new VfxInstanceCache(_maxLive, _maxLive);
             }
-            else if (!_enabled)
+            else if (!_enabled && !_marksEnabled)
             {
                 _cache.StopAll();
             }
         }
 
-        /// <summary>Place one mark for a world hit already accepted by the shared impact guard.</summary>
+        /// <summary>Place one mark for a world hit already accepted by the shared impact guard. A
+        /// hit with a collider is parented to it, so the mark rides moving geometry; a hit without
+        /// one is placed unparented.</summary>
         internal static void PlayWorldHit(WeaponHit hit, WeaponWorldImpactFamily family)
         {
-            if (!_enabled || hit.Collider == null)
+            if (!_enabled)
                 return;
 
             EnsureCache();
             _cache.RetireExpired();
 
-            Vector3 normal = hit.Normal.sqrMagnitude > 1e-6f ? hit.Normal.normalized : Vector3.up;
+            Vector3 normal = NormalOrUp(hit.Normal);
+            Quaternion orientation = RandomRollOrientation(normal);
+
+            PlaceDecal(
+                hit.Collider,
+                hit.Point,
+                normal,
+                orientation,
+                (int)WeaponWorldContactKind.Shot,
+                PrefabsFor(family));
+        }
+
+        /// <summary>
+        /// Place one melee mark through the same cache, cap, lifetime, fade, scale jitter
+        /// and stacking offsets as a bullet hole. <paramref name="anchor"/> is the static world
+        /// collider the caller resolved (<see cref="WeaponMeleeMarkDecals.TryResolveAnchor"/>);
+        /// <paramref name="normal"/> is unit; <paramref name="orientation"/> has +Z along the
+        /// normal. <paramref name="prefabNames"/> are the loadable prefabs of this shape and family.
+        /// </summary>
+        internal static void PlaceMark(
+            Collider anchor,
+            Vector3 point,
+            Vector3 normal,
+            Quaternion orientation,
+            WeaponWorldContactKind kind,
+            string[] prefabNames)
+        {
+            if (!_marksEnabled)
+                return;
+
+            EnsureCache();
+            _cache.RetireExpired();
+
+            PlaceDecal(anchor, point, normal, orientation, (int)kind, prefabNames);
+        }
+
+        /// <summary>The unit normal of a hit, or world up for a zero one.</summary>
+        internal static Vector3 NormalOrUp(Vector3 normal)
+        {
+            return normal.sqrMagnitude > 1e-6f ? normal.normalized : Vector3.up;
+        }
+
+        /// <summary>+Z along <paramref name="normal"/> with a full random roll about it: how a bullet
+        /// hole is turned, and how a mark is turned when it has no strike direction.</summary>
+        internal static Quaternion RandomRollOrientation(Vector3 normal)
+        {
             Vector3 upReference = Mathf.Abs(Vector3.Dot(normal, Vector3.up)) > 0.95f
                 ? Vector3.forward
                 : Vector3.up;
-            Quaternion orientation =
-                Quaternion.AngleAxis(Random.Range(0f, 360f), normal)
+            return Quaternion.AngleAxis(Random.Range(0f, 360f), normal)
                 * Quaternion.LookRotation(normal, upReference);
+        }
 
+        /// <summary>
+        /// The placement core both decal paths share: stack slot, overlap replace-in-place, capacity,
+        /// rent or clone, parent, opacity and tracking. A decal of one class (<paramref name="decalClass"/>
+        /// is the <see cref="WeaponWorldContactKind"/> value: 0 a bullet hole, 2-4 a chop, slash or
+        /// blunt mark) only ever replaces a decal of the same class in place, so a mark never takes
+        /// over a bullet hole's quad or a different shape's, and quads of different classes on the
+        /// same spot still take distinct stack slots.
+        /// </summary>
+        private static void PlaceDecal(
+            Collider collider,
+            Vector3 point,
+            Vector3 normal,
+            Quaternion orientation,
+            int decalClass,
+            string[] prefabs)
+        {
             int stackSlot = FindStackSlot(
-                hit.Collider, hit.Point, normal, out VfxInstanceCache.Entry overlapped);
+                collider, point, normal, decalClass, out VfxInstanceCache.Entry overlapped);
 
-            // Sustained automatic fire into one spot must not stack quads without bound: the MX16A4
-            // saturated the whole 96-decal cap on an 8 cm circle in seconds (#180), and every one of
-            // those overlapping alpha-blended quads was drawn every frame. When the new hole lands on
+            // Sustained automatic fire into one spot must not stack quads without bound: every
+            // overlapping alpha-blended quad is drawn every frame. When the new hole lands on
             // an existing one, REPLACE the oldest co-located mark in place — reposition it and restart
             // its clock — so a hosed-down wall spot costs a bounded handful of quads, not the cap.
             if (overlapped != null)
             {
-                ReplaceInPlace(overlapped, hit, normal, orientation);
+                ReplaceInPlace(overlapped, collider, point, normal, orientation);
                 return;
             }
 
             _cache.EnforceCapacityForNewInstance();
 
-            string[] prefabs = PrefabsFor(family);
             string prefabName = prefabs[Random.Range(0, prefabs.Length)];
             GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
             if (prefab == null)
-            {
-                if (WeaponVfxDiagnostics.Once("decal.noprefab." + family))
-                {
-                    WeaponVfxDiagnostics.Emit(
-                        $"Bullet hole aborted: prefab '{prefabName}' did not resolve.");
-                }
                 return;
-            }
 
             float normalOffset = BulletHoleDecalModel.OffsetForStackSlot(stackSlot);
-            Vector3 origin = hit.Point + normal * normalOffset;
+            Vector3 origin = point + normal * normalOffset;
 
             VfxInstanceCache.Entry decal = RentDecal(prefabName, prefab);
             if (decal == null)
@@ -167,66 +227,49 @@ namespace Y4NGZUpgrades.Weapons
             instance.transform.SetParent(null, true);
             instance.transform.SetPositionAndRotation(origin, orientation);
             instance.transform.localScale = decal.BaseScale * (_scale * Random.Range(0.9f, 1.1f));
-            instance.transform.SetParent(hit.Collider.transform, true);
+            if (collider != null)
+                instance.transform.SetParent(collider.transform, true);
             instance.SetActive(true);
 
             DecalState state = (DecalState)decal.State;
-            state.Collider = hit.Collider;
+            state.Collider = collider;
             state.Normal = normal;
             state.StackSlot = stackSlot;
+            state.Class = decalClass;
             state.SetOpacity(1f, force: true);
 
             _cache.Track(decal, _lifetimeSeconds);
             WeaponVfxHousekeeping.EnsureDriver();
-
-            if (WeaponVfxDiagnostics.Once(DiagnosticKeyFor(family)))
-            {
-                WeaponVfxDiagnostics.Emit(
-                    $"Bullet hole fired. family={family} prefab='{prefabName}' " +
-                    $"source={WeaponVfxRuntimeAssets.SourceFor(prefabName) ?? "<unknown>"} " +
-                    $"origin={origin.ToString("F3")} normal={normal.ToString("F3")} " +
-                    $"offset={normalOffset:F4} stack={stackSlot} scale={instance.transform.lossyScale.ToString("F3")} " +
-                    $"parent='{hit.Collider.name}' renderers={state.RendererCount} " +
-                    $"lifetime={_lifetimeSeconds:F1}s fade={_fadeSeconds:F1}s cap={_maxLive}");
-            }
         }
 
         /// <summary>
         /// Reuse a live decal already sitting on this contact spot: reposition it under the new hit
         /// and restart its lifetime, instead of drawing yet another quad on top of it. The mark keeps
-        /// its prefab and stack slot — visually it reads as the newest hole on that spot, which is
-        /// exactly what a fresh spawn there would have read as.
+        /// its prefab, its stack slot and its class — visually it reads as the newest hole on that
+        /// spot, which is exactly what a fresh spawn there would have read as.
         /// </summary>
         private static void ReplaceInPlace(
-            VfxInstanceCache.Entry decal, WeaponHit hit, Vector3 normal, Quaternion orientation)
+            VfxInstanceCache.Entry decal, Collider collider, Vector3 point, Vector3 normal, Quaternion orientation)
         {
             DecalState state = (DecalState)decal.State;
-            Vector3 origin = hit.Point
+            Vector3 origin = point
                 + normal * BulletHoleDecalModel.OffsetForStackSlot(state.StackSlot);
 
             GameObject instance = decal.Instance;
             instance.transform.SetParent(null, true);
             instance.transform.SetPositionAndRotation(origin, orientation);
             instance.transform.localScale = decal.BaseScale * (_scale * Random.Range(0.9f, 1.1f));
-            instance.transform.SetParent(hit.Collider.transform, true);
+            if (collider != null)
+                instance.transform.SetParent(collider.transform, true);
 
-            state.Collider = hit.Collider;
+            state.Collider = collider;
             state.Normal = normal;
             state.SetOpacity(1f, force: true);
 
             _cache.Refresh(decal, _lifetimeSeconds);
         }
 
-        /// <summary>Allocation-free per-shot lookup; see <see cref="InstanceDiagnosticKeys"/>.</summary>
-        private static string DiagnosticKeyFor(WeaponWorldImpactFamily family)
-        {
-            int index = (int)family;
-            return index >= 0 && index < InstanceDiagnosticKeys.Length
-                ? InstanceDiagnosticKeys[index]
-                : InstanceDiagnosticKeys[0];
-        }
-
-        private static string[] PrefabsFor(WeaponWorldImpactFamily family)
+        internal static string[] PrefabsFor(WeaponWorldImpactFamily family)
         {
             switch (family)
             {
@@ -243,13 +286,14 @@ namespace Y4NGZUpgrades.Weapons
         /// Bank one inactive quad of every bullet-hole prefab before the first shot (#385), so the
         /// first hit of a round rents from the pool instead of cloning on a rendered frame. Clones
         /// are created under an inactive <paramref name="stagingParent"/> and deactivated before
-        /// the cache banks them. Skipped entirely while decals are disabled. Idempotent: an
-        /// already-banked prefab is rented and re-banked. Returns how many prefabs were cycled
-        /// through the pool.
+        /// the cache banks them. Skipped entirely while both bullet holes and melee marks are
+        /// disabled; the melee-mark prefabs are banked only when they exist in the bundle (#722).
+        /// Idempotent: an already-banked prefab is rented and re-banked. Returns how many prefabs
+        /// were cycled through the pool.
         /// </summary>
         internal static int Prewarm(Transform stagingParent)
         {
-            if (!_enabled)
+            if (!_enabled && !_marksEnabled)
                 return 0;
 
             EnsureCache();
@@ -257,13 +301,15 @@ namespace Y4NGZUpgrades.Weapons
             warmed += PrewarmFamily(DefaultFamily, stagingParent);
             warmed += PrewarmFamily(MetalFamily, stagingParent);
             warmed += PrewarmFamily(WoodFamily, stagingParent);
+            if (_marksEnabled)
+                warmed += WeaponMeleeMarkDecals.PrewarmExisting(stagingParent);
 
             // A zero lifetime expires immediately, and Release unparents and banks the instance.
             _cache.RetireExpired();
             return warmed;
         }
 
-        private static int PrewarmFamily(string[] family, Transform stagingParent)
+        internal static int PrewarmFamily(string[] family, Transform stagingParent)
         {
             int warmed = 0;
             for (int i = 0; i < family.Length; i++)
@@ -294,7 +340,7 @@ namespace Y4NGZUpgrades.Weapons
                 return decal;
 
             // The fire path never passes a parent, so its clone stays byte-identical; only the
-            // round-start prewarm stages the clone under an inactive root (#385).
+            // round-start prewarm stages the clone under an inactive root.
             GameObject instance = stagingParent != null
                 ? Object.Instantiate(prefab, stagingParent)
                 : Object.Instantiate(prefab);
@@ -302,11 +348,6 @@ namespace Y4NGZUpgrades.Weapons
             if (renderers.Length == 0)
             {
                 Object.Destroy(instance);
-                if (WeaponVfxDiagnostics.Once("decal.norenderer." + prefabName))
-                {
-                    WeaponVfxDiagnostics.Emit(
-                        $"Bullet hole aborted: '{prefabName}' contains no MeshRenderer.");
-                }
                 return null;
             }
 
@@ -322,13 +363,17 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Scan live decals for marks already on this contact spot. <paramref name="overlapped"/>
-        /// comes back as the OLDEST co-located mark when one exists — the live list is oldest-first,
-        /// so the first match is the oldest — which is the one <see cref="ReplaceInPlace"/> recycles
-        /// instead of stacking another quad on the spot (#180). The stack-slot return is only
-        /// consumed when no overlap was found and a genuinely new mark spawns.
+        /// comes back as the OLDEST co-located decal OF THE SAME CLASS when one exists — the live
+        /// list is oldest-first, so the first match is the oldest — which is the one
+        /// <see cref="ReplaceInPlace"/> recycles instead of stacking another quad on the spot (#180).
+        /// A co-located decal of another class (a bullet hole under a mark, a chop under a slash)
+        /// is never recycled, but it still counts toward the stack slot, so the two quads sit at
+        /// different heights off the surface and do not z-fight. The stack-slot return is only
+        /// consumed when no overlap was found and a genuinely new decal spawns.
         /// </summary>
         private static int FindStackSlot(
-            Collider collider, Vector3 point, Vector3 normal, out VfxInstanceCache.Entry overlapped)
+            Collider collider, Vector3 point, Vector3 normal, int decalClass,
+            out VfxInstanceCache.Entry overlapped)
         {
             overlapped = null;
             int nextSlot = 0;
@@ -338,12 +383,17 @@ namespace Y4NGZUpgrades.Weapons
                 VfxInstanceCache.Entry entry = _cache.LiveEntryAt(i);
                 if (entry == null || entry.Instance == null || !(entry.State is DecalState state))
                     continue;
-                if (state.Collider != collider || Vector3.Dot(state.Normal, normal) < SameSurfaceNormalDot)
+                // A mark from a hit with no collider only ever matches another one without a
+                // collider; a collider hit keeps the plain comparison it always had.
+                bool otherSurface = collider != null
+                    ? state.Collider != collider
+                    : !ReferenceEquals(state.Collider, null);
+                if (otherSurface || Vector3.Dot(state.Normal, normal) < SameSurfaceNormalDot)
                     continue;
                 if ((entry.Instance.transform.position - point).sqrMagnitude > radiusSquared)
                     continue;
 
-                if (overlapped == null)
+                if (overlapped == null && state.Class == decalClass)
                     overlapped = entry;
                 nextSlot = Mathf.Max(nextSlot, state.StackSlot + 1);
             }
@@ -357,14 +407,32 @@ namespace Y4NGZUpgrades.Weapons
                 _cache = new VfxInstanceCache(_maxLive, _maxLive);
         }
 
+        /// <summary>Fade one live mark, or expire it now when its surface went away (#680). A
+        /// collider recorded at placement means the mark was parented to it; a mark whose parent
+        /// was destroyed, detached, or deactivated gets <c>ExpiresAt = 0</c>, and the
+        /// <see cref="VfxInstanceCache.RetireExpired"/> that <see cref="UpdateExternal"/> runs
+        /// right after this visit releases it to the pool in the same pass, so it never floats or
+        /// idles out its lifetime. <see cref="VfxInstanceCache.VisitLive"/> only passes entries
+        /// whose instance is still alive.</summary>
         private static void UpdateFade(VfxInstanceCache.Entry entry, float remainingSeconds)
         {
-            if (entry.State is DecalState state)
+            if (!(entry.State is DecalState state))
+                return;
+
+            GameObject instance = entry.Instance;
+            if (BulletHoleDecalModel.OutlivedSurface(
+                    parented: !ReferenceEquals(state.Collider, null),
+                    surfaceAlive: state.Collider != null,
+                    attached: instance.transform.parent != null,
+                    activeInHierarchy: instance.activeInHierarchy))
             {
-                state.SetOpacity(
-                    BulletHoleDecalModel.OpacityForRemaining(remainingSeconds, _fadeSeconds),
-                    force: false);
+                entry.ExpiresAt = 0f;
+                return;
             }
+
+            state.SetOpacity(
+                BulletHoleDecalModel.OpacityForRemaining(remainingSeconds, _fadeSeconds),
+                force: false);
         }
 
         /// <summary>Per-frame fade and expiry entry point for <see cref="WeaponVfxHousekeeping"/>.</summary>
@@ -393,7 +461,9 @@ namespace Y4NGZUpgrades.Weapons
             internal Collider Collider;
             internal Vector3 Normal;
             internal int StackSlot;
-            internal int RendererCount => _renderers.Length;
+            /// <summary>The <see cref="WeaponWorldContactKind"/> value of what placed this decal: 0 a
+            /// bullet hole, 2-4 a chop, slash or blunt melee mark (#722).</summary>
+            internal int Class;
 
             internal DecalState(MeshRenderer[] renderers)
             {
@@ -405,8 +475,8 @@ namespace Y4NGZUpgrades.Weapons
                 {
                     MeshRenderer renderer = renderers[i];
                     Material material = renderer != null ? renderer.sharedMaterial : null;
-                    _baseColors[i] = material != null && material.HasProperty(ColorProperty)
-                        ? material.GetColor(ColorProperty)
+                    _baseColors[i] = material != null && material.HasProperty(BaseColorProperty)
+                        ? material.GetColor(BaseColorProperty)
                         : Color.white;
                     _blocks[i] = new MaterialPropertyBlock();
                 }
@@ -447,7 +517,7 @@ namespace Y4NGZUpgrades.Weapons
                     Color color = _baseColors[i];
                     color.a *= opacity;
                     MaterialPropertyBlock block = _blocks[i];
-                    block.SetColor(ColorProperty, color);
+                    block.SetColor(BaseColorProperty, color);
                     renderer.SetPropertyBlock(block);
                 }
             }

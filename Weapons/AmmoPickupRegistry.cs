@@ -5,7 +5,6 @@ using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
-using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -24,9 +23,10 @@ namespace Y4NGZUpgrades.Weapons
         private const int ScanNodeFallbackLayer = 22;
         private const float PickupRootGroundOffset = 0.12f;
         private const float VisualFloorClearance = 0.015f;
-        private const float MinimumPickupWidth = 0.52f;
-        private const float MinimumPickupHeight = 0.24f;
-        private const float MinimumPickupDepth = 0.38f;
+        // The Rocket pickup is the rocket at the length it sits in the launcher (#531): the shipped
+        // BA_RPG7_Rocket mesh is 0.8622 m nose to tail, so the scale it gets is ~1. A target length
+        // rather than no scale at all keeps a re-export in other units off the floor at 100x.
+        private const float RocketPickupLength = 0.8622f;
 
         private static readonly Dictionary<string, GameObject> Prefabs = new Dictionary<string, GameObject>();
         private static readonly Dictionary<string, Item> Items = new Dictionary<string, Item>();
@@ -38,31 +38,11 @@ namespace Y4NGZUpgrades.Weapons
         private static AudioClip _pickupSound;
         private static Sprite _simpleIcon;
 
-        internal static GameObject PrefabFor(string configId)
-        {
-            try
-            {
-                return Prefabs.TryGetValue(configId ?? string.Empty, out GameObject prefab) ? prefab : null;
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Prefab lookup failed for '{configId}': {e.Message}");
-                return null;
-            }
-        }
+        internal static GameObject PrefabFor(string configId) =>
+            Prefabs.TryGetValue(configId ?? string.Empty, out GameObject prefab) ? prefab : null;
 
-        internal static Item ItemFor(string configId)
-        {
-            try
-            {
-                return Items.TryGetValue(configId ?? string.Empty, out Item item) ? item : null;
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Item lookup failed for '{configId}': {e.Message}");
-                return null;
-            }
-        }
+        internal static Item ItemFor(string configId) =>
+            Items.TryGetValue(configId ?? string.Empty, out Item item) ? item : null;
 
         /// <summary>How many ammo pickups are actually registered, for the positive receipts that
         /// distinguish "registered nothing" from "never ran" (#277).</summary>
@@ -144,19 +124,24 @@ namespace Y4NGZUpgrades.Weapons
 
                 DawnLibCompat.FixMixerGroups(prefab);
                 DawnLibCompat.RegisterNetworkPrefab(prefab);
-                // Interior distribution moved onto DawnLib's weight table here (#269), replacing
-                // AmmoPickupPatches.InjectScrapPools. The two could not coexist: DawnLib inserts a
-                // SpawnableItemWithRarity for every item that has scrap info and OVERWRITES its
-                // rarity from the weight table on each round, so a hand-injected entry would keep
-                // its object identity and lose its number. Same field, same default rarities.
+                // Interior distribution goes through DawnLib's weight table, which inserts a
+                // SpawnableItemWithRarity for every item that has scrap info and sets its rarity from
+                // the table each round, so no pass of ours injects one.
                 WeaponAmmoType family = config.AmmoType;
+                // Ammunition follows its weapons (ArmoryContentConfig.IsAmmoFamilyAvailable); the
+                // pickup itself always registers so prefab lists match across peers. The weight is
+                // fixed now, normally at Better Armory's Awake and so before any external weapon
+                // registers: an external weapon would not count towards it, and none fires
+                // ammunition (the Portal Gun's family is None).
+                AcquisitionMode mode = ArmoryContentConfig.Acquisition;
+                int interiorWeight = ArmoryContentConfig.AmmoInteriorWeight(family, config.DefaultScrapRarity);
                 DawnLibCompat.RegisterItem(
                     config.Id,
                     item,
-                    shopEnabled: () => ArmoryContentConfig.IsAmmoPurchasable(family),
+                    shopEnabled: () => ArmoryContentConfig.IsAmmoInShop(family),
                     shopPrice: () => ArmoryContentConfig.AmmoShopPrice(family),
                     shopDescription: config.ShopDescription,
-                    interiorWeight: () => config.ScrapRarity);
+                    interiorWeight: interiorWeight);
 
                 Prefabs[config.Id] = prefab;
                 Items[config.Id] = item;
@@ -166,7 +151,7 @@ namespace Y4NGZUpgrades.Weapons
                 NetworkObject networkObject = prefab.GetComponent<NetworkObject>();
                 Plugin.Log?.LogInfo(
                     $"[Y4NGZAmmo] Registered {config.DisplayName} (hash={networkObject?.GlobalObjectIdHash ?? 0u}, " +
-                    $"rounds={config.RoundsGranted}, scrapRarity={config.ScrapRarity}).");
+                    $"rounds={config.RoundsGranted}): interior weight {interiorWeight} (Acquisition Mode {mode}).");
             }
             catch
             {
@@ -220,31 +205,28 @@ namespace Y4NGZUpgrades.Weapons
             itemAudio.maxDistance = 16f;
 
             PhysicsProp prop = root.AddComponent<PhysicsProp>();
+            // isInFactory keeps GrabbableObject's default true, as on vanilla scrap; pickup and
+            // entrances rewrite it. The Item is never conductive metal, so lightning never targets it.
             prop.grabbable = true;
             prop.grabbableToEnemies = false;
             prop.deactivated = false;
             prop.isHeld = false;
             prop.isPocketed = false;
-            prop.isInFactory = false;
-            prop.scrapValue = (config.ScrapMinValue + config.ScrapMaxValue) / 2;
+            // A bought box keeps this value and sells for nothing. An interior box gets its value
+            // from RoundManager's scrap roll between the item's min and max.
+            prop.scrapValue = 0;
             prop.rotateObject = false;
             prop.propBody = body;
             prop.originalScale = Vector3.one;
-            prop.customGrabTooltip = AmmoPickupItem.CollectTooltip;
+            prop.customGrabTooltip = config.DisplayName;
+            AmmoPickupItem.RegisterPrefabLabel(config.DisplayName);
 
             VisualBuildResult visual = BuildVisual(root, config);
             BoxCollider pickupCollider = root.AddComponent<BoxCollider>();
             pickupCollider.isTrigger = false;
+            // Exactly the visible box, so the grab ray picks the box the crosshair is on in a pile.
             pickupCollider.center = visual.LocalBounds.center;
-            pickupCollider.size = new Vector3(
-                Mathf.Max(MinimumPickupWidth, visual.LocalBounds.size.x + 0.05f),
-                Mathf.Max(MinimumPickupHeight, visual.LocalBounds.size.y + 0.04f),
-                Mathf.Max(MinimumPickupDepth, visual.LocalBounds.size.z + 0.05f));
-            Vector3 colliderCenter = pickupCollider.center;
-            colliderCenter.y = Mathf.Max(
-                colliderCenter.y,
-                pickupCollider.size.y * 0.5f + VisualFloorClearance - PickupRootGroundOffset);
-            pickupCollider.center = colliderCenter;
+            pickupCollider.size = visual.LocalBounds.size;
             pickupCollider.enabled = true;
             pickupCollider.gameObject.layer = PropsLayer;
             SetTagSafe(pickupCollider.gameObject, "PhysicsProp");
@@ -266,6 +248,18 @@ namespace Y4NGZUpgrades.Weapons
                     TryBuildBundledGrenadeVisual(root, config, out VisualBuildResult bundled))
                 {
                     return bundled;
+                }
+
+                if (config.Id == AmmoPickupCatalog.RocketCrateId &&
+                    TryBuildBundledRocketVisual(root, config, out VisualBuildResult rocket))
+                {
+                    return rocket;
+                }
+
+                if (config.Id == AmmoPickupCatalog.MolotovId &&
+                    TryBuildBundledMolotovVisual(root, config, out VisualBuildResult molotov))
+                {
+                    return molotov;
                 }
 
                 string directory = WeaponAssetLoader.AssetDirectory();
@@ -374,44 +368,313 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
 
             visual.name = "Y4NGZ_" + config.Id + "_Visual";
-            Renderer[] renderers = visual.GetComponentsInChildren<Renderer>(true);
-            if (renderers.Length == 0)
+            MeshFilter[] filters = visual.GetComponentsInChildren<MeshFilter>(true);
+            MeshRenderer renderer = null;
+            foreach (MeshFilter filter in filters)
+            {
+                MeshRenderer candidate = filter != null && filter.sharedMesh != null
+                    ? filter.GetComponent<MeshRenderer>()
+                    : null;
+                if (candidate == null)
+                    continue;
+                renderer = candidate;
+                break;
+            }
+
+            if (renderer == null || !TryGetRootMeshBounds(root.transform, filters, out Bounds bounds))
             {
                 UnityEngine.Object.DestroyImmediate(visual);
                 return false;
             }
 
-            Bounds bounds = renderers[0].bounds;
-            for (int i = 1; i < renderers.Length; i++)
-                bounds.Encapsulate(renderers[i].bounds);
+            float scale = Mathf.Max(0.01f, config.TargetWorldSize) /
+                Mathf.Max(0.00001f, WeaponAssetLoader.LongestAxis(bounds.size));
+            visual.transform.localScale *= scale;
+            TryGetRootMeshBounds(root.transform, filters, out bounds);
 
-            float longest = Mathf.Max(
-                0.00001f,
-                WeaponAssetLoader.LongestAxis(bounds.size));
-            visual.transform.localScale *= Mathf.Max(0.01f, config.TargetWorldSize) / longest;
-
-            bounds = renderers[0].bounds;
-            for (int i = 1; i < renderers.Length; i++)
-                bounds.Encapsulate(renderers[i].bounds);
-            Vector3 centerLocal = root.transform.InverseTransformPoint(bounds.center);
-            Vector3 bottomLocal = root.transform.InverseTransformPoint(
-                new Vector3(bounds.center.x, bounds.min.y, bounds.center.z));
-            visual.transform.localPosition += new Vector3(
-                -centerLocal.x,
-                VisualFloorClearance - PickupRootGroundOffset - bottomLocal.y,
-                -centerLocal.z);
-
-            bounds = renderers[0].bounds;
-            for (int i = 1; i < renderers.Length; i++)
-                bounds.Encapsulate(renderers[i].bounds);
-            Vector3 localCenter = root.transform.InverseTransformPoint(bounds.center);
-            Vector3 rootScale = root.transform.lossyScale;
-            Vector3 localSize = new Vector3(
-                bounds.size.x / Mathf.Max(0.00001f, Mathf.Abs(rootScale.x)),
-                bounds.size.y / Mathf.Max(0.00001f, Mathf.Abs(rootScale.y)),
-                bounds.size.z / Mathf.Max(0.00001f, Mathf.Abs(rootScale.z)));
-            result = new VisualBuildResult(renderers[0] as MeshRenderer, new Bounds(localCenter, localSize));
+            // Centred on X/Z, bottom on the floor. The visual is a direct child of root, so the shift
+            // moves the bounds 1:1.
+            Vector3 shift = new Vector3(
+                -bounds.center.x,
+                VisualFloorClearance - PickupRootGroundOffset - bounds.min.y,
+                -bounds.center.z);
+            visual.transform.localPosition += shift;
+            bounds.center += shift;
+            result = new VisualBuildResult(renderer, bounds);
             return true;
+        }
+
+        /// <summary>
+        /// The Rocket pickup is the rocket itself (#531): an instance of the RPG-7 world bundle's
+        /// <c>BA_RPG7_Rocket</c>, the mesh seated in the launcher, lying along its length at
+        /// <see cref="RocketPickupLength"/>. False, after exactly one warning, sends
+        /// <see cref="BuildVisual"/> on to the loose rifle-rounds box.
+        /// </summary>
+        private static bool TryBuildBundledRocketVisual(
+            GameObject root,
+            AmmoPickupConfig config,
+            out VisualBuildResult result)
+        {
+            result = default;
+            WeaponModelAssetSet set = WeaponModelRuntimeAssets.ById(WeaponCatalog.Rpg7Id);
+            string bundleName = set?.BundleName ?? WeaponCatalog.Rpg7Id + " world bundle";
+            string assetName = set?.ProjectileAssetName ?? "rocket prefab";
+            GameObject visual = null;
+            try
+            {
+                // Probe before loading: the probe neither opens the bundle nor warns, so a missing
+                // bundle (the common fallback) is reported by the one line below and nothing else.
+                GameObject prefab = WeaponModelRuntimeAssets.AssetsAvailable(WeaponCatalog.Rpg7Id)
+                    ? WeaponModelRuntimeAssets.LoadProjectilePrefab(WeaponCatalog.Rpg7Id)
+                    : null;
+                if (prefab == null)
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} is missing; " +
+                        "using the stand-in ammo box.");
+                    return false;
+                }
+
+                // The asset prefab is shared with every launched rocket; only this instance changes.
+                visual = UnityEngine.Object.Instantiate(prefab, root.transform, false);
+                visual.name = "Y4NGZ_" + config.Id + "_Visual";
+                visual.SetActive(true);
+                StripToMeshComponents(visual);
+                foreach (Transform child in visual.GetComponentsInChildren<Transform>(true))
+                    child.gameObject.layer = root.layer;
+
+                MeshFilter[] filters = visual.GetComponentsInChildren<MeshFilter>(true);
+                MeshRenderer renderer = null;
+                Mesh mesh = null;
+                foreach (MeshFilter filter in filters)
+                {
+                    MeshRenderer candidate = filter != null && filter.sharedMesh != null
+                        ? filter.GetComponent<MeshRenderer>()
+                        : null;
+                    if (candidate == null)
+                        continue;
+                    renderer = candidate;
+                    mesh = filter.sharedMesh;
+                    break;
+                }
+
+                if (renderer == null || !TryGetRootMeshBounds(root.transform, filters, out Bounds bounds))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} has no mesh " +
+                        "renderer; using the stand-in ammo box.");
+                    UnityEngine.Object.DestroyImmediate(visual);
+                    return false;
+                }
+
+                // Lie flat along the length. The bundle authors +Z forward, so this is not expected to
+                // fire; it guards a re-export that stands the rocket on its nose.
+                bool rotated = bounds.size.y > bounds.size.x && bounds.size.y > bounds.size.z;
+                if (rotated)
+                {
+                    visual.transform.localRotation = Quaternion.Euler(90f, 0f, 0f) * visual.transform.localRotation;
+                    TryGetRootMeshBounds(root.transform, filters, out bounds);
+                }
+
+                float scale = RocketPickupLength / Mathf.Max(0.00001f, WeaponAssetLoader.LongestAxis(bounds.size));
+                visual.transform.localScale *= scale;
+                TryGetRootMeshBounds(root.transform, filters, out bounds);
+
+                // Same placement as the grenade branch: centred on X/Z (the pivot is at the nose), bottom
+                // on the floor. The visual is a direct child of root, so the shift moves the bounds 1:1.
+                Vector3 shift = new Vector3(
+                    -bounds.center.x,
+                    VisualFloorClearance - PickupRootGroundOffset - bounds.min.y,
+                    -bounds.center.z);
+                visual.transform.localPosition += shift;
+                bounds.center += shift;
+
+                Material material = renderer.sharedMaterial;
+                // Message, not Debug: no playtest profile writes Debug to disk, and Info is not proof
+                // either (docs/weapons/14-build-deploy-verification.md). Once per session, this line
+                // is the playtest evidence that the pickup is the bundled rocket.
+                Plugin.Log?.LogMessage(
+                    $"[Y4NGZAmmo] {config.DisplayName} visual: mesh={mesh.name} " +
+                    $"material={(material != null ? material.name : "none")} " +
+                    $"localBounds=({bounds.size.x:F3}, {bounds.size.y:F3}, {bounds.size.z:F3}) m " +
+                    $"scale={scale:F3} rotated={rotated}.");
+                result = new VisualBuildResult(renderer, bounds);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} could not be " +
+                    $"instanced; using the stand-in ammo box: {e.Message}");
+                if (visual != null)
+                    UnityEngine.Object.DestroyImmediate(visual);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// The Molotov pickup is the bottle itself (#543): an instance of the molotov bundle's
+        /// <c>BA_Molotov_World</c>, the same bottle the thrown molotov flies as, scaled to the
+        /// pickup's <c>TargetWorldSize</c> and stood on the floor. False, after exactly one warning
+        /// from this branch, sends <see cref="BuildVisual"/> on to the stand-in ammo box. The bundle
+        /// goes through <see cref="MolotovContentAssets"/>, which reuses the copy the Interactions
+        /// library may already have opened.
+        /// </summary>
+        private static bool TryBuildBundledMolotovVisual(
+            GameObject root,
+            AmmoPickupConfig config,
+            out VisualBuildResult result)
+        {
+            result = default;
+            string assetName = MolotovContentAssets.WorldPrefabName;
+            string bundleName = MolotovContentAssets.BundleFileName;
+            GameObject visual = null;
+            try
+            {
+                // Probe before loading, as the rocket does: an absent bundle file is reported by the
+                // one line below, without the content loader's own bundle warning on top of it.
+                GameObject prefab = File.Exists(Path.Combine(
+                        Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty,
+                        bundleName))
+                    ? MolotovContentAssets.LoadWorldPrefab()
+                    : null;
+                if (prefab == null)
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} is missing; " +
+                        "using the stand-in ammo box.");
+                    return false;
+                }
+
+                // The asset prefab is shared with every thrown bottle; only this instance changes.
+                visual = UnityEngine.Object.Instantiate(prefab, root.transform, false);
+                visual.name = "Y4NGZ_" + config.Id + "_Visual";
+                visual.SetActive(true);
+                StripToMeshComponents(visual);
+                foreach (Transform child in visual.GetComponentsInChildren<Transform>(true))
+                    child.gameObject.layer = root.layer;
+
+                MeshFilter[] filters = visual.GetComponentsInChildren<MeshFilter>(true);
+                MeshRenderer renderer = null;
+                Mesh mesh = null;
+                foreach (MeshFilter filter in filters)
+                {
+                    MeshRenderer candidate = filter != null && filter.sharedMesh != null
+                        ? filter.GetComponent<MeshRenderer>()
+                        : null;
+                    if (candidate == null)
+                        continue;
+                    renderer = candidate;
+                    mesh = filter.sharedMesh;
+                    break;
+                }
+
+                if (renderer == null || !TryGetRootMeshBounds(root.transform, filters, out Bounds bounds))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} has no mesh " +
+                        "renderer; using the stand-in ammo box.");
+                    UnityEngine.Object.DestroyImmediate(visual);
+                    return false;
+                }
+
+                // Upright, as authored: the bottle stands on its base, so only the size changes.
+                float scale = Mathf.Max(0.01f, config.TargetWorldSize) /
+                    Mathf.Max(0.00001f, WeaponAssetLoader.LongestAxis(bounds.size));
+                visual.transform.localScale *= scale;
+                TryGetRootMeshBounds(root.transform, filters, out bounds);
+
+                // Same placement as the rocket branch: centred on X/Z, bottom on the floor. The visual
+                // is a direct child of root, so the shift moves the bounds 1:1.
+                Vector3 shift = new Vector3(
+                    -bounds.center.x,
+                    VisualFloorClearance - PickupRootGroundOffset - bounds.min.y,
+                    -bounds.center.z);
+                visual.transform.localPosition += shift;
+                bounds.center += shift;
+
+                Material material = renderer.sharedMaterial;
+                // Message, like the rocket's: once per session, the playtest evidence that the pickup
+                // is the bundled bottle.
+                Plugin.Log?.LogMessage(
+                    $"[Y4NGZAmmo] {config.DisplayName} visual: mesh={mesh.name} " +
+                    $"material={(material != null ? material.name : "none")} " +
+                    $"localBounds=({bounds.size.x:F3}, {bounds.size.y:F3}, {bounds.size.z:F3}) m " +
+                    $"scale={scale:F3}.");
+                result = new VisualBuildResult(renderer, bounds);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZAmmo] {config.DisplayName} pickup: '{assetName}' in {bundleName} could not be " +
+                    $"instanced; using the stand-in ammo box: {e.Message}");
+                if (visual != null)
+                    UnityEngine.Object.DestroyImmediate(visual);
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// Removes everything but Transform, MeshFilter and MeshRenderer. Immediately, not deferred:
+        /// this runs inside prefab registration, and a deferred Destroy would leave a collider or a
+        /// NetworkObject on the template when <c>RegisterNetworkPrefab</c> sees it. Network
+        /// components and joints go first because they can require the components removed after them.
+        /// </summary>
+        private static void StripToMeshComponents(GameObject visual)
+        {
+            foreach (NetworkBehaviour behaviour in visual.GetComponentsInChildren<NetworkBehaviour>(true))
+                UnityEngine.Object.DestroyImmediate(behaviour);
+            foreach (NetworkObject networkObject in visual.GetComponentsInChildren<NetworkObject>(true))
+                UnityEngine.Object.DestroyImmediate(networkObject);
+            foreach (Joint joint in visual.GetComponentsInChildren<Joint>(true))
+                UnityEngine.Object.DestroyImmediate(joint);
+            foreach (Component component in visual.GetComponentsInChildren<Component>(true))
+            {
+                if (component == null || component is Transform || component is MeshFilter || component is MeshRenderer)
+                    continue;
+                UnityEngine.Object.DestroyImmediate(component);
+            }
+        }
+
+        /// <summary>
+        /// Root-space bounds of every rendered mesh, from the mesh bounds through the transform chain
+        /// rather than <c>Renderer.bounds</c>: the prefab is built under an inactive holder, where a
+        /// renderer's world bounds are not kept current.
+        /// </summary>
+        private static bool TryGetRootMeshBounds(Transform root, MeshFilter[] filters, out Bounds bounds)
+        {
+            bounds = default;
+            bool any = false;
+            Matrix4x4 toRoot = root.worldToLocalMatrix;
+            foreach (MeshFilter filter in filters)
+            {
+                if (filter == null || filter.sharedMesh == null || filter.GetComponent<MeshRenderer>() == null)
+                    continue;
+
+                Bounds meshBounds = filter.sharedMesh.bounds;
+                Matrix4x4 meshToRoot = toRoot * filter.transform.localToWorldMatrix;
+                for (int corner = 0; corner < 8; corner++)
+                {
+                    Vector3 point = meshToRoot.MultiplyPoint3x4(meshBounds.center + Vector3.Scale(
+                        meshBounds.extents,
+                        new Vector3(
+                            (corner & 1) == 0 ? -1f : 1f,
+                            (corner & 2) == 0 ? -1f : 1f,
+                            (corner & 4) == 0 ? -1f : 1f)));
+                    if (any)
+                    {
+                        bounds.Encapsulate(point);
+                    }
+                    else
+                    {
+                        bounds = new Bounds(point, Vector3.zero);
+                        any = true;
+                    }
+                }
+            }
+
+            return any;
         }
 
         private static void BuildScanNode(GameObject root, BoxCollider pickupCollider, AmmoPickupConfig config)
@@ -427,15 +690,24 @@ namespace Y4NGZUpgrades.Weapons
                 scanCollider.isTrigger = true;
                 scanCollider.size = pickupCollider.size + Vector3.one * 0.08f;
 
+                // RaycastHit.transform resolves to the collider's attached Rigidbody. The pickup
+                // root owns a kinematic body, so without its own body this trigger joins the
+                // root's compound and vanilla HUDManager reads ScanNodeProperties from the root
+                // (none there): no scan label (#608). Vanilla scan nodes under a Rigidbody
+                // (player ragdolls, SoccerBall) own a kinematic body for the same reason.
+                Rigidbody scanBody = scanObject.AddComponent<Rigidbody>();
+                scanBody.isKinematic = true;
+                scanBody.useGravity = false;
+
                 ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
                 scanNode.headerText = config.DisplayName;
-                scanNode.subText = "Ammunition";
+                scanNode.subText = config.IsThrowable ? "Throwable" : "Ammunition";
                 scanNode.maxRange = 24;
                 scanNode.minRange = 1;
                 scanNode.requiresLineOfSight = false;
                 scanNode.nodeType = 0;
                 scanNode.creatureScanID = -1;
-                scanNode.scrapValue = (config.ScrapMinValue + config.ScrapMaxValue) / 2;
+                scanNode.scrapValue = 0;
             }
             catch (Exception e)
             {
@@ -452,12 +724,11 @@ namespace Y4NGZUpgrades.Weapons
                 item.itemName = config.DisplayName;
                 item.spawnPositionTypes = new List<ItemGroup>();
                 item.twoHanded = false;
-                item.twoHandedAnimation = false;
+                item.twoHandedAnimation = config.HoldTwoHandedAnimation;
                 item.canBeGrabbedBeforeGameStart = true;
                 item.disallowUtilitySlot = true;
                 item.weight = 1f;
                 item.itemSpawnsOnGround = true;
-                item.isConductiveMetal = true;
                 item.isScrap = true;
                 item.creditsWorth = (config.ScrapMinValue + config.ScrapMaxValue) / 2;
                 item.minValue = config.ScrapMinValue;
@@ -467,6 +738,7 @@ namespace Y4NGZUpgrades.Weapons
                 // Authored hotbar icon (#279) first; the 2x2 amber square stays as the fallback
                 // so a missing PNG keeps today's visuals rather than a white box.
                 item.itemIcon = WeaponAssetLoader.LoadIconSprite(config.Id) ?? GetSimpleIcon();
+                item.grabAnim = config.HoldAnimation;
                 item.grabAnimationTime = 0.25f;
                 // grabSFX / dropSFX / pocketSFX are written by ApplySoundsToRegisteredItems, which
                 // runs right after registration and again whenever a clip lands.
@@ -475,7 +747,9 @@ namespace Y4NGZUpgrades.Weapons
                 item.syncDiscardFunction = true;
                 item.syncInteractLRFunction = false;
                 item.saveItemVariable = false;
-                item.toolTips = Array.Empty<string>();
+                // One line, the held tip: AmmoPickupPatches writes it with the player's use key
+                // before vanilla shows it.
+                item.toolTips = new[] { string.Empty };
                 // PlayerControllerB.SetHoverTipAndCurrentInteractTrigger linecasts to the
                 // GrabbableObject root on the room-collider mask. Keep that root above the
                 // floor while the visual/collider offsets above keep the model grounded.
@@ -483,8 +757,8 @@ namespace Y4NGZUpgrades.Weapons
                 item.floorYOffset = 0;
                 item.allowDroppingAheadOfPlayer = true;
                 item.restingRotation = Vector3.zero;
-                item.rotationOffset = Vector3.zero;
-                item.positionOffset = Vector3.zero;
+                item.positionOffset = config.HoldPositionOffset;
+                item.rotationOffset = config.HoldRotationOffset;
                 item.meshOffset = false;
                 item.canBeInspected = true;
                 item.hideFlags = HideFlags.HideAndDontSave;
@@ -499,8 +773,9 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// The single writer of the boxes' Foley (#473). Grab keeps the shared
-        /// <see cref="PickupSoundFileName"/>; drop and pocket take the pistol clip of
-        /// <see cref="WeaponSoundRegistry"/>'s pool (decision 5 of #469), replacing the first
+        /// <see cref="PickupSoundFileName"/>; drop takes the pistol drop clip and pocket the pistol
+        /// holster clip of <see cref="WeaponSoundRegistry"/>'s pool (decision 5 of #469, pocket
+        /// split out by #647 so stowing a box does not play the drop clatter), replacing the first
         /// non-null <c>dropSFX</c> a <c>Resources.FindObjectsOfTypeAll</c> sweep happened to meet,
         /// which depended on load order, and a pocket that was never set at all. The item source
         /// joins the vanilla shotgun's mixer group. Called by <see cref="WeaponSoundRegistry"/> when
@@ -510,7 +785,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
-                AudioClip foley = WeaponSoundRegistry.FoleyClip(FoleyFamily.Pistol);
+                AudioClip drop = WeaponSoundRegistry.FoleyClip(FoleyFamily.Pistol);
+                AudioClip holster = WeaponSoundRegistry.ResolvePocketClip(FoleyFamily.Pistol);
                 foreach (KeyValuePair<string, Item> entry in Items)
                 {
                     Item item = entry.Value;
@@ -518,11 +794,10 @@ namespace Y4NGZUpgrades.Weapons
                         continue;
                     if (_pickupSound != null)
                         item.grabSFX = _pickupSound;
-                    if (foley != null)
-                    {
-                        item.dropSFX = foley;
-                        item.pocketSFX = foley;
-                    }
+                    if (drop != null)
+                        item.dropSFX = drop;
+                    if (holster != null)
+                        item.pocketSFX = holster;
 
                     GameObject prefab = PrefabFor(entry.Key);
                     AudioSource source = prefab != null ? prefab.GetComponent<AudioSource>() : null;
@@ -678,16 +953,8 @@ namespace Y4NGZUpgrades.Weapons
 
         private static int ResolveLayer(string name, int fallback)
         {
-            try
-            {
-                int layer = LayerMask.NameToLayer(name);
-                return layer >= 0 ? layer : fallback;
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Layer '{name}' lookup failed: {e.Message}");
-                return fallback;
-            }
+            int layer = LayerMask.NameToLayer(name);
+            return layer >= 0 ? layer : fallback;
         }
 
         private static void SetTagSafe(GameObject target, string tag)
@@ -700,72 +967,6 @@ namespace Y4NGZUpgrades.Weapons
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning($"[Y4NGZAmmo] Tag '{tag}' was not available for {target?.name}: {e.Message}");
-            }
-        }
-
-        internal static void DebugSpawnAllAtLocalPlayer()
-        {
-            try
-            {
-                if (!TryRegisterAll())
-                {
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Dev spawn skipped because ammo pickup registration is incomplete.");
-                    return;
-                }
-
-                NetworkManager network = NetworkManager.Singleton;
-                if (network == null || !network.IsServer)
-                {
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Dev spawn requires being the host.");
-                    return;
-                }
-
-                PlayerControllerB player = StartOfRound.Instance?.localPlayerController;
-                if (player == null)
-                {
-                    Plugin.Log?.LogWarning("[Y4NGZAmmo] Dev spawn skipped because the local player is unavailable.");
-                    return;
-                }
-
-                int index = 0;
-                foreach (AmmoPickupConfig config in AmmoPickupCatalog.All())
-                {
-                    try
-                    {
-                        GameObject prefab = PrefabFor(config.Id);
-                        if (prefab == null)
-                            continue;
-
-                        float lateral = (index - 1.5f) * 0.42f;
-                        Vector3 position = player.transform.position
-                            + player.transform.forward * 1.35f
-                            + player.transform.right * lateral
-                            + Vector3.up * 0.55f;
-                        GameObject instance = UnityEngine.Object.Instantiate(prefab, position, Quaternion.identity);
-                        instance.SetActive(true);
-                        NetworkObject networkObject = instance.GetComponent<NetworkObject>();
-                        if (networkObject == null)
-                        {
-                            UnityEngine.Object.Destroy(instance);
-                            throw new InvalidOperationException("Spawned prefab has no NetworkObject.");
-                        }
-
-                        networkObject.Spawn();
-                        Plugin.Log?.LogInfo($"[Y4NGZAmmo] Dev-spawned {config.DisplayName} at {position}.");
-                    }
-                    catch (Exception e)
-                    {
-                        Plugin.Log?.LogWarning($"[Y4NGZAmmo] Dev spawn failed for {config.DisplayName}: {e.Message}");
-                    }
-                    finally
-                    {
-                        index++;
-                    }
-                }
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Dev spawn failed safely: {e}");
             }
         }
 

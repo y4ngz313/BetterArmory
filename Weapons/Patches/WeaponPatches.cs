@@ -68,22 +68,24 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// Refresh the cloned generation's reload control tip against the live keybind before the
-        /// tips are pushed to the HUD, so rebinding the reload key does not need a restart. Vanilla
-        /// shotguns are untouched — the clone owns its own tooltip array (Instantiate deep-copies it).
+        /// The grabbing client's half of the grab-time magazine sync (#680 D11 N1). Vanilla runs
+        /// <c>GrabItemOnClient</c> on the new owner only, and only for a pickup the server validated
+        /// (<c>PlayerControllerB.GrabObject</c>), never for a hotbar switch; the correction from
+        /// <see cref="GrabItem_Postfix"/> reaches this client one round trip later.
+        /// <c>Y4NGZWeaponBase.OnOwnerGrabbed</c> holds a dump-all reload until it does.
         /// </summary>
-        [HarmonyPatch(typeof(ShotgunItem), nameof(ShotgunItem.SetControlTipsForItem))]
-        [HarmonyPrefix]
-        private static void SetControlTipsForItem_Prefix(ShotgunItem __instance)
+        [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.GrabItemOnClient))]
+        [HarmonyPostfix]
+        private static void GrabItemOnClient_Postfix(GrabbableObject __instance)
         {
             try
             {
-                if (__instance != null && __instance.GetComponent<Y4NGZWeaponItem>() != null)
-                    WeaponReloadInput.ApplyReloadTooltips(__instance.itemProperties?.toolTips);
+                if (__instance is Y4NGZWeaponBase native)
+                    native.OnOwnerGrabbed();
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZWeapons] Reload control-tip refresh failed safely: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZWeapons] Grab-time reload hold failed safely: {e.Message}");
             }
         }
 
@@ -101,8 +103,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 Y4NGZWeaponItem weapon = __instance.GetComponent<Y4NGZWeaponItem>();
                 WeaponConfig config = weapon != null ? weapon.Config : null;
                 bool hasDedicatedFireSignal = config != null
-                                              && (config.FireMode == WeaponFireMode.LobbedProjectile
-                                                  || config.FireMode == WeaponFireMode.ContinuousStream);
+                                              && config.FireMode == WeaponFireMode.ContinuousStream;
 
                 PlayerControllerB localPlayer = GameNetworkManager.Instance?.localPlayerController;
                 if (!hasDedicatedFireSignal
@@ -122,9 +123,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// Dev convenience mirroring the dev-spawn grant: equipping one of our weapons with an empty
-        /// reserve tops it up (config-gated, 0 = off) so weapons spawned by other tools (DebugTools
-        /// Items tab) are reload-testable before ammo distribution exists.
+        /// Dev convenience: equipping one of our weapons with an empty reserve tops it up
+        /// (config-gated, 0 = off) so weapons spawned by other tools (DebugTools Items tab) are
+        /// reload-testable without looting.
         /// </summary>
         [HarmonyPatch(typeof(ShotgunItem), nameof(ShotgunItem.EquipItem))]
         [HarmonyPostfix]
@@ -223,8 +224,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 // The vanilla shotgun prefab is loaded by now, so its SFX can fill the slots that
                 // still have no authored clip.
                 NativeWeaponRegistry.TryApplyWeaponAudio();
-                WeaponRegistry.DisableConflictingItems(); // other mods' items are registered by now
-                AmmoReserve.Reload(); // re-key the persistent reserve to the active save file
+                // A new session: re-key the persistent reserve to the active save file and drop any
+                // unkeyed buffer, so nothing collected in another session or host lands in this save.
+                AmmoReserve.ResetSession();
                 // Move controller/clip/prop bundle IO and deserialization into the round's load
                 // phase so the first actual EquipItem cannot stall a rendered gameplay frame.
                 WeaponFirstPersonAnimation.PreloadPacks();
@@ -239,9 +241,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
             try
             {
-                // No scrap-pool injection here any more (#269). Ammo distribution is DawnLib's
-                // weight table now, declared at DefineItem time and recomputed every round; the
-                // hand-rolled InjectScrapPools pass would have been silently overwritten by it.
+                // Ammo distribution is DawnLib's weight table, declared at DefineItem time with a
+                // fixed weight; no pass here adds ammunition to a scrap pool.
                 AmmoPickupRegistry.TryRegisterAll();
             }
             catch (Exception e)
@@ -252,9 +253,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         /// <summary>
         /// Native weapons speak over <see cref="Y4NGZWeaponNet"/> named messages, which have to be
-        /// registered against the live NetworkManager on every machine. Hooked at the same points
-        /// the grenade launcher registers its detonation handler — connect covers a client joining,
-        /// StartGame covers the host.
+        /// registered against the live NetworkManager on every machine: here on connect, and again at
+        /// every round start (<see cref="OnRoundStarted"/>).
         /// </summary>
         [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
         [HarmonyPostfix]
@@ -272,6 +272,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             Y4NGZWeaponNet.RegisterHandlers();
             FlamethrowerStreamDriver.ResetEnemyTouches();
+            FlamethrowerStreamDriver.ResetPlayerBurns();
+            Y4NGZWeaponBallistics.ResetEnemyForceCarry();
+            FlamethrowerStreamDriver.StopAllAudio();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();
@@ -290,10 +293,6 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 Plugin.Log?.LogWarning($"[Y4NGZWeaponVfx] VFX prewarm threw safely: {e}");
             }
-
-            // One fresh VFX report per round rather than per process: a diagnostic that only ever
-            // fires on the first landing of a session is no use on the second.
-            WeaponVfxDiagnostics.Reset();
         }
 
         /// <summary>
@@ -303,26 +302,35 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// Deliberately global rather than per-weapon: a single player dropping a gun must NOT clear
         /// everyone else's flashes, so drop/swap/death rely on the per-instance lifetime instead.
         /// </summary>
-        [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.EndOfGame))]
-        [HarmonyPostfix]
-        private static void EndOfGame_Postfix()
+        internal static void OnEndOfGame()
         {
+            FlamethrowerStreamDriver.StopAllAudio();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();
             WeaponImpactAudio.StopAll();
         }
 
-        /// <summary>Clear the registered flag on disconnect. The next session gets a fresh
-        /// NetworkManager, and a stale flag would skip re-registration and silently drop every
-        /// weapon message for the rest of the process's life.</summary>
-        [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.Disconnect))]
-        [HarmonyPostfix]
-        private static void Disconnect_Postfix()
+        internal static void OnShipLeft()
+        {
+            FlamethrowerStreamDriver.StopAllAudio();
+        }
+
+        internal static void OnShipReadyToLand()
+        {
+            FlamethrowerStreamDriver.StopAllAudio();
+        }
+
+        /// <summary>Disarm the weapon and flamethrower <see cref="NamedMessageLatch"/>es on
+        /// disconnect (#536); the next session builds a new CustomMessagingManager and the
+        /// latches arm again on it.</summary>
+        internal static void OnDisconnected()
         {
             Y4NGZWeaponNet.Reset();
             FlamethrowerStreamDriver.ResetNetworkHandlers();
             FlamethrowerStreamDriver.ResetEnemyTouches();
+            FlamethrowerStreamDriver.ResetPlayerBurns();
+            Y4NGZWeaponBallistics.ResetEnemyForceCarry();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();

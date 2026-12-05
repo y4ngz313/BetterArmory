@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Dawn;
 using UnityEngine;
@@ -11,11 +12,12 @@ namespace Y4NGZUpgrades.Weapons
     /// Calls remain isolated behind NoInlining methods, and all weapon items register under the
     /// shared <c>y4ngz_upgrades</c> namespace.
     ///
-    /// <b>This file is the only place that names a DawnLib type.</b> The shop and interior-spawn
-    /// surface added in #269 keeps that property: callers hand in plain delegates
-    /// (<c>Func&lt;bool&gt;</c>, <c>Func&lt;int&gt;</c>) and a description string, and the
-    /// <c>IProvider</c> / <c>IWeighted</c> / <c>ITerminalPurchasePredicate</c> implementations that
-    /// wrap them live here as private nested types.
+    /// <b>This file is the only place that names a DawnLib type.</b> Callers hand in plain
+    /// delegates for the shop (<c>Func&lt;bool&gt;</c>, <c>Func&lt;int&gt;</c>), a fixed interior
+    /// weight, and for an external weapon with its own moon list a <c>Func&lt;ScrapMoon, int&gt;</c>
+    /// over the DawnLib-free <see cref="ScrapMoon"/>; the <c>IProvider</c> /
+    /// <c>IContextualProvider</c> / <c>ITerminalPurchasePredicate</c> implementations that wrap them
+    /// live here as private nested types.
     /// </summary>
     internal static class DawnLibCompat
     {
@@ -36,23 +38,29 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Define one item, optionally with a terminal-shop entry and an interior spawn weight.
         ///
-        /// <b>Both extras are live-configurable and both are decided at definition time.</b> The
-        /// info graph DawnLib builds is immutable once the content freeze runs, so the toggles are
-        /// baked in as providers rather than as booleans: the price provider is re-evaluated on every
-        /// terminal redraw (<c>Terminal.LoadNewNode</c> / <c>TextPostProcess</c>), the purchase
-        /// predicate decides on each redraw whether the entry is printed at all, and the spawn weight
-        /// is recomputed each round from <c>RoundManager.SpawnScrapInLevel</c>. A weight of zero
-        /// removes the item from the level's pool for that round, which is what makes "Spawns In
-        /// Interiors = false" the exact pre-#269 behaviour rather than an approximation of it.
+        /// <b>The shop is live; the spawn weight is fixed here.</b> DawnLib re-reads the price
+        /// provider on every terminal redraw (<c>Terminal.LoadNewNode</c> / <c>TextPostProcess</c>)
+        /// and asks the purchase predicate on each redraw whether the entry is printed at all. The
+        /// interior weight is a number handed to DawnLib once, at this call; DawnLib applies it to the
+        /// level's pool on every <c>RoundManager.SpawnScrapInLevel</c>, and a weight of 0 keeps the
+        /// item out of that spawn. A config change to it therefore applies at the next launch.
         ///
-        /// Passing null for <paramref name="shopPrice"/> defines no shop entry at all, and null for
-        /// <paramref name="interiorWeight"/> defines no scrap entry — that is the shape every call
-        /// site used before this parameter list grew, and the shape a disabled category still wants.
+        /// LunarConfig 0.4.3, when installed, replaces each item's whole weight table when DawnLib
+        /// freezes its moons, and bakes the weight registered here once per moon as its default (an
+        /// item at 0 is left out of its default lists, but can still be listed there). A fixed weight
+        /// makes that default the same on every moon.
+        ///
+        /// Passing null for <paramref name="shopPrice"/> defines no shop entry, and null for
+        /// <paramref name="interiorWeight"/> defines no scrap entry.
         /// </summary>
         /// <param name="shopEnabled">Read on each terminal redraw. False hides the store entry.</param>
         /// <param name="shopPrice">Read on each terminal redraw. Already multiplied.</param>
         /// <param name="shopDescription">Body of the store's INFO node for this item.</param>
-        /// <param name="interiorWeight">Read every round. Zero removes the item from the pool.</param>
+        /// <param name="interiorWeight">Fixed at this call. Zero still defines the scrap entry.</param>
+        /// <param name="interiorMoonWeight">Optional, used only with <paramref name="interiorWeight"/>,
+        /// in its place: an external weapon's weight per moon over a moon list fixed when it
+        /// registered. DawnLib asks it for the moon being weighted; zero keeps the item out of that
+        /// moon's spawn.</param>
         [MethodImpl(MethodImplOptions.NoInlining | MethodImplOptions.NoOptimization)]
         internal static void RegisterItem(
             string itemKey,
@@ -60,7 +68,8 @@ namespace Y4NGZUpgrades.Weapons
             Func<bool> shopEnabled = null,
             Func<int> shopPrice = null,
             string shopDescription = null,
-            Func<int> interiorWeight = null)
+            int? interiorWeight = null,
+            Func<ScrapMoon, int> interiorMoonWeight = null)
         {
             if (item == null || string.IsNullOrWhiteSpace(itemKey))
                 return;
@@ -82,15 +91,29 @@ namespace Y4NGZUpgrades.Weapons
                 }
 
                 if (interiorWeight != null)
-                    builder.DefineScrap(scrap => scrap.SetWeights(w => w.SetGlobalWeight(new FuncWeighted(interiorWeight))));
+                {
+                    int weight = Math.Max(0, interiorWeight.Value);
+                    builder.DefineScrap(scrap => scrap.SetWeights(w =>
+                    {
+                        if (interiorMoonWeight != null)
+                            w.SetGlobalWeight(new MoonWeightProvider(interiorMoonWeight));
+                        else
+                            w.SetGlobalWeight(weight);
+                    }));
+                }
             });
         }
+
+        // The text each INFO node was built from, so the page can name the keys bound when it is shown.
+        private static readonly Dictionary<TerminalNode, string> InfoDescriptions = new Dictionary<TerminalNode, string>();
 
         /// <summary>
         /// The store's INFO node. DawnLib's own <c>TerminalNodeBuilder</c> is internal, so the node
         /// is built directly — it is a plain <c>ScriptableObject</c> and DawnLib only ever reads
         /// <c>displayText</c> off it. Marked hide-and-dont-save so a scene change cannot collect it
-        /// out from under the immutable info graph that now holds a reference to it.
+        /// out from under the immutable info graph that now holds a reference to it. Keys the
+        /// description names (<c>{ActivateItem}</c>, see <see cref="KeyLabels"/>) are written into
+        /// <c>displayText</c> by <see cref="RefreshInfoText"/> each time the terminal loads the node.
         /// </summary>
         private static TerminalNode BuildInfoNode(string itemName, string description)
         {
@@ -101,11 +124,12 @@ namespace Y4NGZUpgrades.Weapons
             {
                 var node = ScriptableObject.CreateInstance<TerminalNode>();
                 node.name = "Y4NGZ_" + (itemName ?? "item") + "_InfoNode";
-                node.displayText = description.TrimEnd() + "\n\n";
+                node.displayText = InfoText(description);
                 node.clearPreviousText = true;
                 node.maxCharactersToType = 35;
                 node.hideFlags = HideFlags.HideAndDontSave;
                 UnityEngine.Object.DontDestroyOnLoad(node);
+                InfoDescriptions[node] = description;
                 return node;
             }
             catch (Exception e)
@@ -117,32 +141,102 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        /// <summary>Spawn weight read from a config-backed delegate, once per weight recomputation.</summary>
-        private sealed class FuncWeighted : IWeighted
+        /// <summary>Rewrites <paramref name="node"/>'s text with the keys bound now when it is one of
+        /// this plugin's INFO nodes; any other node is left alone.</summary>
+        internal static void RefreshInfoText(TerminalNode node)
         {
-            private readonly Func<int> _weight;
+            if (node != null && InfoDescriptions.TryGetValue(node, out string description))
+                node.displayText = InfoText(description);
+        }
 
-            internal FuncWeighted(Func<int> weight)
+        private static string InfoText(string description) => KeyLabels.Resolve(description).TrimEnd() + "\n\n";
+
+        /// <summary>
+        /// The only contextual weight: an external weapon's weight per moon, asked by DawnLib for the
+        /// moon being weighted. The moon reaches the delegate as a <see cref="ScrapMoon"/>; the
+        /// delegate resolves a moon list fixed when the weapon registered. A delegate that throws is
+        /// logged once and weighs 0, so it never breaks DawnLib's update for other items.
+        /// </summary>
+        private sealed class MoonWeightProvider : IContextualProvider<int?, DawnMoonInfo, SpawnWeightContext>
+        {
+            private readonly Func<ScrapMoon, int> _weight;
+            private bool _warned;
+
+            internal MoonWeightProvider(Func<ScrapMoon, int> weight)
             {
                 _weight = weight;
             }
 
-            public int GetWeight()
+            public int? Provide(DawnMoonInfo info, SpawnWeightContext ctx)
             {
+                if (info == null || _weight == null)
+                    return 0;
+
                 try
                 {
-                    return Math.Max(0, _weight != null ? _weight() : 0);
+                    return Math.Max(0, _weight(ToScrapMoon(info)));
                 }
                 catch (Exception e)
                 {
-                    Plugin.Log?.LogWarning($"[Y4NGZWeapons] Spawn weight read failed; treating as 0: {e.Message}");
+                    if (!_warned)
+                    {
+                        _warned = true;
+                        Plugin.Log?.LogWarning($"[Y4NGZWeapons] Per-moon spawn weight read failed; treating as 0: {e.Message}");
+                    }
                     return 0;
                 }
+            }
+
+            /// <summary>The moon's names (planet name without its number, DawnLib's numberless planet name,
+            /// planet name, key name, full key) and tags (key name, full key each).</summary>
+            private static ScrapMoon ToScrapMoon(DawnMoonInfo info)
+            {
+                string planetName = info.Level != null ? info.Level.PlanetName : null;
+                string numberless = planetName != null ? info.GetNumberlessPlanetName() : null;
+                string stripped = ScrapMoon.StripLevelNumber(planetName);
+                var names = new List<string>(5);
+                AddAlias(names, stripped);
+                AddAlias(names, numberless);
+                AddAlias(names, planetName);
+                NamespacedKey key = info.Key;
+                if (key != null)
+                {
+                    AddAlias(names, key.Key);
+                    AddAlias(names, key.ToString());
+                }
+
+                var tags = new List<string>();
+                IEnumerable<NamespacedKey> allTags = info.AllTags();
+                if (allTags != null)
+                {
+                    foreach (NamespacedKey tag in allTags)
+                    {
+                        if (tag == null)
+                            continue;
+                        AddAlias(tags, tag.Key);
+                        AddAlias(tags, tag.ToString());
+                    }
+                }
+
+                return new ScrapMoon(!string.IsNullOrWhiteSpace(stripped) ? stripped : numberless ?? key?.Key, names, tags);
+            }
+
+            private static void AddAlias(List<string> aliases, string alias)
+            {
+                if (string.IsNullOrWhiteSpace(alias))
+                    return;
+                alias = alias.Trim();
+                for (int i = 0; i < aliases.Count; i++)
+                {
+                    if (string.Equals(aliases[i], alias, StringComparison.OrdinalIgnoreCase))
+                        return;
+                }
+                aliases.Add(alias);
             }
         }
 
         /// <summary>
-        /// Hides the store entry while its "Purchasable In Shop" toggle is off.
+        /// Hides the store entry while the caller's shop delegate says the item is not for sale.
         /// <c>Hidden()</c> rather than <c>Fail()</c>: a failed purchase still PRINTS the item in the
         /// store list and refuses it at the till, which would advertise weapons a lobby has decided
         /// are not for sale.
@@ -165,8 +259,11 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 catch (Exception e)
                 {
-                    Plugin.Log?.LogWarning(
-                        $"[Y4NGZWeapons] Shop predicate read failed; hiding the entry: {e.Message}");
+                    if (LogGate.Once("BetterArmory.DawnLib.shopPredicate", LogScope.Round))
+                    {
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZWeapons] Shop predicate read failed; hiding the entry: {e.Message}");
+                    }
                 }
 
                 return TerminalPurchaseResult.Hidden();

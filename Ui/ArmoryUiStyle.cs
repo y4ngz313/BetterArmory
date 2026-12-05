@@ -11,11 +11,11 @@ namespace BetterArmory.Ui
     /// the values arrive one of two ways:
     ///
     /// <list type="number">
-    /// <item>Hardcoded defaults that reproduce the shipped look exactly — the Orange preset that
-    /// has been the out-of-the-box palette since UI theming shipped.</item>
+    /// <item>Hardcoded defaults: the authored Vanilla table, the out-of-the-box colour preset, whose
+    /// accent is the stock stamina meter's ink.</item>
     /// <item>A cached, name-only reflection read of Y4NGZUI when installed, then the legacy
-    /// Contracted facade, so a selected Blue or Green theme still reaches the ammo counter and the
-    /// HUD follows the shared gameplay visibility gate.</item>
+    /// Contracted facade, so a selected Green or Blue preset still reaches the ammo counter
+    /// and the HUD follows the shared gameplay visibility gate.</item>
     /// </list>
     ///
     /// Theme and visibility are polled by their consumers on their own tick, which is what they
@@ -24,11 +24,50 @@ namespace BetterArmory.Ui
     /// </summary>
     internal static class ArmoryUiStyle
     {
-        /// <summary>
-        /// The Orange preset's accent, i.e. <c>Color.HSVToRGB(0.065f, 0.94f, 1f)</c>, which is what
-        /// <c>UiPalette.For(UiColorTheme.Orange).Accent</c> evaluates to.
-        /// </summary>
-        private static readonly Color FallbackAccent = new Color(1f, 0.4266f, 0.06f, 1f);
+        private enum Slot
+        {
+            Accent,
+            Dim,
+            Faint,
+            Panel,
+            Backplate,
+            Border,
+            White,
+            Muted,
+            Warning,
+            Danger
+        }
+
+        // The provider's static Color property for each slot, by Slot ordinal.
+        private static readonly string[] SlotNames =
+        {
+            "Accent", "Dim", "Faint", "Panel", "Backplate", "Border", "White", "Muted", "Warning", "Danger",
+        };
+
+        // The authored Vanilla table (#RRGGBBAA) by Slot ordinal, copied once from Core's
+        // UiPalette.Vanilla. That table and Y4NGZCompany docs/ui-presentation/11-color-themes-and-performance.md
+        // are the source of truth: change a hex there first, then here. Read only when no theme
+        // provider is loaded.
+        private static readonly Color[] VanillaTable =
+        {
+            Rgba(0xFF7600FF), // Accent
+            Rgba(0xF36400E0), // Dim
+            Rgba(0x8A40003D), // Faint
+            Rgba(0x2A0A00E0), // Panel
+            Rgba(0x2A0A00D1), // Backplate
+            Rgba(0xFF760099), // Border
+            Rgba(0xFFFFFFFF), // White
+            Rgba(0x959595D9), // Muted
+            Rgba(0xFFD000FF), // Warning
+            Rgba(0xDB211AFF), // Danger
+        };
+
+        // A provider older than the Backplate and Border slots derives them as its palette did.
+        private const float DerivedBackplateAlpha = 0.82f;
+        private const float DerivedBorderAlpha = 0.6f;
+
+        private const string Y4ngzUiGuid = "com.y4ngz.ui";
+        private const string Y4ngzUiAssemblyName = "Y4NGZUI";
 
         private static readonly string[] UiThemeTypeNames =
         {
@@ -47,33 +86,53 @@ namespace BetterArmory.Ui
         };
 
         private static bool _resolved;
-        private static PropertyInfo _accentProperty;
+        private static bool _themeFound;
+        private static readonly PropertyInfo[] SlotProperties = new PropertyInfo[SlotNames.Length];
+        private static PropertyInfo _overhaulProperty;
         private static PropertyInfo _visibilityProperty;
 
         /// <summary>Accent colour for weapon HUD text and reticle chrome.</summary>
-        internal static Color CurrentAccentColor
+        internal static Color CurrentAccentColor => Read(Slot.Accent);
+
+        internal static Color DimColor => Read(Slot.Dim);
+
+        internal static Color FaintColor => Read(Slot.Faint);
+
+        internal static Color PanelColor => Read(Slot.Panel);
+
+        internal static Color BackplateColor => Read(Slot.Backplate);
+
+        /// <summary>Panel rule colour: the palette's Border slot.</summary>
+        internal static Color BorderColor => Read(Slot.Border);
+
+        internal static Color WhiteColor => Read(Slot.White);
+
+        internal static Color MutedColor => Read(Slot.Muted);
+
+        internal static Color WarningColor => Read(Slot.Warning);
+
+        internal static Color DangerColor => Read(Slot.Danger);
+
+        /// <summary>
+        /// Whether the drawn HUD theme is Vanilla (<c>GlobalUiOverhaulEnabled</c> is false; Hairline
+        /// turns it on). True when no theme type or property is found, or the read throws, so an
+        /// install without Y4NGZUI draws the stock look (#1523 W7-F). Read on the consumer's 10 Hz tick,
+        /// like <see cref="CurrentAccentColor"/>, never per frame.
+        /// </summary>
+        internal static bool VanillaHudTheme
         {
             get
             {
                 Resolve();
-                if (_accentProperty != null)
+                if (_overhaulProperty == null)
+                    return true;
+
+                try { return !(bool)_overhaulProperty.GetValue(null); }
+                catch (Exception ex)
                 {
-                    try { return (Color)_accentProperty.GetValue(null); }
-                    catch { }
+                    Failed("UiTheme.GlobalUiOverhaulEnabled", "the weapon HUD draws the stock look", ex);
+                    return true;
                 }
-
-                return FallbackAccent;
-            }
-        }
-
-        /// <summary>Panel rule colour. The shared palette derives it as the accent at 0.6 alpha.</summary>
-        internal static Color BorderColor
-        {
-            get
-            {
-                Color border = CurrentAccentColor;
-                border.a = 0.6f;
-                return border;
             }
         }
 
@@ -89,7 +148,7 @@ namespace BetterArmory.Ui
                 if (_visibilityProperty != null)
                 {
                     try { return (bool)_visibilityProperty.GetValue(null); }
-                    catch { }
+                    catch (Exception ex) { Failed("GameplayUiVisibility.IsVisible", "the weapon HUD stays visible", ex); }
                 }
 
                 return true;
@@ -137,7 +196,11 @@ namespace BetterArmory.Ui
                 EventInfo sampled = motion?.GetEvent(
                     "MotionSampled", BindingFlags.Public | BindingFlags.Static);
                 if (sampled == null)
+                {
+                    if (Y4ngzUiLoaded())
+                        Missing(motion == null ? "GameplayHudMotion" : "GameplayHudMotion.MotionSampled", "HUD parallax stays at zero");
                     return;
+                }
 
                 MethodInfo handler = typeof(ArmoryUiStyle).GetMethod(
                     nameof(OnHudMotionSampled), BindingFlags.NonPublic | BindingFlags.Static);
@@ -150,6 +213,8 @@ namespace BetterArmory.Ui
                     "CurrentOffset", BindingFlags.Public | BindingFlags.Static);
                 if (current != null && current.GetValue(null) is Vector2 offset)
                     HudMotionOffset = offset;
+                if (current == null && Y4ngzUiLoaded())
+                    Missing("GameplayHudMotion.CurrentOffset", "HUD parallax starts at zero");
             }
             catch (Exception ex)
             {
@@ -163,7 +228,64 @@ namespace BetterArmory.Ui
         {
             HudMotionOffset = offset;
             try { _motionListeners?.Invoke(offset); }
-            catch { }
+            catch (Exception ex) { Failed("HUD motion listener", "that HUD element misses this parallax sample", ex); }
+        }
+
+        /// <summary>
+        /// The provider's slot; a provider without it derives Backplate from Panel and Border from
+        /// Accent; with no provider, or a failed read, the Vanilla table answers. Every provider that
+        /// predates White draws it pure white, which is also the table's White.
+        /// </summary>
+        private static Color Read(Slot slot)
+        {
+            Resolve();
+            if (TryReadProvider(slot, out Color color))
+                return color;
+
+            if (_themeFound && SlotProperties[(int)slot] == null)
+            {
+                if (slot == Slot.Backplate && TryReadProvider(Slot.Panel, out Color panel))
+                    return WithAlpha(panel, DerivedBackplateAlpha);
+                if (slot == Slot.Border && TryReadProvider(Slot.Accent, out Color accent))
+                    return WithAlpha(accent, DerivedBorderAlpha);
+            }
+
+            return VanillaTable[(int)slot];
+        }
+
+        private static bool TryReadProvider(Slot slot, out Color color)
+        {
+            PropertyInfo property = SlotProperties[(int)slot];
+            if (property != null)
+            {
+                try
+                {
+                    if (property.GetValue(null) is Color value)
+                    {
+                        color = value;
+                        return true;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Failed("UiTheme." + SlotNames[(int)slot], "that palette slot uses the built-in Vanilla table", ex);
+                }
+            }
+
+            color = default;
+            return false;
+        }
+
+        private static Color WithAlpha(Color color, float alpha)
+        {
+            color.a = alpha;
+            return color;
+        }
+
+        // 0xRRGGBBAA, as the authored tables are written.
+        private static Color Rgba(uint rgba)
+        {
+            return new Color32((byte)(rgba >> 24), (byte)(rgba >> 16), (byte)(rgba >> 8), (byte)rgba);
         }
 
         private static void Resolve()
@@ -174,11 +296,68 @@ namespace BetterArmory.Ui
 
             Type uiTheme = FindFirstType(UiThemeTypeNames);
             if (uiTheme != null)
-                _accentProperty = uiTheme.GetProperty("Accent", BindingFlags.Public | BindingFlags.Static);
+            {
+                _themeFound = true;
+                for (int i = 0; i < SlotNames.Length; i++)
+                {
+                    PropertyInfo property = uiTheme.GetProperty(SlotNames[i], BindingFlags.Public | BindingFlags.Static);
+                    SlotProperties[i] = property != null && property.PropertyType == typeof(Color) ? property : null;
+                }
+
+                _overhaulProperty = uiTheme.GetProperty("GlobalUiOverhaulEnabled", BindingFlags.Public | BindingFlags.Static);
+
+                if (uiTheme.Assembly.GetName().Name == Y4ngzUiAssemblyName)
+                {
+                    for (int i = 0; i < SlotNames.Length; i++)
+                    {
+                        // A provider older than Backplate, Border and White lacks them by design.
+                        bool optional = i == (int)Slot.Backplate || i == (int)Slot.Border || i == (int)Slot.White;
+                        if (SlotProperties[i] == null && !optional)
+                            Missing("UiTheme." + SlotNames[i], "that palette slot uses the built-in Vanilla table");
+                    }
+
+                    if (_overhaulProperty == null)
+                        Missing("UiTheme.GlobalUiOverhaulEnabled", "the weapon HUD draws the stock look");
+                }
+            }
+            else if (Y4ngzUiLoaded())
+            {
+                Missing("UiTheme", "the weapon HUD uses the built-in Vanilla palette");
+            }
 
             Type visibility = FindFirstType(VisibilityTypeNames);
             if (visibility != null)
                 _visibilityProperty = visibility.GetProperty("IsVisible", BindingFlags.Public | BindingFlags.Static);
+            if (_visibilityProperty == null && Y4ngzUiLoaded())
+                Missing("GameplayUiVisibility.IsVisible", "the weapon HUD ignores the shared visibility gate");
+        }
+
+        private static bool Y4ngzUiLoaded()
+        {
+            return BepInEx.Bootstrap.Chainloader.PluginInfos != null
+                && BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey(Y4ngzUiGuid);
+        }
+
+        // A loaded Y4NGZUI lacks a type or member, or has it in another shape. One Warning per member per session.
+        private static void Missing(string member, string effect)
+        {
+            if (!Y4NGZUpgrades.LogGate.Once("BetterArmory.UiStyle.missing:" + member, Y4NGZUpgrades.LogScope.Session))
+                return;
+
+            Plugin.Log?.LogWarning("[BetterArmory.UiStyle] Y4NGZUI has no " + member + " (or it has another shape); "
+                + effect + "; check that Y4NGZUI and Better Armory are the same release.");
+        }
+
+        // A reflected call into Y4NGZUI threw. One Warning per member per session; the exception text goes to Debug.
+        private static void Failed(string member, string effect, Exception ex)
+        {
+            if (!Y4NGZUpgrades.LogGate.Once("BetterArmory.UiStyle.failed:" + member, Y4NGZUpgrades.LogScope.Session))
+                return;
+
+            Plugin.Log?.LogWarning("[BetterArmory.UiStyle] " + member + " failed ("
+                + Y4NGZUpgrades.UITheme.OptionalHudSurfaces.Describe(ex) + "); " + effect
+                + "; check that Y4NGZUI and Better Armory are the same release.");
+            Plugin.Log?.LogDebug(ex.ToString());
         }
 
         private static Type FindFirstType(string[] fullNames)

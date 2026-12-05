@@ -3,7 +3,7 @@ using HarmonyLib;
 
 namespace Y4NGZUpgrades.Weapons.Patches
 {
-    /// <summary>Routes the Flame Thrower's controls away from every vanilla shotgun behavior.</summary>
+    /// <summary>Routes the Flamethrower's controls away from every vanilla shotgun behavior.</summary>
     [HarmonyPatch]
     internal static class FlamethrowerPatches
     {
@@ -57,7 +57,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 return true;
             if (HUDManager.Instance != null && __instance.itemProperties != null)
                 HUDManager.Instance.ChangeControlTipMultiple(
-                    __instance.itemProperties.toolTips, true, __instance.itemProperties);
+                    KeyLabels.ResolveTips(__instance.itemProperties.toolTips), true, __instance.itemProperties);
             return false;
         }
 

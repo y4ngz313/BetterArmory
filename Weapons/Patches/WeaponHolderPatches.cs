@@ -46,8 +46,6 @@ namespace Y4NGZUpgrades.Weapons.Patches
             WeaponHolderReconciliation.ClearDroppedHolder(dropItem);
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), nameof(GameNetworkManager.Disconnect))]
-        [HarmonyPostfix]
-        private static void Disconnect_Postfix() => WeaponHolderReconciliation.Reset();
+        internal static void OnDisconnected() => WeaponHolderReconciliation.Reset();
     }
 }

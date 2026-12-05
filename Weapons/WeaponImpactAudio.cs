@@ -6,7 +6,8 @@ namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
     /// Authored-first positional bullet-impact audio (#118). Creature audio remains owned by
-    /// IHittable.Hit; this path is called once for each accepted world hit only.
+    /// IHittable.Hit; this path is called once for each accepted world hit only. A melee weapon's
+    /// world hit plays its own exact clip through the same voice pool (#722 W7-S).
     /// </summary>
     internal static class WeaponImpactAudio
     {
@@ -16,6 +17,8 @@ namespace Y4NGZUpgrades.Weapons
         private const float MinDistanceMeters = 1.5f;
         private const float AuthoredPitchVariation = 0.03f;
         private const float VanillaPitchVariation = 0.06f;
+        /// <summary>Volume of every surface impact and melee world hit (#118).</summary>
+        private const float ImpactVolume = 0.75f;
 
         private static readonly List<AudioSource> Sources = new List<AudioSource>(MaxSources);
         private static readonly List<ulong> SourceStartedOrder = new List<ulong>(MaxSources);
@@ -37,23 +40,12 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static void PlaySurfaceHit(int surfaceIndex, Vector3 point)
         {
-            if (Plugin.WeaponsImpactAudioEnabled != null && !Plugin.WeaponsImpactAudioEnabled.Value)
-                return;
-
             string surfaceTag = WeaponSurfaceClassifier.SurfaceTag(surfaceIndex);
             WeaponImpactSoundFamily family = WeaponImpactAudioModel.FamilyForSurfaceTag(surfaceTag);
             bool authored = WeaponImpactAudioRuntimeAssets.TrySelectClip(family, out AudioClip clip);
-            // Which fallback won, composed into a string only inside the diagnostics block below —
-            // "authored:" + family boxed and concatenated on every accepted hit, 12.5 times a
-            // second under sustained MX16A4 fire, with diagnostics off (#180).
-            int route = authored ? 0 : -1; // 0 authored family, 1 vanilla, 2 authored General
 
             if (clip == null)
-            {
                 clip = WeaponSurfaceClassifier.HitSurfaceClip(surfaceIndex);
-                if (clip != null)
-                    route = 1;
-            }
 
             if (clip == null
                 && family != WeaponImpactSoundFamily.General
@@ -63,24 +55,46 @@ namespace Y4NGZUpgrades.Weapons
             {
                 clip = general;
                 authored = true;
-                route = 2;
             }
 
             if (clip == null)
                 return;
 
-            AudioSource source = RentSource(out int sourceIndex, out bool stoleOldest);
+            float pitchVariation = authored ? AuthoredPitchVariation : VanillaPitchVariation;
+            PlayAt(clip, point, ImpactVolume, Random.Range(1f - pitchVariation, 1f + pitchVariation));
+        }
+
+        /// <summary>
+        /// A melee weapon's own world-hit clip: the exact FAB variant and pitch every peer derived
+        /// from the swing, through the same voice pool as a bullet's, at the impact volume times the
+        /// weapon's authored hit volume. A clip the bundle lacks falls back to
+        /// <see cref="PlaySurfaceHit"/>.
+        /// </summary>
+        internal static void PlayMeleeWorldHit(
+            WeaponImpactSoundFamily family, int zeroBasedVariant, int surfaceIndex, Vector3 point,
+            float volumeScale, float pitch)
+        {
+            AudioClip clip = WeaponImpactAudioRuntimeAssets.ClipFor(family, zeroBasedVariant);
+            if (clip == null)
+            {
+                PlaySurfaceHit(surfaceIndex, point);
+                return;
+            }
+
+            PlayAt(clip, point, Mathf.Clamp(ImpactVolume * Mathf.Clamp(volumeScale, 0f, 2f), 0f, 2f), pitch);
+        }
+
+        /// <summary>One pooled voice at <paramref name="point"/>: rents a free source or steals the
+        /// oldest, then plays <paramref name="clip"/> once. Nothing plays when no voice exists.</summary>
+        private static void PlayAt(AudioClip clip, Vector3 point, float volume, float pitch)
+        {
+            AudioSource source = RentSource(out int sourceIndex);
             if (source == null)
                 return;
 
             source.transform.position = point;
-            source.volume = Mathf.Clamp(
-                Plugin.WeaponsImpactAudioVolume != null ? Plugin.WeaponsImpactAudioVolume.Value : 0.75f,
-                0f,
-                2f);
-
-            float pitchVariation = authored ? AuthoredPitchVariation : VanillaPitchVariation;
-            source.pitch = Random.Range(1f - pitchVariation, 1f + pitchVariation);
+            source.volume = volume;
+            source.pitch = pitch;
 
             AudioMixerGroup group = ResolveMixerGroup();
             if (group != null && source.outputAudioMixerGroup != group)
@@ -90,28 +104,11 @@ namespace Y4NGZUpgrades.Weapons
             source.Stop();
             source.PlayOneShot(clip);
             SourceStartedOrder[sourceIndex] = ++_playOrder;
-
-            if (WeaponVfxDiagnostics.Once("impact.audio"))
-            {
-                string routeText = route == 0 ? "authored:" + family
-                    : route == 1 ? "vanilla:hitSurfaceSFX"
-                    : route == 2 ? "authored:General"
-                    : "<silence>";
-                WeaponVfxDiagnostics.Emit(
-                    $"Impact audio fired (#118). surface={surfaceIndex} tag='{surfaceTag}' " +
-                    $"family={family} route={routeText} clip='{clip.name}' " +
-                    $"point={point.ToString("F2")} volume={source.volume:F2} pitch={source.pitch:F3} " +
-                    $"source={sourceIndex}/{MaxSources} stoleOldest={stoleOldest} " +
-                    $"mixer='{(group != null ? group.name : "<none>")}' " +
-                    $"listener={(Object.FindObjectOfType<AudioListener>() != null ? "present" : "MISSING")} " +
-                    $"minDist={source.minDistance:F1} maxDist={source.maxDistance:F1}.");
-            }
         }
 
-        private static AudioSource RentSource(out int sourceIndex, out bool stoleOldest)
+        private static AudioSource RentSource(out int sourceIndex)
         {
             sourceIndex = -1;
-            stoleOldest = false;
             EnsureHost();
             EnsureSourcePool();
             if (_host == null || Sources.Count == 0)
@@ -144,7 +141,6 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             sourceIndex = oldestIndex;
-            stoleOldest = true;
             return Sources[oldestIndex];
         }
 

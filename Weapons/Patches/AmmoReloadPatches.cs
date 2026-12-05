@@ -1,14 +1,14 @@
 using System;
 using GameNetcodeStuff;
 using HarmonyLib;
-using UnityEngine;
 
 namespace Y4NGZUpgrades.Weapons.Patches
 {
     /// <summary>
     /// Routes our weapons' reloads through the persistent <see cref="AmmoReserve"/> instead of the
     /// vanilla hotbar GunAmmo item. Stock shotguns retain hotbar-ammo priority and fall back to the
-    /// shared ShotgunShells reserve. No new networking: each owner consumes their own reserve; the
+    /// shared ShotgunShells reserve; with the player's shared shell pool on they reload from that
+    /// reserve only (#680). No new networking: each owner consumes their own reserve; the
     /// vanilla shotgun RPCs still sync magazine + animation.
     /// </summary>
     [HarmonyPatch]
@@ -18,12 +18,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// Replace the "is there ammo to reload?" check. For our weapons, success = the reserve has
         /// rounds (consumed here); we set the ammo slot to a -1 sentinel so the reload coroutine's
         /// <c>DestroyItemInSlotAndSync</c> no-ops (guarded below) — it must never touch the hotbar.
-        /// Weapons with <see cref="WeaponConfig.ReloadFillsMagazine"/> (the grenade launcher, which
-        /// breaks open and refills every tube) draw as many rounds as reserve + magazine space
-        /// allow in one action; others draw one. The revolver used to be the example here and is
-        /// no longer served by this file at all — it migrated to the native base on 2026-08-17
-        /// (#117), where the same flag is read by <c>Y4NGZWeaponBase.BeginReload</c>. Only the
-        /// flame thrower and the grenade launcher still reach these patches.
+        /// Weapons with <see cref="WeaponConfig.ReloadFillsMagazine"/> draw as many rounds as
+        /// reserve + magazine space allow in one action; others draw one. Of the shipped weapons
+        /// only the flamethrower reaches these patches, and it reloads through its stream driver.
         /// The vanilla reload coroutine hard-clamps the +1 to 2,
         /// so the real post-reload count is parked on the weapon and applied when the reload finishes
         /// (see <see cref="ReloadGunEffectsServerRpc_Postfix"/>).
@@ -36,7 +33,32 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 Y4NGZWeaponItem weapon = __instance.GetComponent<Y4NGZWeaponItem>();
                 if (weapon == null)
-                    return true; // vanilla shotgun: run original (hotbar GunAmmo)
+                {
+                    // Stock shotgun (#680). With this player's shared shell pool off, or on a gun that
+                    // does not take vanilla shells, the original runs its hotbar search
+                    // (ShotgunItem.cs:538-572).
+                    switch (VanillaShellRules.DecideReload(
+                        VanillaShotgunShells.SharedPool, VanillaShotgunShells.AmmoMatches(__instance),
+                        __instance.IsOwner, __instance.shellsLoaded, AmmoReserve.Get(WeaponAmmoType.ShotgunShells)))
+                    {
+                        case VanillaShellReload.LoadFromReserve:
+                            // Spent at the coroutine's destroy step (ShotgunItem.cs:519), see
+                            // DestroyItemInSlotAndSync_Prefix, so an interrupted reload spends nothing.
+                            Traverse.Create(__instance).Field("ammoSlotToUse").SetValue(VanillaShellRules.ReserveShellSlot);
+                            __result = true;
+                            return false;
+                        case VanillaShellReload.Dry:
+                            __result = false; // vanilla plays noAmmoSFX (ShotgunItem.cs:420-423)
+                            return false;
+                        case VanillaShellReload.RemoteSkip:
+                            // A peer replaying the owner's interact: the owner's coroutine and RPCs
+                            // carry the reload (ShotgunItem.cs:411-418), and no remote dry click.
+                            __result = true;
+                            return false;
+                        default:
+                            return true; // run original (hotbar GunAmmo)
+                    }
+                }
 
                 if (weapon.Config != null && weapon.Config.FireMode == WeaponFireMode.ContinuousStream)
                 {
@@ -71,7 +93,6 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     weapon.PendingShellsAfterReload = __instance.shellsLoaded + take;
                     __result = true;
                     WeaponFirstPersonAnimation.OnWeaponReloadStarted(weapon, __instance.playerHeldBy);
-                    GrenadeLauncherPatches.OnReloadStarted(__instance);
                     Plugin.Log?.LogInfo($"[Y4NGZWeapons] Reload drew {take} {ammo} from reserve (now {AmmoReserve.Get(ammo)}); magazine will hold {weapon.PendingShellsAfterReload}/{magazineSize}.");
                 }
                 else
@@ -92,6 +113,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// Vanilla GunAmmo keeps priority because this only runs after ReloadedGun reports failure.
         /// A stock shotgun may then draw one shared ShotgunShells reserve round and use the existing
         /// -1 destroy sentinel while its vanilla reload coroutine handles animation and magazine sync.
+        /// Pool-off only: with the shared shell pool on, the prefix decides the stock gun (#680).
         /// </summary>
         [HarmonyPatch(typeof(ShotgunItem), "ReloadedGun")]
         [HarmonyPostfix]
@@ -110,6 +132,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     || __result
                     || !__instance.IsOwner
                     || __instance.shellsLoaded >= 2)
+                    return;
+
+                // With this player's shared shell pool on, the prefix already decided this stock gun
+                // from the reserve alone (#680); the hotbar-first fallback is the pool-off behaviour.
+                if (VanillaShotgunShells.SharedPool && VanillaShotgunShells.AmmoMatches(__instance))
                     return;
 
                 if (AmmoReserve.Get(WeaponAmmoType.ShotgunShells) <= 0)
@@ -173,27 +200,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// would collapse a 5-round magazine to 2 on the first shot. Re-apply a plain decrement.</summary>
         [HarmonyPatch(typeof(ShotgunItem), nameof(ShotgunItem.ShootGun))]
         [HarmonyPrefix]
-        private static bool ShootGun_Prefix(
-            ShotgunItem __instance,
-            Vector3 shotgunPosition,
-            Vector3 shotgunForward,
-            out int __state)
+        private static void ShootGun_Prefix(ShotgunItem __instance, out int __state)
         {
             __state = __instance.shellsLoaded;
-            try
-            {
-                Y4NGZWeaponItem weapon = __instance.GetComponent<Y4NGZWeaponItem>();
-                if (weapon?.Config?.FireMode != WeaponFireMode.LobbedProjectile)
-                    return true;
-
-                GrenadeLauncherPatches.FireLocal(__instance, shotgunPosition, shotgunForward);
-                return false;
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogError($"[GrenadeLauncher] custom fire prefix threw; suppressing vanilla hitscan: {e}");
-                return false;
-            }
         }
 
         [HarmonyPatch(typeof(ShotgunItem), nameof(ShotgunItem.ShootGun))]
@@ -244,12 +253,33 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         /// <summary>
         /// Our reserve reload sets the slot to -1; skip the destroy for any negative slot. Vanilla
-        /// never passes a negative slot legitimately, so this only neutralises our sentinel.
+        /// never passes a negative slot legitimately, so this only neutralises our sentinels. The
+        /// stock shotgun's shared-pool sentinel (<see cref="VanillaShellRules.ReserveShellSlot"/>)
+        /// spends its reserve round here, where vanilla would destroy the hotbar shell
+        /// (ShotgunItem.cs:519), so a reload stopped by a pocket or drop (ShotgunItem.cs:575-606)
+        /// spends nothing (#680).
         /// </summary>
         [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.DestroyItemInSlotAndSync))]
         [HarmonyPrefix]
-        private static bool DestroyItemInSlotAndSync_Prefix(int __0)
+        private static bool DestroyItemInSlotAndSync_Prefix(PlayerControllerB __instance, int __0)
         {
+            if (__0 == VanillaShellRules.ReserveShellSlot)
+            {
+                try
+                {
+                    if (__instance.IsOwner && !AmmoReserve.TryConsume(WeaponAmmoType.ShotgunShells, 1))
+                    {
+                        Plugin.Log?.LogWarning(
+                            "[Y4NGZWeapons] Vanilla shotgun reload reached its shell step with an empty " +
+                            "ShotgunShells reserve; the shell loads without spending a round.");
+                    }
+                }
+                catch (Exception e)
+                {
+                    Plugin.Log?.LogWarning($"[Y4NGZWeapons] Vanilla shotgun reserve spend failed safely: {e}");
+                }
+                return false;
+            }
             return __0 >= 0; // false → skip original
         }
     }

@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using GameNetcodeStuff;
+using Y4NGZUpgrades;
 
 namespace BetterArmory.Interactive
 {
@@ -12,6 +13,7 @@ namespace BetterArmory.Interactive
     /// payload cart and the worklight beacon, and because it is refcounted per player — two copies
     /// would each restore the item out from under the other. This binds that API by name and passes
     /// the token through, so the grenade throw behaves exactly as it did before the split.
+    /// Silent throws opt in when the installed API supports #608; older versions still stow audibly.
     ///
     /// Without Y4NGZUpgrades every <see cref="Begin"/> declines, which the only consumer already
     /// handles completely: the grenade throw disables the item input actions itself and re-enables
@@ -45,18 +47,28 @@ namespace BetterArmory.Interactive
 
         private static bool _resolved;
         private static MethodInfo _beginToken;
+        private static bool _beginAcceptsSilent;
         private static MethodInfo _isTokenLive;
         private static MethodInfo _releaseToken;
         private static MethodInfo _endStow;
         private static MethodInfo _isStowed;
-        private static bool _warned;
+
+        internal static bool SilentStowSupported
+        {
+            get
+            {
+                Resolve();
+                return _beginToken != null && _beginAcceptsSilent;
+            }
+        }
 
         internal static HeldItemStowHandle Begin(
             PlayerControllerB player,
             string reason,
             float timeoutSeconds,
             bool disableItemActions = false,
-            bool force = false)
+            bool force = false,
+            bool silent = false)
         {
             if (player == null)
                 return default;
@@ -65,11 +77,20 @@ namespace BetterArmory.Interactive
             if (_beginToken == null)
                 return default;
 
+            if (silent && !_beginAcceptsSilent
+                && LogGate.Once("BetterArmory.HeldItemStow.silentUnsupported", LogScope.Session))
+            {
+                Plugin.Log?.LogInfo(
+                    "[BetterArmory] The installed Y4NGZUpgrades predates the silent held-item stow (#608); " +
+                    "throws still put the held item away, with its pocket sound.");
+            }
+
             try
             {
                 object token = _beginToken.Invoke(
                     null,
-                    new object[] { player, reason, timeoutSeconds, disableItemActions, force });
+                    HeldItemStowSeam.BeginStowTokenArguments(
+                        _beginAcceptsSilent, player, reason, timeoutSeconds, disableItemActions, force, silent));
                 return token is long value && value != 0L
                     ? new HeldItemStowHandle(player, value)
                     : default;
@@ -138,18 +159,25 @@ namespace BetterArmory.Interactive
             Type type = FindType(TypeName);
             if (type == null)
             {
-                Plugin.Log?.LogInfo(
-                    "[BetterArmory] Y4NGZUpgrades' HeldItemStowApi is not present. Grenade throws " +
-                    "will suppress item input locally instead of stowing the held item.");
+                if (UpgradesBridge.IsUpgradesPresent)
+                {
+                    Plugin.Log?.LogWarning(
+                        "[BetterArmory] Y4NGZUpgrades is loaded but its HeldItemStowApi was not found. Grenade throws " +
+                        "will suppress item input locally instead of stowing the held item; check that Y4NGZUpgrades " +
+                        "and Better Armory are the same release.");
+                }
+                else
+                {
+                    Plugin.Log?.LogInfo(
+                        "[BetterArmory] Y4NGZUpgrades' HeldItemStowApi is not present. Grenade throws " +
+                        "will suppress item input locally instead of stowing the held item.");
+                }
+
                 return;
             }
 
-            _beginToken = type.GetMethod(
-                "BeginStowToken",
-                BindingFlags.Public | BindingFlags.Static,
-                null,
-                new[] { typeof(PlayerControllerB), typeof(string), typeof(float), typeof(bool), typeof(bool) },
-                null);
+            _beginToken = HeldItemStowSeam.FindBeginStowToken(
+                type, typeof(PlayerControllerB), out _beginAcceptsSilent);
             _isTokenLive = type.GetMethod(
                 "IsStowTokenLive",
                 BindingFlags.Public | BindingFlags.Static,
@@ -175,20 +203,31 @@ namespace BetterArmory.Interactive
                 new[] { typeof(PlayerControllerB) },
                 null);
 
-            if (_beginToken == null || _isTokenLive == null || _releaseToken == null)
+            string missing = null;
+            if (_beginToken == null)
+                missing = "BeginStowToken";
+            if (_isTokenLive == null)
+                missing = missing == null ? "IsStowTokenLive" : missing + ", IsStowTokenLive";
+            if (_releaseToken == null)
+                missing = missing == null ? "ReleaseStowToken" : missing + ", ReleaseStowToken";
+            if (_endStow == null)
+                missing = missing == null ? "EndStow" : missing + ", EndStow";
+            if (_isStowed == null)
+                missing = missing == null ? "IsStowed" : missing + ", IsStowed";
+
+            if (missing != null)
             {
                 Plugin.Log?.LogWarning(
-                    "[BetterArmory] HeldItemStowApi is present but its token members did not " +
-                    "resolve. Grenade throws fall back to local item-input suppression.");
+                    "[BetterArmory] HeldItemStowApi is present but these members did not resolve: " + missing +
+                    ". Grenade throws fall back to local item-input suppression where the stow token is unavailable.");
             }
         }
 
-        /// <summary>One line per distinct failing member. Begin/Release run on every throw.</summary>
+        /// <summary>One line per session. Begin/Release run on every throw.</summary>
         private static void Warn(string member, Exception ex)
         {
-            if (_warned)
+            if (!LogGate.Once("BetterArmory.HeldItemStow.call", LogScope.Session))
                 return;
-            _warned = true;
             Plugin.Log?.LogWarning($"[BetterArmory] HeldItemStowApi.{member} failed safely: {ex.Message}");
         }
 

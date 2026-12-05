@@ -29,6 +29,34 @@ Its extension changed from `.lethalbundle` to `.armorybundle` in 1.0.3. LethalLe
 one that carry no LethalLevelLoader content; the resulting double load broke asset loading and could
 hang the main menu. Nothing but Better Armory opens these files now.
 
+## Selected fire sounds (ElevenLabs)
+
+Sound effects generated with ElevenLabs under the ElevenLabs Starter commercial-use plan.
+These assets are not CC0. `ba-fire-audio.armorybundle` contains the selected molotov lighter,
+rag ignition, throw and shatter; ground-fire loop and dieout; flamethrower ignition, loop and
+end; victim-local player burn loop and exposure-ending hiss. No screams or player grunts ship.
+Source picks and the two loop crossfades are recorded in
+`tools/unity-thirdperson/world-model/FireAudio/SOURCES.md`. Authoring sources are ignored;
+the selected WAVs, scripts and SHA-256 provenance receipts are retained with the external S8
+authoring evidence, not included in this package or reproducible from Git alone.
+
+`ba-chainsaw-cut-audio.armorybundle` contains four ElevenLabs-generated chainsaw contact loops
+(wood, metal, concrete, creature flesh), made under the ElevenLabs Starter commercial-use plan.
+These assets are not CC0. No voices are included.
+
+## Fire Extinguisher
+
+Creator: [Loïc (loichuet1)](https://sketchfab.com/loichuet1)
+
+Model: [Fire Extinguisher](https://sketchfab.com/3d-models/fire-extinguisher-5676b179b3b744c0aaae53a3dcea2300)
+
+License: [Creative Commons Attribution 4.0 (CC BY 4.0)](https://creativecommons.org/licenses/by/4.0/)
+
+Better Armory ships modified world, first-person and third-person versions of this model.
+The model is scaled to 0.55 m, its original hose and nozzle are replaced with a thicker hose
+and larger horn, the lever is squeezed, and the photographic textures are replaced with a
+flat palette derived from the original albedo.
+
 ## Y4NGZ Interactions
 
 Better Armory plays every first-person, third-person, and live-body weapon animation through the

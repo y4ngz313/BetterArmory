@@ -12,9 +12,7 @@ namespace Y4NGZUpgrades.Weapons
     /// <b>Why not RPCs.</b> Unity's Netcode IL post-processor never runs on a BepInEx plugin
     /// assembly, so a <c>[ServerRpc]</c> or <c>[ClientRpc]</c> declared on
     /// <see cref="Y4NGZWeaponBase"/> would compile but never be weaved, and a
-    /// <c>NetworkVariable</c> would never sync. Named messages need no weaving. The precedent is
-    /// <see cref="Patches.GrenadeLauncherPatches"/>, which has been shipping this exact mechanism
-    /// for the grenade launcher's detonation sync.
+    /// <c>NetworkVariable</c> would never sync. Named messages need no weaving.
     ///
     /// <b>Why anything at all.</b> The replication spike PROVED IN GAME (2026-07-26) that plain
     /// fields on an unweaved <see cref="GrabbableObject"/> subclass do not replicate: the host
@@ -43,28 +41,53 @@ namespace Y4NGZUpgrades.Weapons
         // would run off the end of the buffer, so the name bump is mandatory, not cosmetic.
         private const string StateMessage = "Y4NGZ_Weapon_State_v2";
         // v2 adds Sleight of Hand's reload duration scale (#443); same reasoning as the shot.
-        private const string ReloadMessage = "Y4NGZ_Weapon_Reload_v2";
+        // v3 adds the rounds the reload draws and a flag byte (#680 D11), so an observer stops
+        // deriving the draw and the empty/tac choice from its own, possibly stale, magazine count —
+        // the Revolver's dump-all reload empties a cylinder the observer may still show as loaded.
+        // A v3 reader would run off the end of a v2 payload, so the name bump is mandatory; mixed
+        // Better Armory versions in one lobby drop each other's reload messages.
+        private const string ReloadMessage = "Y4NGZ_Weapon_Reload_v3";
 
         private const int ShotPayloadBytes = sizeof(ulong) + sizeof(uint) + sizeof(float) * 9 + sizeof(byte);
         private const int StatePayloadBytes = sizeof(ulong) + sizeof(int) + sizeof(byte) * 3;
-        private const int ReloadPayloadBytes = sizeof(ulong) + sizeof(byte) + sizeof(int) + sizeof(float);
+        private const int ReloadPayloadBytes =
+            sizeof(ulong) + sizeof(byte) + sizeof(int) + sizeof(float) + sizeof(byte) + sizeof(byte);
 
-        /// <summary>
-        /// The messaging manager the handlers are bound to (#475 M3). Netcode builds a new
-        /// <see cref="CustomMessagingManager"/> on every StartHost/StartClient while the
-        /// NetworkManager itself survives, so a plain "registered" flag could stay set across a
-        /// session whose handlers hang off the dead object — the flamethrower's #390 failure.
-        /// Compared by identity, as <c>FlamethrowerStreamDriver.RegisterNetworkHandlers</c> does.
-        /// </summary>
-        private static CustomMessagingManager _registeredMessaging;
+        /// <summary>Reload v3 flag bit 0: the owner's magazine was empty when its reload started.</summary>
+        private const byte ReloadFlagWasEmpty = 1;
+        /// <summary>Every reload flag this build knows; the host drops the rest before it relays.</summary>
+        private const byte ReloadKnownFlags = ReloadFlagWasEmpty;
+
+        // Registration latch: see NamedMessageLatch (#536).
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
 
         private static float _nextSenderRejectionLog;
 
         /// <summary>Idempotent. Safe to call from any hook; no-ops until a NetworkManager exists.</summary>
         internal static void RegisterHandlers()
         {
-            CustomMessagingManager messaging = NetworkManager.Singleton?.CustomMessagingManager;
-            if (messaging == null || messaging == _registeredMessaging)
+            NetworkManager network = NetworkManager.Singleton;
+            CustomMessagingManager messaging = network?.CustomMessagingManager;
+            // The RPG-7's rocket messages (#531) bind at every hook these do, under their own
+            // latch, so they are bound even when the weapon handlers already are.
+            RocketNet.RegisterHandlers(messaging);
+            // The chainsaw's messages (#531) bind the same way, under their own latch.
+            ChainsawNet.RegisterHandlers(messaging);
+            // The melee swing's messages (#675) bind the same way, under their own latch.
+            MeleeSwingNet.RegisterHandlers(messaging);
+            // The vanilla shovel's mark message (#722) binds the same way, under its own latch.
+            ShovelNet.RegisterHandlers(messaging);
+            // The extinguisher's weapon, slow and blind messages (#675) bind the same way, each under
+            // its own latch.
+            ExtinguisherNet.RegisterHandlers(messaging);
+            ExtinguisherSlowNet.RegisterHandlers(messaging);
+            ExtinguisherBlindNet.RegisterHandlers(messaging);
+            HitConfirmNet.RegisterHandlers(messaging);
+            WallMountNet.RegisterHandlers(messaging);
+            // External weapon messages (#543) bind the same way, under their own latches.
+            ExternalWeapons.InvokeNetHandlers(messaging);
+            bool rebound = Latch.IsArmed;
+            if (messaging == null || !Latch.TryArm(messaging, network.ShutdownInProgress))
                 return;
 
             try
@@ -72,24 +95,36 @@ namespace Y4NGZUpgrades.Weapons
                 messaging.RegisterNamedMessageHandler(ShotMessage, OnShotMessage);
                 messaging.RegisterNamedMessageHandler(StateMessage, OnStateMessage);
                 messaging.RegisterNamedMessageHandler(ReloadMessage, OnReloadMessage);
-                bool rebound = _registeredMessaging != null;
-                _registeredMessaging = messaging;
                 Plugin.Log?.LogInfo(rebound
                     ? "[Y4NGZNative] Weapon named-message handlers re-registered on a new session's messaging manager."
                     : "[Y4NGZNative] Weapon named-message handlers registered.");
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Weapon message handler registration failed: {e.Message}");
+                Latch.Disarm();
+                if (LogGate.Once("BetterArmory.WeaponNet.register", LogScope.Round))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] Weapon named-message handler registration failed: {e.Message}; " +
+                        "native weapon shots, magazines and reloads from other players are not received " +
+                        "until a later hook registers them; check for a Netcode error before this line.");
             }
         }
 
-        /// <summary>Called on disconnect. Forgets the bound messaging manager so the next session
-        /// re-registers against whatever Netcode builds next; the identity guard would catch a
-        /// replaced manager on its own, and the reset keeps a reused one from reading as bound.</summary>
+        /// <summary>Called on disconnect. Disarms the latch so the next session re-registers
+        /// against whatever Netcode builds next.</summary>
         internal static void Reset()
         {
-            _registeredMessaging = null;
+            Latch.Disarm();
+            // The melee swing's latch (#675) is disarmed here, the one disconnect choke point.
+            MeleeSwingNet.Reset();
+            // The vanilla shovel's mark latch and relay intervals (#722), at the same choke point.
+            ShovelNet.Reset();
+            // The extinguisher's latches (#675), at the same choke point.
+            ExtinguisherNet.Reset();
+            ExtinguisherSlowNet.Reset();
+            ExtinguisherBlindNet.Reset();
+            HitConfirmNet.Reset();
+            WallMountNet.Reset();
         }
 
         /// <summary>
@@ -181,7 +216,10 @@ namespace Y4NGZUpgrades.Weapons
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Shot publish failed: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.publish.shot", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] Shot publish for weapon {weaponNetworkObjectId} failed: {e.Message}; " +
+                        "other players do not see or resolve this shot; check the lobby connection.");
             }
             finally
             {
@@ -248,7 +286,10 @@ namespace Y4NGZUpgrades.Weapons
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Malformed shot message from {senderClientId}: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.receive.shot", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] Shot message from client {senderClientId} failed: {e.Message}; " +
+                        "this machine drops that shot; check that every player runs the same Better Armory version.");
             }
         }
 
@@ -301,7 +342,10 @@ namespace Y4NGZUpgrades.Weapons
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] State publish failed: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.publish.state", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] State publish for weapon {weaponNetworkObjectId} failed: {e.Message}; " +
+                        "other players keep their last magazine and safety for it; check the lobby connection.");
             }
             finally
             {
@@ -323,8 +367,16 @@ namespace Y4NGZUpgrades.Weapons
                 if (ServerRejectsSender(manager, senderClientId, weaponNetworkObjectId, "state"))
                     return;
 
+                Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (manager != null && manager.IsServer && senderClientId != manager.LocalClientId)
                 {
+                    // A weapon that cannot reload (#675) never gains rounds from a client's claim:
+                    // the host keeps the lower of its own count and the claim, applies that and
+                    // relays that, so no peer ever sees a raised value.
+                    if (weapon != null && weapon.Config != null)
+                        magazine = WeaponReloadGate.AcceptIncomingMagazine(
+                            weapon.Config.CanReload, weapon.Magazine, magazine);
+
                     // A client can never legitimately send an authoritative state; strip the bit on
                     // relay rather than trusting the sender's byte.
                     authoritative = 0;
@@ -342,7 +394,6 @@ namespace Y4NGZUpgrades.Weapons
                 // skipping it keeps the authoritative path strictly one-directional.
                 bool ownEcho = manager != null && manager.IsServer && senderClientId == manager.LocalClientId;
 
-                Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (weapon != null)
                 {
                     if (!ownEcho)
@@ -350,15 +401,19 @@ namespace Y4NGZUpgrades.Weapons
                     return;
                 }
 
-                // Cloned generation (revolver / grenade launcher / flamethrower): the vanilla
-                // ShotgunItem RPCs already replicate magazine changes as they happen, so only the
-                // grab-time authoritative correction has to travel through here.
+                // Cloned generation (the flamethrower): the vanilla ShotgunItem RPCs already
+                // replicate magazine changes as they happen, so only the grab-time authoritative
+                // correction has to travel through here.
                 if (!ownEcho && authoritative != 0)
                     ResolveLegacy(weaponNetworkObjectId)?.ApplyAuthoritativeMagazine(magazine, safety != 0);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Malformed state message from {senderClientId}: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.receive.state", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] State message from client {senderClientId} failed: {e.Message}; " +
+                        "this machine keeps its last magazine and safety for that weapon; check that every " +
+                        "player runs the same Better Armory version.");
             }
         }
 
@@ -367,11 +422,18 @@ namespace Y4NGZUpgrades.Weapons
         // -----------------------------------------------------------------------------------------
 
         /// <summary>Reload start/finish, so remote clients play the animation and audio in step.
-        /// <paramref name="magazineAfter"/> is meaningful only on the finish message.
-        /// <paramref name="durationScale"/> is the owner's Sleight of Hand scale (#443), fixed for
-        /// the whole reload, so remote audio and animation run on the owner's timing.</summary>
+        /// <paramref name="magazineAfter"/> is the target count on a start and the final count on a
+        /// finish, which is the one remotes apply. <paramref name="durationScale"/> is the owner's
+        /// Sleight of Hand scale (#443), fixed for the whole reload, so remote audio and animation
+        /// run on the owner's timing. <paramref name="roundsDrawn"/> (clamped to 0-255) and
+        /// <paramref name="wasEmpty"/> (flag bit 0) describe a start only (v3, #680 D11); a finish
+        /// sends 0 and false.
+        ///
+        /// v3 layout, 19 bytes: ulong weapon NetworkObjectId, byte starting, int magazineAfter,
+        /// float durationScale, byte roundsDrawn, byte flags (bit 0 = magazine empty at reload start).</summary>
         internal static void PublishReload(
-            ulong weaponNetworkObjectId, bool starting, int magazineAfter, float durationScale)
+            ulong weaponNetworkObjectId, bool starting, int magazineAfter, float durationScale,
+            int roundsDrawn, bool wasEmpty)
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager?.CustomMessagingManager;
@@ -385,11 +447,16 @@ namespace Y4NGZUpgrades.Weapons
                 writer.WriteValueSafe((byte)(starting ? 1 : 0));
                 writer.WriteValueSafe(magazineAfter);
                 writer.WriteValueSafe(durationScale);
+                writer.WriteValueSafe((byte)Mathf.Clamp(roundsDrawn, 0, byte.MaxValue));
+                writer.WriteValueSafe(wasEmpty ? ReloadFlagWasEmpty : (byte)0);
                 Send(messaging, manager, ReloadMessage, writer);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Reload publish failed: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.publish.reload", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] Reload publish for weapon {weaponNetworkObjectId} failed: {e.Message}; " +
+                        "other players do not play this reload; check the lobby connection.");
             }
             finally
             {
@@ -405,30 +472,48 @@ namespace Y4NGZUpgrades.Weapons
                 reader.ReadValueSafe(out byte starting);
                 reader.ReadValueSafe(out int magazineAfter);
                 reader.ReadValueSafe(out float durationScale);
+                reader.ReadValueSafe(out byte roundsDrawn);
+                reader.ReadValueSafe(out byte flags);
                 durationScale = LguFirearmMath.SanitizeDurationScale(durationScale);
+                // Unknown bits are dropped, here and so in the relay below.
+                flags &= ReloadKnownFlags;
 
                 NetworkManager manager = NetworkManager.Singleton;
                 if (ServerRejectsSender(manager, senderClientId, weaponNetworkObjectId, "reload"))
                     return;
 
+                Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (manager != null && manager.IsServer && senderClientId != manager.LocalClientId)
                 {
+                    // A weapon that cannot reload (#675) has no reload to replay: a client's
+                    // message naming one is stale or forged, so the host neither applies nor
+                    // relays it.
+                    if (weapon != null && weapon.Config != null
+                        && !WeaponReloadGate.HostAcceptsReloadMessage(weapon.Config.CanReload))
+                        return;
+
                     Relay(manager, ReloadMessage, ReloadPayloadBytes, writer =>
                     {
                         writer.WriteValueSafe(weaponNetworkObjectId);
                         writer.WriteValueSafe(starting);
                         writer.WriteValueSafe(magazineAfter);
                         writer.WriteValueSafe(durationScale);
+                        writer.WriteValueSafe(roundsDrawn);
+                        writer.WriteValueSafe(flags);
                     }, excludeClientId: senderClientId);
                 }
 
-                Y4NGZWeaponBase weapon = Resolve(weaponNetworkObjectId);
                 if (weapon != null)
-                    weapon.OnRemoteReload(starting != 0, magazineAfter, durationScale);
+                    weapon.OnRemoteReload(
+                        starting != 0, magazineAfter, durationScale, roundsDrawn, (flags & ReloadFlagWasEmpty) != 0);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZNative] Malformed reload message from {senderClientId}: {e.Message}");
+                if (LogGate.Every("BetterArmory.WeaponNet.receive.reload", 30))
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZNative] Reload message from client {senderClientId} failed: {e.Message}; " +
+                        "this machine does not play that reload; check that every player runs the same " +
+                        "Better Armory version.");
             }
         }
 
@@ -470,7 +555,10 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 catch (Exception e)
                 {
-                    Plugin.Log?.LogWarning($"[Y4NGZNative] Relay to {clientId} failed: {e.Message}");
+                    if (LogGate.Every("BetterArmory.WeaponNet.relay:" + message, 30))
+                        Plugin.Log?.LogWarning(
+                            $"[Y4NGZNative] Relaying {message} to client {clientId} failed: {e.Message}; " +
+                            "that client misses this weapon event; check the lobby connection.");
                 }
                 finally
                 {
@@ -482,31 +570,13 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Find the live weapon a message refers to. Returns null when the object is not
         /// spawned on this client, which is normal and not an error — an item can be despawned
         /// between a shot being sent and the message arriving.</summary>
-        private static Y4NGZWeaponBase Resolve(ulong weaponNetworkObjectId)
-        {
-            NetworkManager manager = NetworkManager.Singleton;
-            if (manager == null || manager.SpawnManager == null)
-                return null;
-
-            if (!manager.SpawnManager.SpawnedObjects.TryGetValue(weaponNetworkObjectId, out NetworkObject networkObject))
-                return null;
-
-            return networkObject != null ? networkObject.GetComponent<Y4NGZWeaponBase>() : null;
-        }
+        private static Y4NGZWeaponBase Resolve(ulong weaponNetworkObjectId) =>
+            WeaponMessageChannel.ResolveSpawned<Y4NGZWeaponBase>(weaponNetworkObjectId);
 
         /// <summary>Same lookup for the cloned (vanilla <c>ShotgunItem</c>) generation, which carries
         /// a <see cref="Y4NGZWeaponItem"/> companion instead of a <see cref="Y4NGZWeaponBase"/>.</summary>
-        private static Y4NGZWeaponItem ResolveLegacy(ulong weaponNetworkObjectId)
-        {
-            NetworkManager manager = NetworkManager.Singleton;
-            if (manager == null || manager.SpawnManager == null)
-                return null;
-
-            if (!manager.SpawnManager.SpawnedObjects.TryGetValue(weaponNetworkObjectId, out NetworkObject networkObject))
-                return null;
-
-            return networkObject != null ? networkObject.GetComponent<Y4NGZWeaponItem>() : null;
-        }
+        private static Y4NGZWeaponItem ResolveLegacy(ulong weaponNetworkObjectId) =>
+            WeaponMessageChannel.ResolveSpawned<Y4NGZWeaponItem>(weaponNetworkObjectId);
 
         /// <summary>
         /// Per-shot spread seed. Derived from the weapon and shot id rather than transmitted, so the

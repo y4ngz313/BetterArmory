@@ -4,23 +4,12 @@ using UnityEngine;
 namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
-    /// Persistent ammo families (spec §2). Shared across weapons: a magazine on the weapon
-    /// (loaded count) plus a per-player reserve (P2) both key off this. For the P1 slice only
-    /// <see cref="ShotgunShells"/> is exercised; the rest are declared so configs and the reserve
-    /// model are stable when the remaining five weapons land (P3).
-    /// </summary>
-    /// <summary>
-    /// The five ammo families (#148). Lawson, 2026-08-04: <i>"real firearms should all use small
-    /// calliber rounds, or large calliber rounds, or shotgun shells, additionally the flamethrower
-    /// will have its own fuel type, and the grenade launcher will use grenades as ammo."</i>
+    /// Ammunition families, shared across weapons: a magazine on the weapon (loaded count) and a
+    /// per-player reserve both key off this.
     ///
-    /// <b>Five, and adding a sixth needs a verdict.</b> This was seven families for five slots until
-    /// the consolidation: <c>PistolRounds</c> was the revolver's and <c>SmallCaliberRounds</c> was
-    /// the M1911's (#92), kept alive after that weapon was scrapped so persisted reserves stayed
-    /// valid, then adopted by the X18 — two families for weapons that belong on one tier.
-    /// <c>Bolts</c> went with the crossbow, removed in #150. Both are gone from the enum but NOT
-    /// from <see cref="AmmoReserveData"/>, which still reads their JSON so existing saves migrate
-    /// rather than silently losing a balance.
+    /// <c>PistolRounds</c>, folded into <see cref="SmallCaliberRounds"/>, and <c>Bolts</c> are gone
+    /// from the enum but NOT from <see cref="AmmoReserveData"/>, which still reads their JSON so
+    /// existing saves migrate rather than silently losing a balance.
     ///
     /// <b>Nothing persists or transmits these by ordinal</b>, so members may be reordered or
     /// removed. <see cref="AmmoReserveData"/> stores one named field per family and the config keys
@@ -39,17 +28,37 @@ namespace Y4NGZUpgrades.Weapons
         SmallCaliberRounds,
 
         /// <summary>
-        /// The MX16A4 and Kar98K family. The enum and legacy config section retain their
-        /// Heavy Caliber Rounds identity; player-facing labels use Rifle Rounds (#493).
+        /// The MX16A4 and Kar98K family. The enum keeps its Heavy Caliber Rounds identity; the
+        /// config section and player-facing labels use Rifle Rounds (#493, #820).
         /// </summary>
         HeavyCaliberRounds,
+
+        /// <summary>
+        /// The RPG-7's rockets: the launcher has its own ammunition rather than borrowing the hand
+        /// grenade's <see cref="Grenades"/>. Appended, not inserted — nothing persists the ordinal,
+        /// but appending keeps every existing member's value anyway.
+        /// </summary>
+        Rockets,
+
+        /// <summary>
+        /// No ammunition at all (#531): the chainsaw runs on a rev meter that its own driver owns,
+        /// with no pickup, no shop entry and no reserve. Never add it to <c>AmmoPickupCatalog</c> or
+        /// <c>ArmoryAmmoReserveApi.Families</c>; <see cref="AmmoReserveData"/> stores no field for
+        /// it, so a read is 0 and a write is dropped. Appended for the same reason as
+        /// <see cref="Rockets"/>.
+        /// </summary>
+        None,
+
+        /// <summary>
+        /// The molotov's throwable reserve (#543): no weapon fires it; the reserve-throw key throws
+        /// one bottle per press. Appended after <see cref="None"/> for the same reason as
+        /// <see cref="Rockets"/>; <see cref="AmmoReserveData"/> stores it in its own named field.
+        /// </summary>
+        Molotovs,
     }
 
     /// <summary>
-    /// How a weapon delivers a shot. P1 Heavy Shotgun is <see cref="HitscanPellets"/> and, because
-    /// it clones the vanilla <c>ShotgunItem</c>, actually fires through LC's proven hitscan path —
-    /// the other modes are placeholders that non-shotgun weapons (P3) will implement on their own
-    /// hosts (flamethrower stream, grenade arc). Kept here so a weapon is fully described by config.
+    /// How a weapon delivers a shot. Kept here so a weapon is fully described by config.
     /// </summary>
     internal enum WeaponFireMode
     {
@@ -57,7 +66,54 @@ namespace Y4NGZUpgrades.Weapons
         HitscanSingle,
         FullAutoHitscan,
         ContinuousStream,
-        LobbedProjectile,
+
+        /// <summary>
+        /// A native-weapon, server-authoritative rocket. <c>Y4NGZWeaponBase.ApplyShot</c>
+        /// keeps the shared shot presentation (arms, body, prop, audio, noise, muzzle flash) and
+        /// then skips <c>Y4NGZWeaponBallistics</c> and the impact effects entirely: the server
+        /// validates the launch and simulates the real <c>RocketProjectile</c>, broadcasting Launch
+        /// and Detonate through <c>RocketNet</c>, while a client owner shows a predicted copy that
+        /// Launch rebases. Damage is the vanilla landmine blast plus a direct hit, tuned by
+        /// <see cref="RocketTuning"/>. The value is pinned to 5 so this and every later member keep
+        /// the numbers other assemblies compiled against.
+        /// </summary>
+        RocketProjectile = 5,
+
+        /// <summary>
+        /// Never fires a shot (#531): a held contact weapon, the chainsaw. LMB does nothing, so the
+        /// base's shot path, ballistics and reload-from-reserve are never reached; the server
+        /// resolves contact damage on its own tick from <see cref="ChainsawTuning"/>, the flame
+        /// thrower's precedent. Appended, so every existing member keeps its value.
+        /// </summary>
+        Melee,
+
+        /// <summary>
+        /// Resolved by the weapon's registered owner-shot handler (#543, #595): an external
+        /// weapon's <c>ExternalWeapon.OwnerShot</c>. Each accepted shot plays the shared shot
+        /// (sound, first- and third-person fire, owner recoil) and nothing else: no ballistics,
+        /// muzzle flash, camera shake, impacts or damage. Appended, so every existing member keeps
+        /// its value.
+        /// </summary>
+        ExternalShot,
+
+        /// <summary>
+        /// A one-shot melee swing (#675), the Fire Axe, the Crowbar and the Machete. Each press
+        /// asks the server for a swing; <c>MeleeSwingDriver</c> owns the cadence, the swing
+        /// presentation and one host-side hit
+        /// sweep at the clip's contact frame, tuned by <see cref="MeleeSwingProfile"/>. Never reaches
+        /// the shot path, ballistics, the magazine or a reload. Distinct from <see cref="Melee"/>,
+        /// the chainsaw's held contact. Appended, so every existing member keeps its value.
+        /// </summary>
+        MeleeSwing,
+
+        /// <summary>
+        /// A held spray (#675), the Extinguisher. Holding the use button asks the server to spray;
+        /// <c>ExtinguisherStreamDriver</c> drains the finite charge (the magazine, in charge units),
+        /// sweeps the flamethrower's cone on the host, and slows and douses what it covers, tuned by
+        /// <see cref="ExtinguisherTuning"/>. Never reaches the shot path, ballistics or a reload.
+        /// Appended, so every existing member keeps its value.
+        /// </summary>
+        ExtinguisherStream,
     }
 
     /// <summary>
@@ -107,13 +163,116 @@ namespace Y4NGZUpgrades.Weapons
         /// action inserts one round (shotgun-style repeat-to-fill).</summary>
         public bool ReloadFillsMagazine;
 
+        /// <summary>When true a reload returns the unspent magazine to the reserve and then loads a
+        /// full magazine from it (#680 D11, the Revolver's dump-all); implies a full draw, so
+        /// <see cref="ReloadFillsMagazine"/> is not consulted. A full magazine still refuses the
+        /// reload, and an empty reserve still answers with the dry click and keeps the loaded
+        /// rounds. See <see cref="RocketRules.ResolveReloadPlan"/>.</summary>
+        public bool ReloadEjectsUnspent;
+
+        /// <summary>
+        /// What a trigger pull on an EMPTY magazine does (#531). True (the default, every weapon
+        /// before the RPG-7) starts a reload from the trigger, with only the dry click when the
+        /// reserve is empty too. False means the pull plays only the dry click; a reload comes only
+        /// from the reload key (R). A launcher that is empty after every shot would otherwise turn
+        /// each follow-up pull into a three-second reload the player never asked for.
+        /// </summary>
+        public bool EmptyTriggerStartsReload = true;
+
+        /// <summary>
+        /// False means no route may refill the magazine (#675): the reload key, the interact reload,
+        /// an empty trigger, the base's reload and commit, the host's reload and state messages and a
+        /// remote replay all refuse it, each through its <c>WeaponReloadGate</c> decision, which every
+        /// reload route honours. The Extinguisher's magazine is a finite charge. True (the default)
+        /// keeps every other weapon's reload.
+        /// </summary>
+        public bool CanReload = true;
+
+        /// <summary>
+        /// Pick each shot's fire clip at random from the weapon's authored set rather than cycling
+        /// it (#531). False (the default) keeps the cycle every weapon before the RPG-7 uses, which
+        /// never repeats a sample back to back in a burst; a one-round launcher has no burst, so a
+        /// random pick keeps successive rockets from sounding in a fixed order.
+        /// </summary>
+        public bool RandomizeFireClips;
+
+        /// <summary>
+        /// True when the weapon cannot exist without its world bundle — the model AND the
+        /// projectile prefab — so a missing bundle hides it from the shop and the interiors instead
+        /// of falling back to the placeholder box (#531). The item and its network prefab still
+        /// register either way, because prefab lists must match across peers. False (the default)
+        /// keeps every hitscan weapon's placeholder fallback, which still fires correctly.
+        /// </summary>
+        public bool RequiresWorldBundle;
+
+        /// <summary>
+        /// Rocket flight and blast tuning (#531). Null for every weapon except one whose
+        /// <see cref="FireMode"/> is <see cref="WeaponFireMode.RocketProjectile"/>; its presence is
+        /// also what binds the rocket keys in that weapon's config section.
+        /// </summary>
+        public RocketTuning Rocket;
+
+        /// <summary>
+        /// Chainsaw rev, pull and contact tuning (#531). Null for every weapon except one whose
+        /// <see cref="FireMode"/> is <see cref="WeaponFireMode.Melee"/>; its presence is also what
+        /// binds the chainsaw keys in that weapon's config section.
+        /// </summary>
+        public ChainsawTuning Chainsaw;
+
+        /// <summary>
+        /// Melee swing timing and hit tuning (#675). Null for every weapon except one whose
+        /// <see cref="FireMode"/> is <see cref="WeaponFireMode.MeleeSwing"/>; its presence is also
+        /// what binds the swing keys in that weapon's config section.
+        /// </summary>
+        public MeleeSwingProfile MeleeSwing;
+
+        /// <summary>
+        /// Extinguisher charge, cone and slow tuning (#675). Null for every weapon except one whose
+        /// <see cref="FireMode"/> is <see cref="WeaponFireMode.ExtinguisherStream"/>; its presence is
+        /// also what binds the extinguisher keys in that weapon's config section.
+        /// </summary>
+        public ExtinguisherTuning Extinguisher;
+
+        /// <summary>
+        /// No magazine, safety or reload (#595): the trigger fires whenever the cadence allows.
+        /// <see cref="MagazineSize"/> stays 1 as plumbing (save/load, the HUD and the state
+        /// message assume a positive size) and the magazine never decrements; Q, E and R do
+        /// nothing; the authored control tips are never rewritten; the Item does not sync
+        /// left/right interactions; and no <c>Magazine Size</c> or <c>Fire Cadence Multiplier</c>
+        /// key is bound. Every Better Armory weapon leaves it false.
+        /// </summary>
+        public bool TriggerOnly;
+
+        /// <summary>The ammo counter stays hidden while this weapon is held (#595). False (the
+        /// default) shows it.</summary>
+        public bool HidesMagazineHud;
+
+        /// <summary>Authored control-tip lines (#595), copied onto the Item and resolved with the
+        /// live keys on each equip: a line names an action as <c>{ActivateItem}</c> (see
+        /// <c>KeyLabels</c>). Null (the default) takes Better Armory's lines for the fire mode.</summary>
+        public string[] ToolTips;
+
+        /// <summary>The scan-node line under the weapon's name (#595). Null (the default) computes
+        /// it from the magazine and the hold.</summary>
+        public string ScanDescription;
+
         // --- Recoil (owner-local camera kick applied on fire; see WeaponRecoil). ---
-        /// <summary>Upward pitch kick per shot, degrees.</summary>
+        /// <summary>Upward pitch kick per shot, degrees. Reaches the camera over
+        /// <see cref="WeaponRecoilSpring.RampSeconds"/> (#680) and blooms the cone at its authored
+        /// size, whatever the feel multipliers say.</summary>
         public float RecoilPitchDegrees = 3.2f;
         /// <summary>Random horizontal yaw kick per shot, degrees (±).</summary>
         public float RecoilYawDegrees = 0.9f;
-        /// <summary>How fast the kick recenters, higher = snappier recovery.</summary>
+        /// <summary>How fast the MUZZLE settles after a shot, higher = snappier. Decays both the
+        /// recoil bloom (<see cref="RecoilBloomScale"/>) and the shot bloom
+        /// (<see cref="ShotBloomPerShotDegrees"/>), so the reticle settles when the gun does. Not the
+        /// camera's spring-back since #680: that is <see cref="RecoilCameraRecoverySpeed"/>.</summary>
         public float RecoilRecoverySpeed = 8f;
+        /// <summary>How fast the CAMERA springs back after each kick, higher = snappier (#680).
+        /// Camera feel only, nothing in the accuracy model reads it: split from
+        /// <see cref="RecoilRecoverySpeed"/> so the view can settle visibly slower than the muzzle
+        /// without the cone staying open any longer.</summary>
+        public float RecoilCameraRecoverySpeed = 4f;
         /// <summary>Fraction of each PITCH kick that is permanent muzzle climb — recovery gives
         /// back the rest. 0 = the view springs fully back to where it was (pre-2026-07-30 feel);
         /// 1 = nothing recovers and the player pulls down every degree. Yaw is always pure
@@ -161,10 +320,22 @@ namespace Y4NGZUpgrades.Weapons
         /// creatures", which is a legitimate authored choice, not a bug.
         ///
         /// On a multi-pellet weapon this is PER PELLET (#286): every connecting pellet applies its
-        /// own force at its own distance, so a point-blank Heavy Shotgun landing all ten pellets
-        /// delivers 10 force and comfortably overkills a 5 HP Bracken.</summary>
+        /// own force at its own distance, unless <see cref="EnemyShotForceCapNear"/> caps the shot.
+        /// Ignored when <see cref="EnemyForce"/> is set.</summary>
         public int EnemyDamageClose = 1;
         public int EnemyDamageFar = 1;
+
+        /// <summary>Flat enemy force per hit, in shovel blows (a shovel hit is 1). When set it replaces
+        /// the <see cref="EnemyDamageClose"/>/<see cref="EnemyDamageFar"/> curve and runs through the
+        /// host's per-creature carry, so 0.5 is one damage every second hit on the same creature, and
+        /// a hit that deals none still alerts it. Only the X18 sets it (#675).</summary>
+        public float? EnemyForce;
+
+        /// <summary>Per-shot enemy force cap by vanilla ShotgunItem distance band (#675): the nearest
+        /// pellet hit under 3.7 m, from 3.7 m to 6 m, and 6 m and beyond. 0 means uncapped; when above 0
+        /// the pellet forces one shot lands on one creature are summed and capped by the band of the
+        /// nearest pellet. Only the Heavy Shotgun sets them.</summary>
+        public int EnemyShotForceCapNear, EnemyShotForceCapMid, EnemyShotForceCapFar;
 
         /// <summary>Friendly-fire damage in player HP at point blank, falling off linearly to
         /// <see cref="PlayerDamageFar"/> at <see cref="MaxRangeMeters"/>. Players have 100 HP, so
@@ -228,9 +399,12 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Ceiling on accumulated shot bloom. Zero disables shot bloom entirely.</summary>
         public float ShotBloomMaxDegrees;
 
-        /// <summary>How much of the live recoil residual (the spring the driver still owes back)
-        /// counts as cone. Recoil NEVER offsets the reticle — the driver writes real look state, so
-        /// bullets already go to screen centre and an offset reticle would be a lie. It only blooms.</summary>
+        /// <summary>How much of the live recoil bloom (the driver's pending kick: the authored spring
+        /// kick, decaying at <see cref="RecoilRecoverySpeed"/>) counts as cone. Recoil NEVER offsets
+        /// the reticle — the driver writes real look state, so bullets already go to screen centre
+        /// and an offset reticle would be a lie. It only blooms. Scales the AUTHORED kick, so a
+        /// weapon whose <see cref="RecoilPitchDegrees"/> is raised for feel lowers this to keep its
+        /// bloom (#680).</summary>
         public float RecoilBloomScale = 0.35f;
 
         /// <summary>
@@ -243,8 +417,14 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         public bool SpreadIsCosmetic;
 
-        /// <summary>Scrap/credit worth of the item when it spawns as loot (distribution, P6).</summary>
+        /// <summary>Item value in credits: the default of the weapon's <c>Scrap Value</c> key and, after
+        /// config applies, what the item rolls when it spawns as loot (distribution, P6). Not the
+        /// terminal price; that is <see cref="ShopPrice"/>.</summary>
         public int CreditsWorth = 90;
+
+        /// <summary>Default of the weapon's <c>Shop Price</c> key: its terminal price in credits, before
+        /// the shop multiplier.</summary>
+        public int ShopPrice = 90;
 
         /// <summary>
         /// Body text of this weapon's terminal store INFO node (#269), used only when the weapon is
@@ -252,6 +432,8 @@ namespace Y4NGZUpgrades.Weapons
         /// actually decides on, in the register the vanilla store uses. Deliberately does NOT quote
         /// damage or magazine figures that the config can change underneath it — a store blurb that
         /// contradicts a retuned weapon is worse than one that stays general.
+        /// A key is named as <c>{ChainsawRev}</c>, shown with the player's binding when the page is
+        /// displayed (<c>KeyLabels</c>).
         /// </summary>
         public string ShopDescription = string.Empty;
 
@@ -293,6 +475,12 @@ namespace Y4NGZUpgrades.Weapons
         public bool TwoHanded;
         public bool TwoHandedAnimation;
 
+        /// <summary>The utility slot is for tools; weapons never go there.</summary>
+        public bool DisallowUtilitySlot = true;
+
+        /// <summary>Default for the interior-loot toggle when its config key is missing.</summary>
+        public bool SpawnsInInteriorsDefault = false;
+
         /// <summary>Feeds <c>Item.isDefensiveWeapon</c>, which is what raises the player's threat
         /// level to nearby enemies (<c>PlayerControllerB.IVisibleThreat.GetThreatLevel</c> adds 2).
         /// Nothing about the crosshair depends on it.</summary>
@@ -304,19 +492,25 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Preserve an existing item's presentation contract while moving its behavior onto the
         /// native base. Defaults describe the from-scratch native generation; migrated weapons
-        /// override only the values their former <c>Item</c> asset supplied.
+        /// retain their former <c>Item</c> asset's values except for model-derived placement.
         /// </summary>
         public bool CanBeGrabbedBeforeGameStart = true;
-        public bool ConductiveMetal = true;
         public bool IsScrap;
         public string GrabAnimation = string.Empty;
         public float GrabAnimationTime = 0.3f;
+        // Vanilla furniture puts the root at surface + verticalOffset; floor drops add 0.04 m.
+        // verticalOffset covers the mounted model's measured depth below the root in its resting pose (#660).
         public float VerticalOffset = 0.06f;
         public int FloorYOffset;
         public Vector3 RestingRotation = Vector3.zero;
         public Vector3 HeldRotationOffset = Vector3.zero;
         public Vector3 HeldPositionOffset = Vector3.zero;
         public bool MeshOffset;
+
+        /// <summary>Extra pickup volume in item-root metres, after the visual mount. Each signed
+        /// component extends only that side of the collider; zero preserves the usual 1 cm
+        /// padding on every side. This never changes measured visual bounds or the rest pose.</summary>
+        public Vector3 PickupColliderExtension = Vector3.zero;
 
         /// <summary>Hydrate non-serializable presentation references (a missing icon, the throw
         /// and clink Foley) from the vanilla shotgun once that asset is available. Grab, pocket and
@@ -350,9 +544,8 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Seconds after the last per-round beat before <c>ReloadStageEndClip</c> plays, inside
-        /// <see cref="ReloadEndSeconds"/>. Zero (the default, and every weapon but the Heavy
-        /// Shotgun) plays the closing cue on the last round's beat, which is where a bolt closes or
-        /// a cylinder swings shut. A pump shotgun's closing action is not on that beat: the
+        /// <see cref="ReloadEndSeconds"/>. Zero plays the closing cue on the last round's beat.
+        /// A pump shotgun's closing action is not on that beat: the
         /// authored end segment first returns the support hand from the tube to the fore-end and
         /// only then racks, so the rack cue owes the animation that travel. Clamped to the end
         /// phase at runtime; it never lengthens the reload.
@@ -367,6 +560,30 @@ namespace Y4NGZUpgrades.Weapons
         /// the start phase at runtime; it never lengthens the reload.
         /// </summary>
         public float ReloadStartCueDelaySeconds;
+
+        /// <summary>Signed audio-only offset from each staged round's beat. Scales with the reload;
+        /// negative values start the sample early without moving the round commit or reload end.</summary>
+        public float ReloadLoopCueOffsetSeconds;
+
+        /// <summary>Absolute authored cue time for the Revolver's full six-round reload spin.
+        /// Zero disables it; partial reloads never play it. Scales with the other reload cues.</summary>
+        public float ReloadSpinCueSeconds;
+
+        /// <summary>Absolute authored cue time for the Revolver's ejector-rod push (#680), between
+        /// the opening cue and the first round. Zero disables it. Plays only when the cylinder was
+        /// empty at the start (every dump-all reload) and only when it still precedes the first
+        /// round's cue. Scales with the other reload cues.</summary>
+        public float ReloadEjectCueSeconds;
+
+        /// <summary>
+        /// Per-shot tracking of the mechanical cues layered over each shot (#680 D15), index-aligned
+        /// with <c>Y4NGZWeaponBase.FireMechanicalClips</c>: for each slot, the seconds after its own
+        /// shot before a refire may start fading that slot's still-playing voice. A refire also
+        /// cancels every earlier cue not yet due. Null (the default) keeps the untracked one-shots
+        /// every weapon but the Kar98K plays, which simply overlap the next shot's. Cosmetic, on
+        /// every peer; never part of the fire gate.
+        /// </summary>
+        public float[] FireMechanicalRefireHoldSeconds;
 
         /// <summary>
         /// The per-round loop of a staged reload is a sequence of INDEPENDENT insertions — a tube
@@ -387,11 +604,33 @@ namespace Y4NGZUpgrades.Weapons
         public string MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01;
         public float MuzzleFlashScale = 1f;
 
+        /// <summary>Size of the vanilla shotgun's flame flare and muzzle light played on top of the
+        /// RVFX flash on every shot (#680). 1.0 = the vanilla shotgun's own flare size; 0 (the
+        /// default) plays no overlay for this weapon.</summary>
+        public float VanillaFlareScale;
+
         /// <summary>Noise range and loudness broadcast to enemies on each shot. Vanilla's shotgun
         /// uses noise id 1840 through <c>RoundManager.PlayRandomClip</c>; a native weapon calls
         /// <c>PlayAudibleNoise</c> itself so cadence and range are config-driven.</summary>
         public float ShotNoiseRange = 26f;
         public float ShotNoiseLoudness = 0.85f;
+
+        /// <summary>The native grab volume, shared by prefab creation and live remounts.</summary>
+        internal Bounds ResolvePickupColliderBounds(Bounds mounted)
+        {
+            Vector3 center = mounted.center;
+            Vector3 size = mounted.size;
+            Vector3 extension = PickupColliderExtension;
+            return new Bounds(
+                new Vector3(
+                    center.x + extension.x * 0.5f,
+                    center.y + extension.y * 0.5f,
+                    center.z + extension.z * 0.5f),
+                new Vector3(
+                    size.x + 0.02f + Mathf.Abs(extension.x),
+                    size.y + 0.02f + Mathf.Abs(extension.y),
+                    size.z + 0.02f + Mathf.Abs(extension.z)));
+        }
 
         /// <summary>Effective seconds between shots, preferring <see cref="RoundsPerMinute"/>.</summary>
         internal float ResolveFireInterval()
@@ -432,6 +671,165 @@ namespace Y4NGZUpgrades.Weapons
     }
 
     /// <summary>
+    /// Flight and blast numbers for a <see cref="WeaponFireMode.RocketProjectile"/> weapon (#531).
+    /// The host simulates the rocket and resolves the blast, so the host's values decide impact and
+    /// damage; a client's copy only shapes its own replay. The visual scale, effect scale and audible
+    /// range are each peer's own values; in a lobby the blast noise range and loudness hold the host's.
+    /// Every field binds a key in the owning weapon's config section (see <c>ArmoryContentConfig</c>);
+    /// the defaults below are those keys' defaults.
+    /// Y4NGZ, NOT YET DETERMINED — first live pass on the RPG-7.
+    /// </summary>
+    internal sealed class RocketTuning
+    {
+        /// <summary>Launch speed along the muzzle's forward axis, metres per second.</summary>
+        public float SpeedMetersPerSecond = 40f;
+
+        /// <summary>Downward acceleration on the rocket, metres per second squared. Far below
+        /// Earth's 9.81 on purpose: a sustainer motor holds the line, and a slight drop is what
+        /// keeps a long shot readable.</summary>
+        public float GravityMetersPerSecondSquared = 2f;
+
+        /// <summary>Seconds before a rocket that has hit nothing detonates in the air.</summary>
+        public float MaxFlightSeconds = 6f;
+
+        /// <summary>Players inside this radius of the blast are killed outright, metres. Passed to
+        /// vanilla <c>Landmine.SpawnExplosion</c> as its kill range.</summary>
+        public float KillRangeMeters = 4f;
+
+        /// <summary>Players inside this radius but outside <see cref="KillRangeMeters"/> take
+        /// <see cref="PlayerDamage"/>, metres. Vanilla <c>Landmine.SpawnExplosion</c> resolves
+        /// enemies on its own fixed 4.5 m radius and force 6 regardless of this value.</summary>
+        public float DamageRangeMeters = 6f;
+
+        /// <summary>Player HP taken inside <see cref="DamageRangeMeters"/> and outside the kill
+        /// range, against a 100-HP player.</summary>
+        public int PlayerDamage = 50;
+
+        /// <summary>Extra vanilla enemy force (<c>IHittable.Hit</c> units, see
+        /// <see cref="WeaponConfig.EnemyDamageClose"/>) applied to the creature the rocket strikes
+        /// directly, on top of the blast.</summary>
+        public int DirectHitEnemyDamage = 8;
+
+        /// <summary>Whether the blast can hurt the player who fired it.</summary>
+        public bool SelfDamage = true;
+
+        /// <summary>Flying rocket visual size multiplier; each peer uses its own value.</summary>
+        public float VisualScale = 1.5f;
+
+        /// <summary>Vanilla explosion VFX instance scale; changes only the look, never the damage
+        /// radius. Each peer uses its own value.</summary>
+        public float ExplosionEffectScale = 1.8f;
+
+        /// <summary>Distance in metres over which the blast clip can be heard; each peer uses its
+        /// own value.</summary>
+        public float BlastAudibleRangeMeters = 150f;
+
+        /// <summary>Blast radius in metres for <c>RoundManager.PlayAudibleNoise</c>; launch noise
+        /// uses <see cref="WeaponConfig.ShotNoiseRange"/>. In a lobby every peer emits the host's
+        /// value; enemies usually respond on the host.</summary>
+        public float BlastNoiseRangeMeters = 70f;
+
+        /// <summary>Blast loudness for <c>RoundManager.PlayAudibleNoise</c>, from 0 to 1. In a lobby
+        /// every peer emits the host's value; enemies usually respond on the host.</summary>
+        public float BlastNoiseLoudness = 1f;
+    }
+
+    /// <summary>
+    /// Rev meter, starter-cord pull and contact numbers for a <see cref="WeaponFireMode.Melee"/>
+    /// weapon (#531). The server owns the meter and resolves every contact, so the host's values
+    /// decide stalls, pull outcomes and damage; a client's copy only shapes its own prediction
+    /// between snapshots. Every field binds a key in the owning weapon's config section (see
+    /// <c>ArmoryContentConfig</c>); the defaults below are those keys' defaults. Primitives only:
+    /// <c>verification/ArmoryShopNameChecks</c> compiles this file without Unity. Y4NGZ, NOT YET
+    /// DETERMINED — first live pass on the chainsaw.
+    /// </summary>
+    internal sealed class ChainsawTuning
+    {
+        /// <summary>Seconds of revving a full meter holds. The meter drains only while revving and
+        /// fills to this when the saw starts.</summary>
+        public float RevBudgetSeconds = 8f;
+
+        /// <summary>Seconds one starter-cord pull takes from R to its end. The pull animation is
+        /// played at the speed that fits it into this.</summary>
+        public float PullDurationSeconds = 1.4f;
+
+        /// <summary>Pulls that must catch, one after another, to start a stalled or fresh saw; it
+        /// revs only once the last has landed. A running saw keeps its start and meter through a
+        /// pocket, a drop or the holder's death; a half-done count is kept while pocketed and lost
+        /// on a drop or death. A round boundary, ship leave, despawn or disconnect loses both.</summary>
+        public int PullsToStart = 4;
+
+        /// <summary>Seconds between contact-damage ticks while revving.</summary>
+        public float DamageTickInterval = 0.75f; // #675 D3: five cuts over ~3.75 s of contact.
+
+        /// <summary>Vanilla enemy force (<c>IHittable.Hit</c> units, see
+        /// <see cref="WeaponConfig.EnemyDamageClose"/>) dealt to each creature in contact, per
+        /// tick.</summary>
+        public int EnemyDamagePerTick = 1;
+
+        /// <summary>Player HP taken from each other player in contact, per tick, against a 100-HP
+        /// player. The holder is never hit.</summary>
+        public int PlayerDamagePerTick = 10;
+
+        /// <summary>Metres past the visible bar tip, not view depth (#765).</summary>
+        // Matches ChainsawRules.DefaultTipPadMetres; literal for standalone catalog checks.
+        public float TipPadMetres = 0.05f;
+
+        /// <summary>Radius around the visible-bar cut capsule, metres (#765).</summary>
+        // Matches ChainsawRules.DefaultBarCutRadiusMetres; literal for standalone catalog checks.
+        public float BarCutRadiusMetres = 0.15f;
+
+        /// <summary>Chance from 0 to 1 that a pull fails and does not count toward
+        /// <see cref="PullsToStart"/>, rolled by the server when the pull starts. 0 means every
+        /// pull catches.</summary>
+        public float PullFailChance = 0f;
+    }
+
+    /// <summary>
+    /// Charge, cone and slow numbers for a <see cref="WeaponFireMode.ExtinguisherStream"/> weapon
+    /// (#675). The host drains the charge, sweeps the cone and owns every slow and blind, so the
+    /// host's values decide the first four and the two blind keys; a client's copy only shapes its own
+    /// presentation, and the two spray keys are presentation only. Each field is a key in the
+    /// owning weapon's config section (see <c>ArmoryContentConfig</c>); the defaults below are
+    /// Lawson's and those keys' defaults, and <c>ExtinguisherRules</c> clamps each where it is used.
+    /// Primitives only, and no reference to the rules: the verification projects compile this file
+    /// without Unity or <c>ExtinguisherRules.cs</c>.
+    /// </summary>
+    internal sealed class ExtinguisherTuning
+    {
+        /// <summary>Seconds a full charge sprays before it is empty. Nothing refills it.</summary>
+        public float ChargeSeconds = 12f;
+
+        /// <summary>Cone length, metres. The cone keeps the flamethrower's angle, so its end radius
+        /// grows with this.</summary>
+        public float RangeMetres = 8f;
+
+        /// <summary>Fraction of a sprayed enemy's own current speed it keeps while slowed; 0.5
+        /// halves it. Players are never slowed.</summary>
+        public float SlowMultiplier = 0.5f;
+
+        /// <summary>Seconds the slow lasts after the latest spray hit; each hit extends it.</summary>
+        public float SlowSeconds = 3f;
+
+        /// <summary>Thickness of the spray cloud on this player's screen (0.25 to 3): multiplies its
+        /// particle rate and count. Presentation only; never sent to anyone.</summary>
+        public float SprayDensity = 1f;
+
+        /// <summary>0 = the cloud follows the camera aim, 1 = the nozzle model. Presentation only;
+        /// the hit cone always follows the aim.</summary>
+        public float SprayFollowsNozzle = 0.25f;
+
+        /// <summary>A teammate caught in the spray is blinded like vanilla steam: helmet
+        /// condensation, the VISIBILITY LOW warning and a cloud in front of their camera. Decided by
+        /// the host.</summary>
+        public bool BlindEnabled = true;
+
+        /// <summary>Seconds the blind holds after the latest spray hit, before it fades. Decided by
+        /// the host.</summary>
+        public float BlindSeconds = 1f;
+    }
+
+    /// <summary>
     /// Registry of weapon configs. P1 ships only the Heavy Shotgun; the remaining five (spec §2)
     /// are added here as they come online in P3.
     /// </summary>
@@ -468,45 +866,42 @@ namespace Y4NGZUpgrades.Weapons
             // out of the shipped bundle). A one-shell reload therefore times identically to the
             // behavior this replaces; only the second and later shells are new, at 0.866667 s each.
             //
-            // The SPLIT IS MEASURED (2026-09-05), from the accepted bake's own curves
-            // (Y4NGZ_IKT_HeavyShotgun_Reload_Prop.anim `slug` / `pump`, 30 fps), and the bundle is
-            // now sliced and re-composed on the same frames (Y4NGZHeavyShotgunAnimationBundleBuilder,
-            // ReloadN = start + N x loop + end):
-            //   shell cycle  = frames 14-40 = 26 frames = 0.866667 s   -> ReloadPerRoundSeconds
-            //   shell home   = frame 24 = 0.800 s; the slug-in clip's transient sits 0.15 s into
-            //                  the file, so the cue (and the commit it announces, #356) fires at
-            //                  0.650 s                                   -> ReloadStartSeconds
-            //   end          = 3.166667 - 0.650 - 0.866667                -> ReloadEndSeconds
-            //   rack         = pump rearward frames 75-77 (hits the stop at 2.567 s), forward
-            //                  frames 82-86; the racking clip's first clack peaks 0.20 s in, so
-            //                  the cue starts at 2.367 s on a one-shell take = last beat
-            //                  (0.650 + 0.866667) + 0.85                   -> ReloadEndCueDelaySeconds
-            // Every later shell adds one 0.866667 s cycle to all four marks. Re-measured 2026-09-28
-            // (#473) on the shipped Reload1..4 prop composites: the pump stops at
-            // start + N x loop + 1.233333 s in all four, the racking clip's rear clack is 0.20 s in,
-            // and the six-weapon recording's rack landed on that schedule to within 0.03 s, so
-            // 0.85 stands. The support hand's IK target racks on the same frames (75-77).
+            // Shipped ReloadN: shell cycle f14-40 = 26/30 s. Keep the gameplay split below.
+            // #680: 10 ms RMS bins put the dominant slug-in transient at .19 s, not the weaker
+            // .15 s bump. Cue .61 s = commit .65 - .04, landing on f24 (.8 s); f24 is near-home
+            // contact (<.05 mm from the exact f25 rest), with each later shell shifted 26 frames.
+            // Rack's first dominant clack is .21 s (second .56 s): cue 2.356667 s = last beat
+            // (.65 + .866667) + .84, landing on f77 (2.566667 s, <.53 mm from exact f78 rest).
+            // Extra shells shift the rack by the same 26 frames. Neither offset moves commits.
             ReloadStartSeconds = 0.65f,
             ReloadPerRoundSeconds = 0.866667f,
             ReloadEndSeconds = 1.65f,
-            ReloadEndCueDelaySeconds = 0.85f,
+            ReloadLoopCueOffsetSeconds = -0.04f,
+            ReloadEndCueDelaySeconds = 0.84f,
             // Left at zero deliberately, same reason as the Revolver: an empty tube is the COMMON
             // reload here, and a non-zero value would route it down the base's single-motion empty
             // branch and commit all four shells at once with one shell sound.
             ReloadEmptySeconds = 0f,
-            RecoilPitchDegrees = 4.4f,   // heavier kick than a stock shotgun
+            // #680 retune (Lawson, 2026-10-26: "feels like there is none"): stronger kick, slower
+            // camera spring-back. RecoilRecoverySpeed still settles the muzzle, so bloom decays as before.
+            RecoilPitchDegrees = 6.0f,   // heavier kick than a stock shotgun; 4.4 before #680
             RecoilYawDegrees = 1.1f,
             RecoilRecoverySpeed = 7f,
+            RecoilCameraRecoverySpeed = 4f,
             RecoilPermanentClimbFraction = 0.2f,
+            RecoilBloomScale = 0.257f,   // 0.35 x 4.4/6.0: bloom reads the authored pitch, so this holds single-shot bloom across the #680 raise
             PelletCount = 10,
             SpreadDegrees = 11f,
             MaxRangeMeters = 30f,       // vanilla ShotgunItem ray distance
-            // PER PELLET (#286). Ten pellets that all connect at point blank deliver 10 force, which
-            // is what a shotgun in someone's face should do to a 5 HP Bracken; a single stray pellet
-            // at the edge of the pattern is worth 1, the same as a shovel. That spread of outcomes
-            // across one trigger pull is the whole reason the per-shot dedupe had to go.
+            // Per SHOT, not per pellet (D2, #675; was PER PELLET since #286). The pellet forces one
+            // shot lands on one creature are summed (still 1 each) and held to vanilla's
+            // ShotgunItem distance bands by the nearest pellet hit: 5 under 3.7 m, 3 under 6 m, 2
+            // beyond. Point blank no longer lands 10 force on a creature, only vanilla's 5.
             EnemyDamageClose = 1,
             EnemyDamageFar = 1,
+            EnemyShotForceCapNear = 5,
+            EnemyShotForceCapMid = 3,
+            EnemyShotForceCapFar = 2,
             PlayerDamageClose = 100,    // unchanged effective friendly fire (was DamageClose)
             PlayerDamageFar = 25,
 
@@ -530,21 +925,22 @@ namespace Y4NGZUpgrades.Weapons
             ShotBloomMaxDegrees = 1.8f,
             SpreadIsCosmetic = false,
 
-            // Preserve the accepted clone's Item contract. Values are extracted from the vanilla
-            // Shotgun asset/prefab the old registry cloned; only behavior moves to the native base.
+            // Preserve the accepted clone's Item contract except model-derived placement (#660).
+            // Other values come from the vanilla Shotgun asset/prefab the old registry cloned.
+            // #660 also dropped the clone's IsScrap = true: shop item like the Kar98K (bags,
+            // team-wipe survival, counter pays nothing). CanBeGrabbedBeforeGameStart = false: no
+            // pickup before the first landing.
             Weight = 1.15f,
             TwoHanded = false,
             TwoHandedAnimation = true,
             DefensiveWeapon = true,
             StartsWithSafetyOn = false,
             CanBeGrabbedBeforeGameStart = false,
-            ConductiveMetal = false,
-            IsScrap = true,
             GrabAnimation = "HoldShotgun",
             GrabAnimationTime = 0f,
-            VerticalOffset = 0.12f,
-            FloorYOffset = 90,
-            RestingRotation = new Vector3(180f, 0f, -90f),
+            VerticalOffset = 0.095f,
+            FloorYOffset = 82,
+            RestingRotation = new Vector3(-10.5f, 0f, -146.8f),
             HeldRotationOffset = new Vector3(-90.89f, -1.5f, 0f),
             HeldPositionOffset = new Vector3(0f, 0.39f, 0f),
             MeshOffset = true,
@@ -554,10 +950,12 @@ namespace Y4NGZUpgrades.Weapons
 
             MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash03,
             MuzzleFlashScale = 1f,
+            VanillaFlareScale = 1f,
             ShotNoiseRange = 30f,
             ShotNoiseLoudness = 1f,
 
             CreditsWorth = 110,
+            ShopPrice = 220,
             ShopDescription =
                 "A short, brutal pump gun built for corridors. Wide pattern, heavy kick, and it " +
                 "feeds from the same shells the company's own shotgun uses.",
@@ -585,8 +983,12 @@ namespace Y4NGZUpgrades.Weapons
             // one unnamed future weapon on one small-caliber tier.
             AmmoType = WeaponAmmoType.SmallCaliberRounds,
             FireMode = WeaponFireMode.HitscanSingle,
-            MagazineSize = 5,
+            MagazineSize = 6,
             ReloadFillsMagazine = true, // the authored reload ejects + loads every chamber
+            // Dump-all (#680 D11): every reload ejects the unspent rounds to the reserve and loads
+            // six, so the one authored take (six inserts, then the spin) matches every reload the
+            // reserve can fill. Fewer than six only when the reserve plus the ejected rounds are short.
+            ReloadEjectsUnspent = true,
             FireCooldownSeconds = 0.7f, // extracted vanilla ShotgunItem prefab useCooldown
             // Y4NGZ_IKT_Revolver_Fire is 0.5000 s (bake profile Fire 0.000-0.500, read back out of
             // the shipped bundle). Shorter than the 0.7 s cooldown, so the cooldown still governs
@@ -594,11 +996,12 @@ namespace Y4NGZUpgrades.Weapons
             // either number is ever retuned.
             FireCycleSeconds = 0.5f,
 
-            // STAGED, FIVE CHAMBERS (Lawson, 2026-08-16). The clone reloaded on vanilla's
-            // coroutine — 0.3 + 0.95 + 0.95 + 0.45 = 2.65 s with all five chambers committed at
-            // 2.20 s — while the authored arms take ran on for another 5.85 s. The staged path
-            // finally makes the three agree, and gives revolver_reload_round_in.ogg the per-round
-            // hook WeaponSoundRegistry recorded it never had.
+            // STAGED, SIX CHAMBERS. Staged with five chambers on 2026-08-16 (Lawson); it holds six
+            // since #660 (Lawson, 2026-10-25), the count the authored take always seated. The clone
+            // reloaded on vanilla's coroutine — 0.3 + 0.95 + 0.95 + 0.45 = 2.65 s with every chamber
+            // committed at 2.20 s — while the authored arms take ran on for another 5.85 s. The
+            // staged path finally makes the three agree, and gives revolver_reload_round_in.ogg the
+            // per-round hook WeaponSoundRegistry recorded it never had.
             //
             // The TOTAL and the SPLIT are measured (#473, 2026-09-28), from the accepted bake
             // Y4NGZ_IKT_Revolver_Reload_Prop.anim (30 fps, 8.5000 s; the curves the shipped
@@ -611,42 +1014,54 @@ namespace Y4NGZUpgrades.Weapons
             //             barrel_in 0.14 s into the file
             //   start     1.633333 - 0.08                              -> ReloadStartSeconds
             //   per round 23 frames                                    -> ReloadPerRoundSeconds
-            //   end       8.5 - 1.553333 - 5 x 0.766667                -> ReloadEndSeconds
-            //   close cue 6.333333 - 0.14 - (1.553333 + 5 x 0.766667)  -> ReloadEndCueDelaySeconds
+            //   end       8.5 - 1.553333 - 6 x 0.766667                -> ReloadEndSeconds
+            //   close cue 6.333333 - 0.14 - (1.553333 + 6 x 0.766667)  -> ReloadEndCueDelaySeconds
             //   open cue  0.5 - 0.16                                   -> ReloadStartCueDelaySeconds
             // It replaces #354's 1.10 + 5 x 1.00 + 2.40, which was reasoned from the reported
             // lateness and put the first chamber 0.45 s ahead of its round and the close 0.90 s
-            // ahead of the crane. The five-chamber semantics stay: these marks describe the full
-            // take, which is the only one the Revolver has (no Reload{N} composites). A reload of N
-            // < 5 rounds therefore cues and commits on the first N rounds of the take, and its
-            // close cue and its end come (5 - N) x 0.766667 s before the take's; and the take seats
-            // a sixth round the five-round cylinder never announces.
+            // ahead of the crane. The six-chamber semantics: these marks describe the full take,
+            // which is the only one the Revolver has (no Reload{N} composites), and a full six-round
+            // reload now seats every round the take shows. Since the dump-all reload (#680 D11) a
+            // reload of N < 6 rounds happens only when the reserve plus the ejected rounds are short;
+            // it cues and commits on the first N rounds of the take, and its close cue and its end
+            // come (6 - N) x 0.766667 s before the take's.
             //
             // ReloadEmptySeconds is deliberately left at zero. An empty cylinder is the COMMON
-            // case on a five-shot revolver, and a non-zero value would route it down the base's
-            // single-commit empty branch — one loop clip, all five rounds at once. Zero keeps the
+            // case on a six-shot revolver, and a non-zero value would route it down the base's
+            // single-commit empty branch — one loop clip, all six rounds at once. Zero keeps the
             // per-round loop running for the empty reload too.
             ReloadSeconds = 8.5f, // non-staged fallback only; HasStagedReload wins
             ReloadStartSeconds = 1.553333f,
             ReloadPerRoundSeconds = 0.766667f,
-            ReloadEndSeconds = 3.113333f, // 1.553333 + 5 x 0.766667 + 3.113333 = 8.50, the take
+            ReloadEndSeconds = 2.346667f, // 1.553333 + 6 x 0.766667 + 2.346667 = 8.50, the take
             ReloadStartCueDelaySeconds = 0.34f,
-            ReloadEndCueDelaySeconds = 0.806667f,
+            ReloadEndCueDelaySeconds = 0.04f,
+            ReloadSpinCueSeconds = 7.76f, // full six only: 7.77 s motion minus approved Take 2's .01 s onset
+            // Ejector rod (#680): the push starts at f16 (0.533 s), bottoms at f21 (0.700 s) and
+            // returns over f27-f30 (0.9-1.0 s). Take 1 (0.317 s, stop click 0.056 s into the file)
+            // starts at 0.700 - 0.056, so its stop click lands on the rod bottom; it ends at 0.961 s,
+            // before the first round's 1.5533. Decode and take sheet:
+            //   C:\Lethal Company Modding\artifacts\Y4NGZUpgrades\680-H-audio-followups\revolver-eject\decode.md
+            //   C:\Lethal Company Modding\artifacts\Y4NGZUpgrades\680-H-audio-followups\revolver-rod\listening-sheet.md
+            ReloadEjectCueSeconds = 0.644f,
 
-            RecoilPitchDegrees = 3.0f,
+            // #680 retune: stronger kick (3.0 before), slower camera spring-back; muzzle settle unchanged.
+            RecoilPitchDegrees = 4.5f,
             RecoilYawDegrees = 0.7f,
             RecoilRecoverySpeed = 9f,
+            RecoilCameraRecoverySpeed = 4.5f,
+            RecoilBloomScale = 0.233f, // 0.35 x 3.0/4.5: bloom reads the authored pitch, so this holds single-shot bloom across the #680 raise
             // Authored explicitly 2026-08-22 (#284) at the field default it was silently inheriting,
             // so the revolver's climb is a stated value like every other weapon's rather than an
             // omission. 0.2 is also the right number on its own terms: it sits below the rifle's
             // 0.25 and the bolt-action's 0.35 and level with the X18's 0.20, which is where a
-            // five-shot handgun belongs. Y4NGZ, NOT YET DETERMINED.
+            // six-shot handgun belongs. Y4NGZ, NOT YET DETERMINED.
             RecoilPermanentClimbFraction = 0.2f,
             PelletCount = 1,
             SpreadDegrees = 2f,        // #113 open decision: Lawson to confirm 2.0 -> 1.2
             MaxRangeMeters = 60f,      // was dead data on the clone; live from this build on
             // Two force per round, flat: three rounds kill a 5 HP Bracken, two a 3 HP Hoarding Bug.
-            // The heaviest per-round figure in the small-calibre tier, which is what a five-shot
+            // The heaviest per-round figure in the small-calibre tier, which is what a six-shot
             // cylinder trades its capacity and its eight-second reload for. Y4NGZ, NOT YET DETERMINED.
             EnemyDamageClose = 2,
             EnemyDamageFar = 2,
@@ -668,26 +1083,27 @@ namespace Y4NGZUpgrades.Weapons
             // close-range damage drops 100 -> 60.
             SpreadIsCosmetic = false,
 
-            // Preserve the accepted clone's Item contract. The clone's Item was
-            // Object.Instantiate(vanillaShotgun) — a full copy — so these are the same values the
-            // Heavy Shotgun's block extracted from that same asset, and transferring them is what
-            // keeps the migration a behaviour change rather than a presentation change. Anything
+            // Preserve the accepted clone's Item contract except model-derived placement (#660).
+            // The clone's Item was Object.Instantiate(vanillaShotgun) — a full copy — so the
+            // held offsets and other Item fields keep the values the Heavy Shotgun's block
+            // extracted from that same asset. Anything
             // this weapon should differ on because it is a pistol and not a shotgun (weight, the
             // two-handed body animation, the HoldShotgun grab) is a deliberate tuning change to
             // raise on its own issue, NOT a migration default.
+            // #660 also dropped the clone's IsScrap = true: shop item like the Kar98K (bags,
+            // team-wipe survival, counter pays nothing). CanBeGrabbedBeforeGameStart = false: no
+            // pickup before the first landing.
             Weight = 1.15f,
             TwoHanded = false,
             TwoHandedAnimation = true,
             DefensiveWeapon = true,
             StartsWithSafetyOn = false,
             CanBeGrabbedBeforeGameStart = false,
-            ConductiveMetal = false,
-            IsScrap = true,
             GrabAnimation = "HoldShotgun",
             GrabAnimationTime = 0f,
-            VerticalOffset = 0.12f,
-            FloorYOffset = 90,
-            RestingRotation = new Vector3(180f, 0f, -90f),
+            VerticalOffset = 0.085f,
+            FloorYOffset = 89,
+            RestingRotation = new Vector3(-10.1f, 0f, -146.5f),
             HeldRotationOffset = new Vector3(-90.89f, -1.5f, 0f),
             HeldPositionOffset = new Vector3(0f, 0.39f, 0f),
             MeshOffset = true,
@@ -703,10 +1119,10 @@ namespace Y4NGZUpgrades.Weapons
             // overwrite the authored mount above.
             NativeVisualConfigIsDelta = true,
 
-            // A revolver is a pistol; the X18 ships this exact pair (Lawson, 2026-08-17). The
-            // unset default would have inherited rifle-sized MuzzleFlash01 at 1.0.
-            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
-            MuzzleFlashScale = 0.65f,
+            // #680: flash01 has no face-on element in first person; flash02's CoreGlow_2 peaks 0.77 m face-on at scale 1.
+            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash02,
+            MuzzleFlashScale = 1f,
+            VanillaFlareScale = 0.7f,
             // The native base calls PlayAudibleNoise itself instead of riding vanilla's
             // RoundManager.PlayRandomClip. Authored at the config defaults, between the X18's
             // 24/0.8 and the Heavy Shotgun's 30/1.0. Y4NGZ, NOT YET DETERMINED.
@@ -714,6 +1130,7 @@ namespace Y4NGZUpgrades.Weapons
             ShotNoiseLoudness = 0.85f,
 
             CreditsWorth = 80,
+            ShopPrice = 80,
             ShopDescription =
                 "A cylinder, no magazine, nothing to jam. Deliberate work at short range; the " +
                 "reload is slow enough that you will want cover for it.",
@@ -724,11 +1141,20 @@ namespace Y4NGZUpgrades.Weapons
         internal static readonly WeaponConfig FlameThrower = new WeaponConfig
         {
             Id = FlameThrowerId,
-            DisplayName = "Flame Thrower",
+            DisplayName = "Flamethrower",
             AmmoType = WeaponAmmoType.Fuel,
             FireMode = WeaponFireMode.ContinuousStream,
             MagazineSize = 100,
             ReloadFillsMagazine = true,
+            // Tank-swap cue delay after the reload click (#680, doc 26 "Flame Thrower reload"). Read by
+            // FlamethrowerStreamDriver, clamped by ExtinguisherRules.ClampTankSwapCueDelay so the take's
+            // last sound stays before the 4.2 s falling edge. Pilot capture (2026-10-27, 3 reloads): the prop
+            // reload clip starts on the click frame and the realized audio start equals the configured delay
+            // within DSP-buffer resolution (0.032-0.051 s at 0.05); the decode median fit is 0.033 s (RMS
+            // 0.058 -> 0.050 s). A constant delay cannot fix the take's own residuals (+-0.07 s, unmatched
+            // 2.12 s onset, no sound at the 2.700 s valve snap). Evidence: C:\Lethal Company Modding\artifacts\
+            // Y4NGZUpgrades\680-H-audio-followups\pilot\flame-capture-table.md.
+            ReloadStartCueDelaySeconds = 0.03f,
             RecoilPitchDegrees = 0f,
             RecoilYawDegrees = 0f,
             RecoilRecoverySpeed = 0f,
@@ -736,7 +1162,7 @@ namespace Y4NGZUpgrades.Weapons
             SpreadDegrees = 0f,
             FireCooldownSeconds = 0f,
             // INERT on this weapon, and authored anyway so the field is stated rather than inherited.
-            // The flame thrower never enters Y4NGZWeaponBallistics: FlamethrowerStreamDriver resolves
+            // The flamethrower never enters Y4NGZWeaponBallistics: FlamethrowerStreamDriver resolves
             // its own truncated cone and applies its own rate-limited damage (see that class's
             // DamagePerSecond, which is what the config's "Enemy Damage Per Second" actually binds).
             EnemyDamageClose = 1,
@@ -748,7 +1174,7 @@ namespace Y4NGZUpgrades.Weapons
             // All three describe EXACTLY what the clone path did before: the weight was inherited
             // from the vanilla shotgun Item this weapon is Instantiate()d from (1.18), and the
             // two-handed pair was hardcoded true in WeaponRegistry.BuildAndRegister. Nothing here
-            // changes how the shipped flame thrower carries; it only makes those values reachable.
+            // changes how the shipped flamethrower carries; it only makes those values reachable.
             Weight = 1.18f,
             TwoHanded = true,
             TwoHandedAnimation = true,
@@ -765,6 +1191,7 @@ namespace Y4NGZUpgrades.Weapons
             RecoilBloomScale = 0f,
 
             CreditsWorth = 120,
+            ShopPrice = 120,
             ShopDescription =
                 "Sprays burning fuel in a short cone and leaves the floor alight behind it. Runs " +
                 "off fuel tanks, not rounds. Mind the tank on your back.",
@@ -773,49 +1200,6 @@ namespace Y4NGZUpgrades.Weapons
         // The Crossbow was removed on 2026-08-04 by Lawson's verdict (#150): it fires none of the
         // five ammo families, so it was cut rather than retargeted. Its bolt family went with it.
         // Precedent for the removal shape: the M1911, scrapped 2026-07-29 (commit 1c9e6af).
-
-        // The Grenade Launcher was UNREGISTERED on 2026-08-22 (#283) pending a rebalance — a
-        // deliberately different shape from the Crossbow/M1911 removals above, which deleted their
-        // configs outright. Nothing here is scrapped: the config, the projectile, the bundles, the
-        // FP profile and the visuals all stay, and the weapon is absent from the shipped set only
-        // because <see cref="All"/> no longer yields it. It does not spawn, does not list in the
-        // terminal, and binds no config section, because every one of those surfaces iterates the
-        // catalog. Re-enabling it is one `yield return` in All().
-        internal const string GrenadeLauncherId = "grenade_launcher";
-
-        internal static readonly WeaponConfig GrenadeLauncher = new WeaponConfig
-        {
-            Id = GrenadeLauncherId,
-            DisplayName = "Grenade Launcher",
-            AmmoType = WeaponAmmoType.Grenades,
-            FireMode = WeaponFireMode.LobbedProjectile,
-            MagazineSize = 6,
-            ReloadFillsMagazine = true,
-            RecoilPitchDegrees = 4.0f,
-            RecoilYawDegrees = 0.6f,
-            RecoilRecoverySpeed = 7f,
-            PelletCount = 1,
-            SpreadDegrees = 0f,
-            FireCooldownSeconds = 0.45f,
-            // INERT on this weapon (and it is unregistered besides): a lobbed grenade resolves
-            // through GrenadeLauncherProjectile's explosion, which reaches neither ballistics curve.
-            EnemyDamageClose = 1,
-            EnemyDamageFar = 1,
-            PlayerDamageClose = 60,
-            PlayerDamageFar = 45,
-
-            // A lobbed grenade has no cone to represent, so the reticle is a fixed aim mark. Left
-            // cosmetic-flagged for consistency with the rest of the cloned generation even though a
-            // zero cone cannot lie about its size.
-            CrosshairFamily = WeaponCrosshairFamily.Projectile,
-            RecoilBloomScale = 0f, // a zero cone must not acquire one from the previous weapon's kick
-            SpreadIsCosmetic = true,
-
-            CreditsWorth = 130,
-            ShopDescription =
-                "A break-open launcher that lobs the same grenades you would otherwise throw. " +
-                "Explosives do not check whose side you are on.",
-        };
 
         // Heavy Pistol ("talon") removed 2026-07-10: the stacked two-hand grip proved visually
         // infeasible for LC's oversized gloves and the weapon was scrapped (workflow doc §5).
@@ -899,15 +1283,20 @@ namespace Y4NGZUpgrades.Weapons
 
             // Recoil raised 2026-07-30 ("there should be more recoil"), then REWORKED same day
             // after the transform-offset kick read as vibration in game: kicks now move the real
-            // look state (cameraUp + body yaw, see WeaponRecoil). Each shot snaps the view up
-            // 2.4 deg; recovery springs back 75% of it and 25% stays as true muzzle climb the
-            // player pulls down against (~0.6 deg/shot, ~3 deg over a 5-round burst, ~18 deg
-            // over a full 30-round dump). Magnitudes NOT YET DETERMINED — first live pass on
-            // the reworked mechanism.
-            RecoilPitchDegrees = 2.4f,
+            // look state (cameraUp + body yaw, see WeaponRecoil). Raised again for #680 (Lawson,
+            // 2026-10-26: "right now it feels like there is none"), when the kick also stopped
+            // snapping and started ramping in over WeaponRecoilSpring.RampSeconds: each shot climbs
+            // the view 3.2 deg (2.4 before); the camera springs back 75% of it at
+            // RecoilCameraRecoverySpeed and 25% stays as true muzzle climb the player pulls down
+            // against (~0.8 deg/shot, ~4 deg over a 5-round burst, ~24 deg over a full 30-round
+            // dump). RecoilRecoverySpeed is the muzzle settle that decays bloom, unchanged.
+            // Magnitudes NOT YET DETERMINED.
+            RecoilPitchDegrees = 3.2f,
             RecoilYawDegrees = 0.7f,
             RecoilRecoverySpeed = 6.5f,
+            RecoilCameraRecoverySpeed = 5f,
             RecoilPermanentClimbFraction = 0.25f,
+            RecoilBloomScale = 0.263f, // 0.35 x 2.4/3.2: bloom reads the authored pitch, so this holds single-shot bloom across the #680 raise
 
             Weight = 1.16f,             // Y4NGZ, NOT YET DETERMINED (a rifle carries heavier)
             // It IS a two-handed rifle. Runtime behavior checked before shipping: the vanilla
@@ -918,17 +1307,24 @@ namespace Y4NGZUpgrades.Weapons
             TwoHandedAnimation = true,
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
+            VerticalOffset = 0.205f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 0f),
             // #284. Not for the icon — mx16a4.png is authored and the copy is null-guarded — but for
             // the throw and clink Foley a from-scratch Item has none of. Grab, pocket and drop, which
             // PlayerControllerB's slot-switch paths play without a null check, come from
             // WeaponSoundRegistry's pool instead (#473), independent of the vanilla shotgun.
             ReuseVanillaShotgunItemAssets = true,
-            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
-            MuzzleFlashScale = 1f,
+            // #680: flash01 has no face-on element in first person; flash02's CoreGlow_2 peaks 0.77 m face-on at scale 1.
+            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash02,
+            MuzzleFlashScale = 0.8f,
+            // #680 K: at 0.5 the first-person flare read ~55 px wide at 1280x720, a third of the revolver's ~145 px.
+            VanillaFlareScale = 0.7f,
             ShotNoiseRange = 30f,       // Y4NGZ, NOT YET DETERMINED
             ShotNoiseLoudness = 0.9f,
 
-            CreditsWorth = 140,         // Y4NGZ, NOT YET DETERMINED
+            CreditsWorth = 140,
+            ShopPrice = 280,
             ShopDescription =
                 "Select-fire rifle chambered for heavy calibre. Holds a long burst, and the cone " +
                 "opens up fast if you hold the trigger down. Two hands, always.",
@@ -954,15 +1350,15 @@ namespace Y4NGZUpgrades.Weapons
 
             MagazineSize = 5,           // authored: Kar98k_Settings.asset ammo: 5
             ReloadFillsMagazine = true, // one action inserts every missing round
-            RoundsPerMinute = 200f,     // authored: Kar98k_Settings.asset fireRate: 200
-            // The bolt cycle, measured off the source FBX: A_W_Kar98K_Firing.FBX carries two
-            // PlayWeaponSound events, open at 0.000000 s and close at 0.329133 s (normalized
-            // 0.21942168 of the 1.5 s take). 200 RPM reopens the trigger at 0.300 s — 29 ms BEFORE
-            // the bolt-close Foley plays — so at max cadence the mechanical clips used to overlap
-            // themselves. Same number as the second FireMechanicalClipDelaySeconds entry in
-            // WeaponModelRuntimeAssets, which Y4NGZWeaponBase also folds in at runtime; authored
-            // here as well so the gate survives the bundle failing to load.
-            FireCycleSeconds = 0.329133f,
+            // Lockout follows the Fire take's bolt cycle: frame 29 is closed and locked (#680).
+            // RPM is derived from that cycle; ChargeFireGate's max means Fire Cadence Multiplier
+            // cannot shorten it. Foley delays remain separate in WeaponModelRuntimeAssets.
+            RoundsPerMinute = 60f / WeaponFireCadence.Kar98KBoltCycleSeconds,
+            FireCycleSeconds = WeaponFireCadence.Kar98KBoltCycleSeconds,
+            // Per-shot bolt cues (#680 D15): a refire fades the Open now and holds the Close until
+            // 1.06 s after its shot, past the bolt LOCK heard at 1.01-1.03 s, so a shot at the gate
+            // never cuts the lock. Audio only; the gate above is unchanged.
+            FireMechanicalRefireHoldSeconds = new[] { 0f, 1.06f },
 
             // Authored character/weapon clips: empty 4.6667; staged partial
             // start 1.2667 + N * 0.7667 insert + end 2.0.
@@ -975,9 +1371,9 @@ namespace Y4NGZUpgrades.Weapons
             PelletCount = 1,
             SpreadDegrees = 0.65f,      // Y4NGZ, NOT YET DETERMINED
             MaxRangeMeters = 110f,      // Y4NGZ, NOT YET DETERMINED
-            // Two force per round, flat — level with the revolver, at a fifth of the MX16A4's rate
-            // of fire and with the tightest cone in the set. A 5 HP Bracken is three bolt cycles,
-            // about a second of standing still. Y4NGZ, NOT YET DETERMINED.
+            // Two force per round, flat — level with the revolver, at about a twelfth of the MX16A4's
+            // rate of fire and with the tightest cone in the set. A 5 HP Bracken is three shots, two
+            // 0.967 s bolt cycles apart: about 1.9 s of standing still. Y4NGZ, NOT YET DETERMINED.
             EnemyDamageClose = 2,
             EnemyDamageFar = 2,
             PlayerDamageClose = 85,     // unchanged effective friendly fire (was DamageClose)
@@ -991,20 +1387,26 @@ namespace Y4NGZUpgrades.Weapons
             SprintBloomDegrees = 1.2f,
             AirborneBloomDegrees = 2.4f,
             CrouchSpreadMultiplier = 0.50f,
-            // Bolt-action at 200 RPM: the follow-up shot is meaningfully worse, and there is no
+            // Bolt-action with a 0.967 s bolt lockout (~62 RPM): the follow-up shot is meaningfully worse, and there is no
             // third shot fast enough to matter. Y4NGZ, NOT YET DETERMINED.
             ShotBloomPerShotDegrees = 0.5f,
             ShotBloomMaxDegrees = 1.0f,
 
-            RecoilPitchDegrees = 6.0f,  // Y4NGZ, NOT YET DETERMINED
+            // #680 retune: stronger kick (6.0 before), slower camera spring-back; muzzle settle unchanged.
+            RecoilPitchDegrees = 7.5f,  // Y4NGZ, NOT YET DETERMINED
             RecoilYawDegrees = 1.0f,
             RecoilRecoverySpeed = 5.5f,
+            RecoilCameraRecoverySpeed = 3.5f,
             RecoilPermanentClimbFraction = 0.35f,
+            RecoilBloomScale = 0.28f,   // 0.35 x 6.0/7.5: bloom reads the authored pitch, so this holds single-shot bloom across the #680 raise
             Weight = 1.20f,             // Y4NGZ, NOT YET DETERMINED
             TwoHanded = true,
             TwoHandedAnimation = true,
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
+            VerticalOffset = 0.025f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
             // #284, same reason as the MX16A4's: vanilla throw/clink Foley for an Item that has
             // none, with the authored kar98k.png icon preserved by the null guard.
             ReuseVanillaShotgunItemAssets = true,
@@ -1014,9 +1416,11 @@ namespace Y4NGZUpgrades.Weapons
             // bolt-action choice rather than the old arbitrary native-weapon default (01).
             MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash03,
             MuzzleFlashScale = 1f,
+            VanillaFlareScale = 0.9f,
             ShotNoiseRange = 38f,       // Y4NGZ, NOT YET DETERMINED
             ShotNoiseLoudness = 1.0f,
             CreditsWorth = 165,         // Y4NGZ, NOT YET DETERMINED
+            ShopPrice = 165,
             ShopDescription =
                 "Bolt-action marksman rifle on heavy calibre. The tightest shot in the catalogue " +
                 "if you stand still for it, and nearly useless on the move.",
@@ -1059,11 +1463,11 @@ namespace Y4NGZUpgrades.Weapons
             PelletCount = 1,
             SpreadDegrees = 2.2f,       // Y4NGZ, NOT YET DETERMINED
             MaxRangeMeters = 55f,       // Y4NGZ, NOT YET DETERMINED
-            // One force per round, flat: the sidearm floor, level with a shovel per hit but fed by a
-            // 17-round magazine at 900 RPM. It is the weapon you fall back to, not the one you pick.
-            // Y4NGZ, NOT YET DETERMINED.
-            EnemyDamageClose = 1,
-            EnemyDamageFar = 1,
+            // Half a shovel blow per round (D1, #675), per creature: EnemyForce replaces the
+            // EnemyDamageClose/Far curve and runs through the host's per-creature carry, so the
+            // pistol deals 0, 1, 0, 1 on one creature and every round still alerts it. It is the
+            // weapon you fall back to, not the one you pick. Y4NGZ, NOT YET DETERMINED.
+            EnemyForce = 0.5f,
             PlayerDamageClose = 22,     // unchanged effective friendly fire (was DamageClose)
             PlayerDamageFar = 12,
 
@@ -1075,51 +1479,640 @@ namespace Y4NGZUpgrades.Weapons
             ShotBloomPerShotDegrees = 0.28f,
             ShotBloomMaxDegrees = 2.4f,
 
-            RecoilPitchDegrees = 1.35f,
+            // #680 retune: stronger kick (1.35 before), slower camera spring-back; muzzle settle unchanged.
+            RecoilPitchDegrees = 2.2f,
             RecoilYawDegrees = 0.45f,
             RecoilRecoverySpeed = 8.5f,
+            RecoilCameraRecoverySpeed = 5f,
             RecoilPermanentClimbFraction = 0.20f,
+            RecoilBloomScale = 0.215f, // 0.35 x 1.35/2.2: bloom reads the authored pitch, so this holds single-shot bloom across the #680 raise
 
             Weight = 1.06f,
             TwoHanded = false,
             TwoHandedAnimation = false,
             DefensiveWeapon = true,
             StartsWithSafetyOn = true,
+            VerticalOffset = 0.135f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 0f),
             // #284, same reason as the MX16A4's: vanilla throw/clink Foley for an Item that has
             // none, with the authored x18.png icon preserved by the null guard.
             ReuseVanillaShotgunItemAssets = true,
-            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01,
-            MuzzleFlashScale = 0.65f,
+            // #680: flash01 has no face-on element in first person; flash02's CoreGlow_2 peaks 0.77 m face-on at scale 1.
+            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash02,
+            MuzzleFlashScale = 0.75f,
+            VanillaFlareScale = 0.5f,
             ShotNoiseRange = 24f,
             ShotNoiseLoudness = 0.8f,
 
             CreditsWorth = 95,
+            ShopPrice = 50,
             ShopDescription =
                 "Semi-automatic sidearm on small calibre. One shot per click, a deep magazine, " +
                 "and light enough to keep a hand free for the ladder.",
         };
 
+        internal const string Rpg7Id = WeaponLandmarkCatalog.Rpg7Id;
+        // Seat beat: TP clip RPG7_TP_ReloadEmpty puts the left hand at the muzzle at 1.80 s of clip time; V1 may adjust it.
+        internal const float RocketSeatSeconds = 1.80f;
+
+        /// <summary>
+        /// RPG-7 rocket launcher (#531), the first native weapon that fires a projectile. One rocket
+        /// in the tube, a server-authoritative rocket per shot (<see cref="RocketTuning"/>), and its
+        /// own Rockets ammo family (decision D4). Needs its world bundle for the rocket prefab, so a
+        /// missing bundle hides it rather than shipping a launcher that cannot launch. Combat and
+        /// economy values are provisional Y4NGZ tuning pending Lawson's first in-game verdict.
+        /// </summary>
+        internal static readonly WeaponConfig Rpg7 = new WeaponConfig
+        {
+            Id = Rpg7Id,
+            DisplayName = "RPG-7",
+            Native = true,
+            AmmoType = WeaponAmmoType.Rockets,
+            FireMode = WeaponFireMode.RocketProjectile,
+
+            MagazineSize = 1,           // one rocket in the tube
+            ReloadFillsMagazine = true,
+            // The tube is empty after every shot, so a trigger-started reload would answer every
+            // follow-up pull with four seconds of reload; the trigger only clicks and R reloads.
+            EmptyTriggerStartsReload = false,
+            // Four authored launch takes and no burst to cycle through them.
+            RandomizeFireClips = true,
+            RequiresWorldBundle = true,
+            // Both reload cases play the one authored take, so both durations are its length:
+            // RPG7_ReloadEmpty, 125 frames at 30 fps, measured by R1 (#531). The rocket is seated at
+            // 1.80 s; the reserve is still drawn when the reload completes.
+            ReloadSeconds = 4.1667f,
+            ReloadEmptySeconds = 4.1667f,
+
+            // One second between accepted shots. A cadence floor only: with a one-round tube the
+            // reload is what actually paces the weapon. Y4NGZ, NOT YET DETERMINED.
+            RoundsPerMinute = 60f,
+            FireCycleSeconds = 0f,      // no measured Fire take; the RPG7_Hold clip stands in (FP)
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            // Informational: speed x flight time at the RocketTuning defaults (40 m/s x 6 s). The
+            // rocket's own flight timeout, not this value, ends a shot.
+            MaxRangeMeters = 240f,
+            // INERT on this weapon, the flamethrower's precedent: a rocket never enters
+            // Y4NGZWeaponBallistics, and the Rocket keys (Explosion Player Damage, Direct Hit Enemy
+            // Damage, the two blast ranges) replace both curves. Zero so a stray hitscan resolve
+            // could never hurt anything.
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+
+            // A rocket has no cone to represent, so the reticle is the fixed aim mark the Grenade
+            // Launcher wears, and the previous weapon's kick must not bloom a cone onto it.
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            // Coded kick: the FP manifest's Fire slot holds RPG7_Hold (no authored fire take, the
+            // MX16A4 pattern), so this camera recoil and the big camera shake are the whole felt
+            // shot. Lawson, #531: the view climbs "ever so slightly", what was then the Revolver's
+            // 3.0 deg pitch with less sway and half the Kar98K's 6.0. Left at 3 by the #680 retune,
+            // which only moved its camera spring-back onto its own muzzle-settle speed.
+            RecoilPitchDegrees = 3f,
+            RecoilYawDegrees = 0.5f,
+            RecoilRecoverySpeed = 5f,
+            RecoilCameraRecoverySpeed = 5f,
+            RecoilPermanentClimbFraction = 0.1f,
+
+            // Heaviest weapon in the set, above the Kar98K's 1.20 and the Heavy Shotgun's 1.15.
+            // Y4NGZ, NOT YET DETERMINED.
+            Weight = 1.25f,
+            // Fully two-handed, as the MX16A4 and Kar98K are: a shoulder launcher is never carried
+            // one-handed.
+            TwoHanded = true,
+            TwoHandedAnimation = true,
+            DefensiveWeapon = true,
+            StartsWithSafetyOn = true,
+            VerticalOffset = 0.085f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            // #284, same reason as the MX16A4's: vanilla throw/clink Foley for an Item that has
+            // none, with any authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            // The largest burst in the shipped set, scaled up for a launcher's backblast-sized
+            // flash. Y4NGZ, NOT YET DETERMINED.
+            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash03,
+            MuzzleFlashScale = 1.6f,
+            VanillaFlareScale = 1.3f,
+            // Louder and further than the Kar98K's 38/1.0, the loudest gun before it.
+            ShotNoiseRange = 45f,       // Y4NGZ, NOT YET DETERMINED
+            ShotNoiseLoudness = 1.0f,
+
+            CreditsWorth = 500,
+            ShopPrice = 500,
+            ShopDescription =
+                "A shoulder-fired launcher that puts one rocket wherever you point it, so check " +
+                "what is behind you and how close you are standing before you pull the trigger.",
+            Rocket = new RocketTuning(),
+        };
+
+        internal const string ChainsawId = WeaponLandmarkCatalog.ChainsawId;
+
+        /// <summary>
+        /// Chainsaw (#531), the first native weapon that never fires. The held rev key (left mouse
+        /// by default) revs the engine and cuts whatever the bar touches on a server tick
+        /// (<see cref="ChainsawTuning"/>); R pulls the starter cord, and the saw starts only after
+        /// <see cref="ChainsawTuning.PullsToStart"/> pulls have caught. No ammunition family exists
+        /// for it (<see cref="WeaponAmmoType.None"/>), Q does nothing, and it needs its world bundle
+        /// for the saw itself and its engine audio. Combat and economy values are provisional Y4NGZ
+        /// tuning pending Lawson's first in-game verdict.
+        /// </summary>
+        internal static readonly WeaponConfig Chainsaw = new WeaponConfig
+        {
+            Id = ChainsawId,
+            DisplayName = "Chainsaw",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.Melee,
+
+            // Load-bearing for the shared magazine plumbing (save/load, HUD, the base's state
+            // message all assume a positive size) and never consumed: nothing fires, so nothing
+            // ever empties it.
+            MagazineSize = 1,
+            ReloadFillsMagazine = true,
+            // The use button revs this weapon through its own action (ChainsawInput), never the
+            // trigger; a trigger-started reload would answer it with the base's reload, which has no
+            // meaning here. R is the pull, owned by the chainsaw driver.
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+
+            // INERT on this weapon, the flamethrower's and the RPG-7's precedent: nothing ever
+            // enters Y4NGZWeaponBallistics, and the chainsaw keys (Enemy/Player Damage Per Cut,
+            // Cone Reach/Radius) replace both curves. Zero so a stray hitscan resolve could never
+            // hurt anything.
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+            RecoilPitchDegrees = 0f,
+            RecoilYawDegrees = 0f,
+            RecoilPermanentClimbFraction = 0f,
+
+            // No cone to represent, so the fixed aim mark the RPG-7 wears, with nothing blooming it.
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            // Carried like the RPG-7: heavy, both hands, a defensive weapon for enemy threat.
+            // Y4NGZ, NOT YET DETERMINED.
+            Weight = 1.25f,
+            TwoHanded = true,
+            TwoHandedAnimation = true,
+            DefensiveWeapon = true,
+            // Q does nothing on the chainsaw (#531): there is no safety to start engaged.
+            StartsWithSafetyOn = false,
+            VerticalOffset = 0.07f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 0f),
+            // #284, same reason as the RPG-7's: vanilla throw/clink Foley for an Item that has
+            // none, with any authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            CreditsWorth = 400,
+            ShopPrice = 250,
+            ShopDescription =
+                "A two-stroke chainsaw. Hold {ChainsawRev} to rev it and cut whatever the bar touches; " +
+                "press {ReloadWeapon} to pull the starter cord, a few times, to start it, and again after a stall. On a running saw, {ReloadWeapon} tops the rev meter back up.",
+            Chainsaw = new ChainsawTuning(),
+        };
+
+        internal const string FireAxeId = WeaponLandmarkCatalog.FireAxeId;
+
+        /// <summary>
+        /// Fire Axe (#675), the first <see cref="WeaponFireMode.MeleeSwing"/> weapon. Left mouse
+        /// swings it and the host lands at most one hit per swing at the clip's contact frame
+        /// (<see cref="MeleeSwingProfile"/>). No ammunition family
+        /// (<see cref="WeaponAmmoType.None"/>), no safety, no reload. Its world bundle ships with
+        /// the measured M1 clips and landmarks; a missing bundle still hides it from the shop and
+        /// interiors. Combat and economy values await Lawson's first in-game verdict.
+        /// </summary>
+        internal static readonly WeaponConfig FireAxe = new WeaponConfig
+        {
+            Id = FireAxeId,
+            DisplayName = "Fire Axe",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.MeleeSwing,
+
+            // Load-bearing for the shared magazine plumbing (save/load, HUD, the base's state
+            // message all assume a positive size) and never consumed: a swing is not a shot, so
+            // nothing ever empties it.
+            MagazineSize = 1,
+            ReloadFillsMagazine = true,
+            // LMB swings through MeleeSwingDriver, never the trigger, and R does nothing on an axe.
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+            // No magazine to count, so the ammo counter stays hidden while the axe is held.
+            HidesMagazineHud = true,
+
+            // INERT on this weapon, the chainsaw's precedent: nothing ever enters
+            // Y4NGZWeaponBallistics, and the swing keys (Enemy Force, Player Damage, Reach and
+            // Sweep Radius) replace both curves. Zero so a stray hitscan resolve could never hurt
+            // anything.
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+            RecoilPitchDegrees = 0f,
+            RecoilYawDegrees = 0f,
+            RecoilPermanentClimbFraction = 0f,
+
+            // No cone to represent, so the chainsaw's fixed aim mark, with nothing blooming it.
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            // Not two-handed for the carry rules (a second item, sprint and ladders stay open), but
+            // held with the two-handed pose; a defensive weapon for enemy threat. Y4NGZ, NOT YET
+            // DETERMINED.
+            Weight = 1.1f,
+            TwoHanded = false,
+            TwoHandedAnimation = true,
+            DefensiveWeapon = true,
+            // No safety on an axe.
+            StartsWithSafetyOn = false,
+            // M1 A1: flat on the measured 0.024 m thickness, with +Z still along the haft.
+            VerticalOffset = 0.012f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            // +X becomes up at rest. Extend only the upper grab face by 3 cm: its top is
+            // 0.064 m above the shelf, clearing the Cupboard's ~0.05 m placement trigger.
+            PickupColliderExtension = new Vector3(0.03f, 0f, 0f),
+            // #284, same reason as the chainsaw's: vanilla throw/clink Foley for an Item that has
+            // none, with any authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            CreditsWorth = 150,
+            ShopPrice = 150,
+            ShopDescription =
+                "A red fire axe. {ActivateItem} swings it; slow, but each hit lands like two shovel blows.",
+            ToolTips = new[] { "Swing : [{ActivateItem}]" },
+            MeleeSwing = new MeleeSwingProfile
+            {
+                SwingClipSeconds = 1.0f, // W6-A (#675): 30 frames at 30 fps
+                ContactSeconds = 0.5f, // W6-A (#675, doc 21 Timing): frame 15
+                // W6-A (#675, doc 21 Timing): 4.5 % under 1.1 for "5 % too slow". A saved 1.1 moves
+                // once in ArmoryConfigMigration.RetuneFireAxeCadenceDefault.
+                CadenceSeconds = 1.05f,
+                // Retained reach: 0.89123 m weapon + about 0.61 m estimated arm allowance.
+                ReachMetres = 1.5f,
+                RadiusMetres = 0.5f, // retained gameplay tuning, not measured blade width
+                EnemyForce = 2f,
+                PlayerDamage = 20,
+                AlternateClips = 0,
+                HitId = 1,
+                FpSwingTrigger = "Y4NGZ_FireAxeFP_Swing",
+                TpSwingTrigger = "Y4NGZ_FireAxeTP_Swing",
+                WorldContactKind = WeaponWorldContactKind.MeleeChop,
+            },
+        };
+
+        internal const string ExtinguisherId = "extinguisher";
+
+        /// <summary>
+        /// Extinguisher (#675), the first <see cref="WeaponFireMode.ExtinguisherStream"/> weapon. Held
+        /// left mouse sprays the flamethrower's cone; the host slows the enemies in it and puts out
+        /// burning enemies and players (<see cref="ExtinguisherTuning"/>). No ammunition family
+        /// (<see cref="WeaponAmmoType.None"/>), no safety and no reload: the magazine is a finite
+        /// charge that nothing refills (<see cref="WeaponConfig.CanReload"/>), kept with the item
+        /// across drops, pockets and saves. A missing world bundle hides it from the shop and
+        /// interiors. Price and tuning are Lawson's (#675 D4-D6).
+        /// </summary>
+        internal static readonly WeaponConfig Extinguisher = new WeaponConfig
+        {
+            Id = ExtinguisherId,
+            DisplayName = "Extinguisher",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.ExtinguisherStream,
+
+            // The charge, in charge units: equals ExtinguisherRules.ChargeUnits (a literal so the
+            // projects that compile this file without the rules still build). The shared magazine
+            // plumbing persists it with the item.
+            MagazineSize = 1000,
+            CanReload = false,
+            ReloadFillsMagazine = false,
+            // LMB sprays through the extinguisher's own driver, never the trigger, and nothing reloads.
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+
+            // INERT on this weapon, the flamethrower's and the axe's precedent: nothing ever enters
+            // Y4NGZWeaponBallistics, and the spray deals no damage. Zero so a stray shot could never
+            // hurt or kick anything.
+            PelletCount = 0,
+            SpreadDegrees = 0f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+            RecoilPitchDegrees = 0f,
+            RecoilYawDegrees = 0f,
+            RecoilPermanentClimbFraction = 0f,
+
+            // The flamethrower's cone, so the flamethrower's stream reticle, with nothing blooming it.
+            CrosshairFamily = WeaponCrosshairFamily.Stream,
+            RecoilBloomScale = 0f,
+
+            Weight = 1.08f,
+            TwoHanded = false,
+            // The two-handed carry pose, as the Fire Axe row (TwoHanded false, TwoHandedAnimation
+            // true, no GrabAnimation): the third-person profile and the landmark row's two-hand
+            // carrier seat both hands. The Flamethrower and Chainsaw rows set no GrabAnimation
+            // either, but they are TwoHanded.
+            TwoHandedAnimation = true,
+            // No safety on an extinguisher.
+            StartsWithSafetyOn = false,
+            // The model origin is the base, so it rests on the floor with no lift, upright. The
+            // bore check (verification/ArmoryShopNameChecks) wants FloorYOffset + 90 + the nozzle's
+            // yaw (atan2(-0.838412, 0.38528) = -65.32 deg, the W7-X1 horn) within 2 deg of 0 mod 360:
+            // 335 gives -0.32.
+            VerticalOffset = 0f,
+            FloorYOffset = 335,
+            RestingRotation = new Vector3(0f, 0f, 0f),
+            // #284, the axe's reason: vanilla throw/clink Foley for an Item that has none, with any
+            // authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            CreditsWorth = 80,
+            ShopPrice = 80,
+            ShopDescription = "Sprays a slowing cloud that puts out fires. Cannot be refilled.",
+            ToolTips = new[] { "Spray : [{ActivateItem}]" },
+            Extinguisher = new ExtinguisherTuning(),
+        };
+
+        internal const string CrowbarId = WeaponLandmarkCatalog.CrowbarId;
+
+        /// <summary>
+        /// Crowbar (#675), the second <see cref="WeaponFireMode.MeleeSwing"/> weapon and the first
+        /// one-handed one, on the Fire Axe's terms: left mouse swings it and the host lands at most
+        /// one hit per swing at the clip's contact frame (<see cref="MeleeSwingProfile"/>). No
+        /// ammunition family (<see cref="WeaponAmmoType.None"/>), no safety, no reload. The swing
+        /// timings and placement are measured in M2 report A1 (2026-10-26); a missing world bundle
+        /// still hides it from the shop and interiors. Combat and economy values await Lawson's
+        /// first in-game verdict.
+        /// </summary>
+        internal static readonly WeaponConfig Crowbar = new WeaponConfig
+        {
+            Id = CrowbarId,
+            DisplayName = "Crowbar",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.MeleeSwing,
+
+            // The Fire Axe's plumbing: a positive magazine size nothing ever consumes.
+            MagazineSize = 1,
+            ReloadFillsMagazine = true,
+            // LMB swings through MeleeSwingDriver, never the trigger, and R does nothing.
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+            // No magazine to count, so the ammo counter stays hidden while the crowbar is held.
+            HidesMagazineHud = true,
+
+            // INERT, as on the Fire Axe: nothing enters Y4NGZWeaponBallistics, and the swing keys
+            // replace both curves.
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+            RecoilPitchDegrees = 0f,
+            RecoilYawDegrees = 0f,
+            RecoilPermanentClimbFraction = 0f,
+
+            // No cone to represent, so the Fire Axe's fixed aim mark, with nothing blooming it.
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            // One-handed for the carry rules and for the pose: the right hand holds it and the left
+            // hangs empty (M2's third-person Hold), so the vanilla one-hand hold under the
+            // third-person pack matches it. A defensive weapon for enemy threat. Y4NGZ, NOT YET
+            // DETERMINED.
+            Weight = 1.05f,
+            TwoHanded = false,
+            TwoHandedAnimation = false,
+            DefensiveWeapon = true,
+            // No safety on a crowbar.
+            StartsWithSafetyOn = false,
+            // M2 A1: flat on its side, +X up, with +Z still along the shaft.
+            VerticalOffset = 0.0229f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            // +X becomes up at rest. Extend only the upper grab face by 1 cm: its top is 0.066 m
+            // above the shelf, clearing the Cupboard's ~0.05 m placement trigger.
+            PickupColliderExtension = new Vector3(0.01f, 0f, 0f),
+            // #284, same reason as the Fire Axe's: vanilla throw/clink Foley for an Item that has
+            // none, with any authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            CreditsWorth = 60,
+            ShopPrice = 40,
+            ShopDescription =
+                "A steel crowbar. {ActivateItem} swings it; quick, and each hit lands like one shovel blow.",
+            ToolTips = new[] { "Swing : [{ActivateItem}]" },
+            MeleeSwing = new MeleeSwingProfile
+            {
+                SwingClipSeconds = 0.6f, // M2 A1: 18 frames at 30 fps
+                ContactSeconds = 0.233333f, // W6-C (#675, doc 21 Timing): frame 7
+                // As long as the clip: both packs restart the swing on the trigger, so a shorter
+                // cadence would cut swings short (M2 risk 8).
+                CadenceSeconds = 0.6f,
+                // 0.61123 m to the claw tip + the Fire Axe's 0.60877 m arm allowance.
+                ReachMetres = 1.22f,
+                RadiusMetres = 0.5f, // the Fire Axe's retained tuning, not a measured width
+                EnemyForce = 1f,
+                PlayerDamage = 10,
+                AlternateClips = 0,
+                HitId = 1,
+                FpSwingTrigger = "Y4NGZ_CrowbarFP_Swing",
+                TpSwingTrigger = "Y4NGZ_CrowbarTP_Swing",
+                WorldContactKind = WeaponWorldContactKind.MeleeBlunt,
+            },
+        };
+
+        internal const string MacheteId = WeaponLandmarkCatalog.MacheteId;
+
+        /// <summary>
+        /// Machete (#675), the third <see cref="WeaponFireMode.MeleeSwing"/> weapon, the second
+        /// one-handed one and the first alternating one (<see cref="MeleeSwingProfile.AlternateClips"/>
+        /// 2: forehand then backhand), on the Fire Axe's terms: left mouse swings it and the host
+        /// lands at most one hit per swing at the clip's contact frame
+        /// (<see cref="MeleeSwingProfile"/>). No ammunition family
+        /// (<see cref="WeaponAmmoType.None"/>), no safety, no reload. The swing timings and
+        /// placement are hand-authored in M3 (doc 19, <c>docs/weapon-retarget/19-machete-hand-authored-source.md</c>);
+        /// a missing world bundle still hides it from the shop and interiors. Combat and economy
+        /// values await Lawson's first in-game verdict.
+        /// </summary>
+        internal static readonly WeaponConfig Machete = new WeaponConfig
+        {
+            Id = MacheteId,
+            DisplayName = "Machete",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.MeleeSwing,
+
+            // The Fire Axe's plumbing: a positive magazine size nothing ever consumes.
+            MagazineSize = 1,
+            ReloadFillsMagazine = true,
+            // LMB swings through MeleeSwingDriver, never the trigger, and R does nothing.
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+            // No magazine to count, so the ammo counter stays hidden while the machete is held.
+            HidesMagazineHud = true,
+
+            // INERT, as on the Fire Axe: nothing enters Y4NGZWeaponBallistics, and the swing keys
+            // replace both curves.
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+            RecoilPitchDegrees = 0f,
+            RecoilYawDegrees = 0f,
+            RecoilPermanentClimbFraction = 0f,
+
+            // No cone to represent, so the Fire Axe's fixed aim mark, with nothing blooming it.
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            // One-handed for the carry rules and for the pose: the right hand holds it and the left
+            // hangs empty (the third-person Hold), so the vanilla one-hand hold under the
+            // third-person pack matches it. A defensive weapon for enemy threat. Y4NGZ, NOT YET
+            // DETERMINED.
+            Weight = 1.05f,
+            TwoHanded = false,
+            TwoHandedAnimation = false,
+            DefensiveWeapon = true,
+            // No safety on a machete.
+            StartsWithSafetyOn = false,
+            // Doc 19 line 83: flat on its side, +X up, with +Z still along the handle. Half the
+            // 0.0165 m thickness is 0.00825, so 0.0082 would fail the shop clearance check by
+            // 0.05 mm; rounded up to 0.0083 as the crowbar's 0.02285 became 0.0229.
+            VerticalOffset = 0.0083f,
+            // Bore check: MuzzleForward (0, 0, 1) under rest Z 90 gives boreYaw 0, (270 + 90) % 360 = 0.
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            // +X becomes up at rest. Extend only the upper grab face by 3.4 cm: the pickup top
+            // (0.01825 + 0.034 + 0.0083 m) clears the 0.06 m M4a shelf guard, so the 0.0165 m thin
+            // blade can still be grabbed off the Cupboard's ~0.05 m placement trigger.
+            PickupColliderExtension = new Vector3(0.034f, 0f, 0f),
+            // #284, same reason as the Fire Axe's: vanilla throw/clink Foley for an Item that has
+            // none, with any authored icon preserved by the null guard.
+            ReuseVanillaShotgunItemAssets = true,
+
+            // D2 (#675): the machete's price, 90 credits.
+            CreditsWorth = 90,
+            ShopPrice = 90,
+            ShopDescription =
+                "A long machete. {ActivateItem} swings it, forehand then backhand; quick, and each hit lands like one shovel blow.",
+            ToolTips = new[] { "Swing : [{ActivateItem}]" },
+            MeleeSwing = new MeleeSwingProfile
+            {
+                SwingClipSeconds = 0.433333f, // doc 19 line 76: 13 frames at 30 fps
+                ContactSeconds = 0.2f, // doc 19 line 77: frame 6
+                // Doc 19 line 78 (D2): 0.0167 s spare after each swing, so the next press never
+                // restarts a clip on its trigger.
+                CadenceSeconds = 0.45f,
+                // 0.579153 m to EdgeTip + the Fire Axe's 0.60877 m arm allowance (1.1879), rounded
+                // to 1.19. Not measured.
+                ReachMetres = 1.19f,
+                RadiusMetres = 0.5f, // the Fire Axe's retained tuning, not a measured width
+                EnemyForce = 1f,
+                PlayerDamage = 10,
+                // Doc 19 lines 371-373: ResolveTrigger appends A/B to the swing triggers below, so the
+                // swings alternate forehand (A) then backhand (B).
+                AlternateClips = 2,
+                HitId = 1,
+                FpSwingTrigger = "Y4NGZ_MacheteFP_Swing",
+                TpSwingTrigger = "Y4NGZ_MacheteTP_Swing",
+                WorldContactKind = WeaponWorldContactKind.MeleeSlash,
+            },
+        };
+
         /// <summary>The cloned first generation. Registered by <see cref="WeaponRegistry"/>.</summary>
         internal static IEnumerable<WeaponConfig> All()
         {
-            // The Revolver left here on 2026-08-17 (#117), the Heavy Shotgun on 2026-08-05.
             yield return FlameThrower;
-            // The Crossbow was removed here on 2026-08-04 (#150).
-            // The Grenade Launcher left the registered set on 2026-08-22 (#283) — see the config
-            // above. Restoring one line here is the whole re-enable.
         }
 
-        /// <summary>The native generation. Registered by <see cref="NativeWeaponRegistry"/>.</summary>
+        /// <summary>Weapons registered from outside Better Armory (#595) through
+        /// <c>ExternalWeapons.RegisterWeapon</c>, in registration order. Native only.</summary>
+        private static readonly List<WeaponConfig> Externals = new List<WeaponConfig>();
+
+        private static readonly WeaponConfig[] OwnNativeWeapons =
+        {
+            HeavyShotgun,
+            Revolver, // migrated 2026-08-17 (#117)
+            MX16A4, // M1911 scrapped 2026-07-29; the MX16A4 replaces it.
+            Kar98K,
+            X18,
+            Rpg7, // #531
+            Chainsaw, // #531
+            FireAxe, // #675
+            Extinguisher, // #675
+            Crowbar, // #675
+            Machete, // #675
+        };
+
+        /// <summary>Better Armory's own native generation. Bound to Better Armory's cfg and built
+        /// by <see cref="NativeWeaponRegistry"/>.</summary>
+        internal static IEnumerable<WeaponConfig> OwnNative()
+        {
+            for (int i = 0; i < OwnNativeWeapons.Length; i++)
+                yield return OwnNativeWeapons[i];
+        }
+
+        /// <summary>Reference membership in Better Armory's own native generation.</summary>
+        internal static bool IsOwnNative(WeaponConfig config)
+        {
+            if (config == null)
+                return false;
+
+            for (int i = 0; i < OwnNativeWeapons.Length; i++)
+            {
+                if (ReferenceEquals(config, OwnNativeWeapons[i]))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>The whole native generation, registered by <see cref="NativeWeaponRegistry"/>:
+        /// <see cref="OwnNative"/>, then the external weapons in registration order (#595).</summary>
         internal static IEnumerable<WeaponConfig> AllNative()
         {
-            yield return HeavyShotgun;
-            yield return Revolver; // migrated 2026-08-17 (#117)
-            yield return MX16A4; // M1911 scrapped 2026-07-29; the MX16A4 replaces it.
-            yield return Kar98K;
-            yield return X18;
+            for (int i = 0; i < OwnNativeWeapons.Length; i++)
+                yield return OwnNativeWeapons[i];
+            for (int i = 0; i < Externals.Count; i++)
+                yield return Externals[i];
         }
 
-        /// <summary>Every registered weapon, independent of which implementation owns it.</summary>
+        /// <summary>The weapons Better Armory binds to its own cfg: <see cref="All"/> and
+        /// <see cref="OwnNative"/>. An external weapon binds when it registers (#595).</summary>
+        internal static IEnumerable<WeaponConfig> AllOwned()
+        {
+            foreach (WeaponConfig config in All())
+                yield return config;
+            foreach (WeaponConfig config in OwnNative())
+                yield return config;
+        }
+
+        /// <summary>Every registered weapon, independent of which implementation owns it, the
+        /// external ones included.</summary>
         internal static IEnumerable<WeaponConfig> AllRegistered()
         {
             foreach (WeaponConfig config in All())
@@ -1128,9 +2121,9 @@ namespace Y4NGZUpgrades.Weapons
                 yield return config;
         }
 
-        /// <summary>Resolve a config by its <see cref="WeaponConfig.Id"/> across both generations.
-        /// Returns the Heavy Shotgun as a safe fallback so a mis-set marker never produces a null
-        /// config at runtime.</summary>
+        /// <summary>Resolve a config by its <see cref="WeaponConfig.Id"/> across both generations,
+        /// the external weapons included. Returns the Heavy Shotgun as a safe fallback so a mis-set
+        /// marker never produces a null config at runtime.</summary>
         internal static WeaponConfig ById(string id)
         {
             foreach (WeaponConfig config in All())
@@ -1139,13 +2132,48 @@ namespace Y4NGZUpgrades.Weapons
                     return config;
             }
 
-            foreach (WeaponConfig config in AllNative())
+            for (int i = 0; i < OwnNativeWeapons.Length; i++)
             {
+                WeaponConfig config = OwnNativeWeapons[i];
+                if (config.Id == id)
+                    return config;
+            }
+
+            for (int i = 0; i < Externals.Count; i++)
+            {
+                WeaponConfig config = Externals[i];
                 if (config.Id == id)
                     return config;
             }
 
             return HeavyShotgun;
+        }
+
+        /// <summary>Appends an external weapon's definition (#595), after Better Armory's own
+        /// natives. False, and nothing added, for a null config, an empty id or an id already
+        /// in the catalog.</summary>
+        internal static bool AddExternal(WeaponConfig config)
+        {
+            if (config == null || string.IsNullOrEmpty(config.Id) || ById(config.Id).Id == config.Id)
+                return false;
+
+            Externals.Add(config);
+            return true;
+        }
+
+        /// <summary>True when <paramref name="id"/> belongs to an externally registered weapon.</summary>
+        internal static bool IsExternal(string id)
+        {
+            if (string.IsNullOrEmpty(id))
+                return false;
+
+            for (int i = 0; i < Externals.Count; i++)
+            {
+                if (Externals[i].Id == id)
+                    return true;
+            }
+
+            return false;
         }
     }
 }

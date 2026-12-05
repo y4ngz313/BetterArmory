@@ -34,5 +34,19 @@ namespace Y4NGZUpgrades.Weapons
 
             return remainingSeconds / fadeSeconds;
         }
+
+        /// <summary>
+        /// A mark placed on a collider lives only while that collider holds it (#680). A destroyed
+        /// parent normally destroys the child mark with it; a mark detached from its parent would
+        /// float at its last world position; a mark under a deactivated hierarchy is invisible but
+        /// would hold a live slot until expiry. Any of those retires the mark now. An unparented
+        /// mark (the hit carried no collider) has no surface to outlive and keeps its full life,
+        /// unless it was itself deactivated.
+        /// </summary>
+        internal static bool OutlivedSurface(
+            bool parented, bool surfaceAlive, bool attached, bool activeInHierarchy)
+        {
+            return !activeInHierarchy || (parented && (!surfaceAlive || !attached));
+        }
     }
 }

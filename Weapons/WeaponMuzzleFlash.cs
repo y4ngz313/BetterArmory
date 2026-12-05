@@ -25,7 +25,8 @@ namespace Y4NGZUpgrades.Weapons
     /// because sustained automatic fire is the stress case this pack is built for. Nothing here
     /// allocates or logs on the per-shot path. That bookkeeping now lives in
     /// <see cref="VfxInstanceCache"/>, shared with <see cref="WeaponImpactEffects"/>; retired
-    /// hierarchies are pooled per prefab (see the Cache field for the measurement that forced it).
+    /// hierarchies are pooled per prefab and parked active (see the Cache field for the
+    /// measurements that forced both).
     /// </summary>
     internal static class WeaponMuzzleFlash
     {
@@ -34,6 +35,13 @@ namespace Y4NGZUpgrades.Weapons
         /// automatic fire from several shooters at once — which is exactly when it must not grow
         /// without bound.</summary>
         private const int MaxLiveInstances = 24;
+
+        /// <summary>Live ceiling per prefab, and for the vanilla flare overlay's pool key (#680). A
+        /// 750 RPM MX16A4 on flash02 (~1.12 s of life per shot) would otherwise keep ~14 live
+        /// hierarchies and fill the global cap of 24 on its own; 8 keeps ~0.64 s of history, and at
+        /// the cap the oldest is replayed in place for the new shot
+        /// (<see cref="VfxInstanceCache.TryRecycleOldest"/>, #680 K).</summary>
+        private const int MaxLiveFlashesPerPrefab = 8;
 
         /// <summary>Seconds before an instance is retired. Longer than the particle systems actually
         /// run, so the visual ends naturally and this is only a backstop against a system that never
@@ -44,9 +52,16 @@ namespace Y4NGZUpgrades.Weapons
         /// <c>Object.Instantiate</c> of a 10-15 system flash hierarchy hitching every full-auto
         /// frame (Y4NGZWeaponBase.Update, 35-115 ms spikes) — the same Instantiate-storm mechanism
         /// the 2026-08-02 X18 comparison proved for impacts. The pool mirrors
-        /// <see cref="WeaponImpactEffects"/>: clone/walk/capture once, then move-and-replay per shot.</summary>
+        /// <see cref="WeaponImpactEffects"/>: clone/walk/capture once, then move-and-replay per shot.
+        ///
+        /// Parked active since #680 K: the shot-cost probe then measured <c>SetActive(true)</c> on
+        /// a rented flash02 (14 particle systems, 11 in Mesh render mode with GPU instancing) at
+        /// 90-150 ms a shot, also for instances that had been active before, while replaying a flash
+        /// recycled in place cost 0.05 ms. Retired flashes and flares are now parked, stopped and
+        /// cleared under an active root far below the world, and come back without an activation;
+        /// the impact cache still deactivates.</summary>
         private static readonly VfxInstanceCache Cache =
-            new VfxInstanceCache(MaxLiveInstances, MaxLiveInstances);
+            new VfxInstanceCache(MaxLiveInstances, MaxLiveInstances, keepPooledActive: true);
 
         private static bool _hostWarningLogged;
 
@@ -71,6 +86,10 @@ namespace Y4NGZUpgrades.Weapons
         /// every existing caller keeps its current behaviour.</param>
         /// <param name="fpHeldBy">Who is holding it. Only the LOCAL player can be looking at a
         /// first-person prop; for everyone else this resolves to the world model, which is correct.</param>
+        /// <param name="vanillaFlareScale">Size of the vanilla shotgun flare overlay (#680) on top of
+        /// the RVFX flash: the weapon's <see cref="WeaponConfig.VanillaFlareScale"/>, passed by the
+        /// caller. A first-person correction is applied inside. Zero or less plays no
+        /// overlay.</param>
         internal static void Play(
             GameObject weaponInstance,
             WeaponLandmarks landmarks,
@@ -78,54 +97,42 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 shotDirection = default,
             float scale = 1f,
             IY4NGZFpWeapon fpWeapon = null,
-            PlayerControllerB fpHeldBy = null)
+            PlayerControllerB fpHeldBy = null,
+            float vanillaFlareScale = 0f)
         {
             if (weaponInstance == null || landmarks == null)
-            {
-                if (WeaponVfxDiagnostics.Once("play.nullargs"))
-                    WeaponVfxDiagnostics.Emit(
-                        $"Play aborted: weaponInstance={(weaponInstance != null ? weaponInstance.name : "<null>")} " +
-                        $"landmarks={(landmarks != null ? landmarks.ConfigId : "<null>")}.");
                 return;
-            }
 
             Cache.RetireExpired();
 
             // WHICH MODEL IS ON SCREEN. A held weapon exists twice: the networked world-model item at
             // the third-person held-item transform, and — for the local player with first-person
-            // animation running — the FP prop under hand.R. They are metres apart. Resolving the
-            // muzzle off the world model put the burst down and to the left of the viewmodel fist
-            // (REJECTED IN GAME 2026-07-27); the flash went exactly where it was told.
-            //
-            // That routing now lives in WeaponVisualBore, which is the single answer to "where is
-            // the gun on this viewer's screen" for every cosmetic consumer. Moved there 2026-08-01
-            // unchanged — this path has an in-game verdict and the extraction is a no-op for it; the
-            // failure cases below are the same two branches, reported in the same words.
+            // animation running — the FP prop under hand.R. They are metres apart. WeaponVisualBore
+            // is the single answer to "where is the gun on this viewer's screen" for every cosmetic
+            // consumer.
             if (!WeaponVisualBore.TryResolve(
                     weaponInstance, landmarks, fpWeapon, fpHeldBy,
                     out Vector3 origin, out Vector3 direction, out Transform host,
                     out bool firstPerson, out WeaponVisualBoreFailure failure))
             {
-                if (failure == WeaponVisualBoreFailure.NonAuthoritativeHost)
+                if (failure == WeaponVisualBoreFailure.NonAuthoritativeHost && !_hostWarningLogged)
                 {
-                    if (!_hostWarningLogged)
-                    {
-                        _hostWarningLogged = true;
-                        Plugin.Log?.LogWarning(
-                            $"[Y4NGZWeaponVfx] Muzzle flash suppressed: '{weaponInstance.name}' has no child " +
-                            $"named '{landmarks.VisualRootName}', so the muzzle landmark would resolve to the " +
-                            "wrong place. Logged once.");
-                    }
-                }
-                else if (WeaponVfxDiagnostics.Once("play.nobore"))
-                {
-                    WeaponVfxDiagnostics.Emit($"Play aborted: TryGetBore failed on '{weaponInstance.name}'.");
+                    _hostWarningLogged = true;
+                    Plugin.Log?.LogWarning(
+                        $"[Y4NGZWeaponVfx] Muzzle flash suppressed: '{weaponInstance.name}' has no child " +
+                        $"named '{landmarks.VisualRootName}', so the muzzle landmark would resolve to the " +
+                        "wrong place. Logged once.");
                 }
 
                 return;
             }
 
             Spawn(prefabName, origin, direction, shotDirection, host, firstPerson, scale);
+
+            // The vanilla shotgun's flame flare and muzzle light, at the same bore. Held weapons
+            // only: PlayHosted never plays it.
+            if (vanillaFlareScale > 0f)
+                SpawnVanillaFlare(origin, direction, shotDirection, host, firstPerson, vanillaFlareScale);
         }
 
         /// <summary>
@@ -152,13 +159,7 @@ namespace Y4NGZUpgrades.Weapons
             float scale = 1f)
         {
             if (modelRoot == null || landmarks == null)
-            {
-                if (WeaponVfxDiagnostics.Once("playhosted.nullargs"))
-                    WeaponVfxDiagnostics.Emit(
-                        $"PlayHosted aborted: modelRoot={(modelRoot != null ? modelRoot.name : "<null>")} " +
-                        $"landmarks={(landmarks != null ? landmarks.ConfigId : "<null>")}.");
                 return;
-            }
 
             Cache.RetireExpired();
 
@@ -172,11 +173,30 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// Everything from "the origin is decided" onwards, shared by the held-weapon and hosted
-        /// paths. Extracted unchanged from <see cref="Play"/> — this path has an in-game verdict and
-        /// the extraction is deliberately a no-op for it.
+        /// Play the flash at a muzzle the caller placed, on no weapon model at all, behind
+        /// <see cref="WeaponHostingApi.PlayMuzzleFlashAt"/>: no landmarks, no bore resolution and no
+        /// vanilla flare overlay. <paramref name="worldPosition"/> and <paramref name="worldForward"/>
+        /// are already world space; <paramref name="parent"/> only carries the flash, and
+        /// <see cref="Spawn"/>'s host compensation keeps its drawn size independent of the parent's
+        /// scale (Hierarchy scaling), as on a hosted model.
         /// </summary>
-        private static void Spawn(
+        /// <returns>False when the prefab did not resolve, so nothing was drawn.</returns>
+        internal static bool PlayAt(
+            Transform parent,
+            Vector3 worldPosition,
+            Vector3 worldForward,
+            string prefabName,
+            float scale)
+        {
+            Cache.RetireExpired();
+            return Spawn(prefabName, worldPosition, worldForward, Vector3.zero, parent, firstPerson: false, scale: scale);
+        }
+
+        /// <summary>
+        /// Everything from "the origin is decided" onwards, shared by the held-weapon, hosted and
+        /// caller-placed paths. Returns false when the prefab did not resolve, so nothing was drawn.
+        /// </summary>
+        private static bool Spawn(
             string prefabName,
             Vector3 origin,
             Vector3 direction,
@@ -187,43 +207,63 @@ namespace Y4NGZUpgrades.Weapons
         {
             GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
             if (prefab == null)
-            {
-                if (WeaponVfxDiagnostics.Once("play.noprefab"))
-                    WeaponVfxDiagnostics.Emit($"Play aborted: prefab '{prefabName}' did not resolve.");
-                return;
-            }
+                return false;
 
-            Cache.EnforceCapacityForNewInstance();
+            // At the per-prefab cap the oldest live flash of this prefab is replayed in place instead
+            // of being retired into the pool and rented straight back; under it, room is made against
+            // the global cap and a flash is rented. Both caps hold either way.
+            bool recycled = Cache.TryRecycleOldest(
+                prefabName, MaxLiveFlashesPerPrefab, InstanceLifetime, out VfxInstanceCache.Entry flash);
+            if (!recycled)
+                Cache.EnforceCapacityForNewInstance();
 
             // Orient by the shot, not the bore. See the shotDirection parameter note.
             Vector3 facing = shotDirection.sqrMagnitude > 1e-6f ? shotDirection.normalized : direction;
 
             // Per-shot variation. LookRotation alone spawns every flash with an identical roll and
-            // size, and at 750 RPM those overlapping identical petals strobe into what reads as one
-            // static image (Lawson, live, 2026-07-30: "just one static image rather than something
-            // that is reactive towards the actual firing"). A random roll about the bore plus a
-            // small size jitter makes each shot's flash its own event — the same trick the RVFX
-            // demo scenes get from their (stripped) helper scripts' start-rotation randomisation.
+            // size, and at 750 RPM those overlapping identical petals strobe into one static image.
+            // A random roll about the bore plus a small size jitter makes each shot's flash its own
+            // event — the same trick the RVFX demo scenes get from their (stripped) helper scripts'
+            // start-rotation randomisation.
             Quaternion orientation = Quaternion.LookRotation(facing)
                 * Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
             float shotJitter = Random.Range(0.85f, 1.15f);
-            VfxInstanceCache.Entry flash = RentFlash(prefabName, prefab);
+            if (!recycled)
+                flash = RentFlash(prefabName, prefab);
             GameObject instance = flash.Instance;
+            Transform placed = instance.transform;
 
-            // A pooled hierarchy comes back parented to whatever weapon last fired it. Detach and
-            // restore the authored scale FIRST, so the placement math below runs against the same
-            // starting state a fresh Instantiate had — worldPositionStays would otherwise bake the
-            // previous host's scale into localScale and compound per reuse.
-            instance.transform.SetParent(null, worldPositionStays: false);
-            instance.transform.localScale = flash.BaseScale;
-            instance.transform.SetPositionAndRotation(origin, orientation);
-
+            // A pooled hierarchy comes back parented to the cache's parking root, a recycled one to
+            // whatever weapon last fired it. Detach and restore the authored scale FIRST, so the
+            // placement math below runs against the same starting state a fresh Instantiate had —
+            // worldPositionStays would otherwise bake the previous host's scale into localScale and
+            // compound per reuse.
+            //
             // Parent to the host so the flash rides the weapon for its brief life. A flash is a few
             // frames at the muzzle, unlike barrel smoke, which wants world-space simulation so it
             // trails behind instead of rigidly following. In first person the host is the FP prop, so
             // the burst tracks the viewmodel through recoil and the reload rather than the item.
-            if (host != null)
-                instance.transform.SetParent(host, worldPositionStays: true);
+            //
+            // A flash already under this host — recycled on the same gun at full auto, or a
+            // recycled root played with no host — is only re-placed: detaching and
+            // reparenting a 10-15 system hierarchy twice per shot was most of the per-shot cost. A
+            // parked flash sits under the cache's parking root and always takes the full path. The
+            // localScale that reparent would have produced is computed from the host's uniform world
+            // scale; a non-uniform host takes the full path, so the result never differs from it.
+            Vector3 hostedScale;
+            if (placed.parent == host && TryHostCompensatedScale(host, flash.BaseScale, out hostedScale))
+            {
+                placed.SetPositionAndRotation(origin, orientation);
+            }
+            else
+            {
+                placed.SetParent(null, worldPositionStays: false);
+                placed.localScale = flash.BaseScale;
+                placed.SetPositionAndRotation(origin, orientation);
+                if (host != null)
+                    placed.SetParent(host, worldPositionStays: true);
+                hostedScale = placed.localScale;
+            }
 
             // Render wherever the FP prop renders. The prefab carries the layer it was authored on,
             // which suits the world model — that path is proven in game and is deliberately left
@@ -232,56 +272,255 @@ namespace Y4NGZUpgrades.Weapons
             // without hardcoding a layer number, and only where the layer might differ. A pooled
             // instance may still carry a previous FP layer, so the world path restores the authored
             // layers instead of assuming the prefab's are still in place.
-            FlashState flashState = (FlashState)flash.State;
+            ApplyViewLayers(instance, (FlashState)flash.State, firstPerson, host);
+
+            // After reparenting, so it is not undone by worldPositionStays recomputing localScale.
+            // The particle systems use Hierarchy scaling mode, so this scales the effect itself.
+            // shotJitter rides on top of the configured scale so the dial still means what it says.
+            // Always assigned: a recycled flash still carries the previous shot's jittered scale.
+            float effectiveScale = (scale > 0f ? scale : 1f) * shotJitter;
+            placed.localScale = Mathf.Approximately(effectiveScale, 1f) ? hostedScale : hostedScale * effectiveScale;
+
+            // Only an inactive instance is activated: a recycled flash is live and a rented one was
+            // parked active, and a fresh RVFX clone is active from its Instantiate, so on the fire
+            // path this is a fresh clone of an inactive template (the vanilla flare's) alone.
+            if (!instance.activeSelf)
+                instance.SetActive(true);
+            ReplaySystems(flash.Systems);
+
+            if (!recycled)
+                Cache.Track(flash, InstanceLifetime);
+            WeaponVfxHousekeeping.EnsureDriver();
+            return true;
+        }
+
+        /// <summary>Relative spread under which a host's world scale counts as uniform for
+        /// <see cref="TryHostCompensatedScale"/>.</summary>
+        private const float UniformHostScaleTolerance = 1e-4f;
+
+        /// <summary>
+        /// The localScale <c>SetParent(host, worldPositionStays: true)</c> gives a root of
+        /// <paramref name="baseScale"/>, without reparenting (#680 K): <paramref name="baseScale"/>
+        /// over the host's uniform world scale, or <paramref name="baseScale"/> itself with no host.
+        /// False for a degenerate or non-uniform host scale, where that compensation depends on the
+        /// relative rotation; the caller then takes the full detach and reparent.
+        /// </summary>
+        private static bool TryHostCompensatedScale(Transform host, Vector3 baseScale, out Vector3 localScale)
+        {
+            localScale = baseScale;
+            if (host == null)
+                return true;
+
+            Vector3 lossy = host.lossyScale;
+            float uniform = lossy.x;
+            float tolerance = uniform * UniformHostScaleTolerance;
+            if (uniform <= 1e-6f
+                || Mathf.Abs(lossy.y - uniform) > tolerance
+                || Mathf.Abs(lossy.z - uniform) > tolerance)
+                return false;
+
+            localScale = baseScale / uniform;
+            return true;
+        }
+
+        /// <summary>
+        /// First-person size factor for the vanilla flare. In first person the camera sits tens of
+        /// centimetres behind the muzzle, so a flare authored for a shotgun seen from across a room
+        /// (~0.3 m of billboard at the vanilla scale) fills the viewmodel and hides the gun and hand
+        /// (Lawson, 2026-10-26, X18: "an orange unlit blob covering the whole pistol and hand for
+        /// ~130 ms"). Third person keeps the vanilla reference size, where it is seen from metres
+        /// away. Look tuning with no in-game verdict yet; each weapon's size is its
+        /// <see cref="WeaponConfig.VanillaFlareScale"/>, this is the fixed first-person correction under it.
+        /// </summary>
+        private const float FirstPersonFlareScale = 0.35f;
+
+        /// <summary>
+        /// The vanilla shotgun flare overlay (#680): a pooled clone of vanilla's
+        /// <c>BulletParticleFlare</c> (the flame flipbook, plus the inactive <c>FlareLight</c> its
+        /// Lights module copies per particle) played at the RVFX flash's bore and facing.
+        ///
+        /// <b>Placement.</b> The flare is a billboard centred on its transform, so spawning it AT the
+        /// bore put half of it behind the muzzle, over the gun. It is pushed forward along the shot
+        /// by half its world-space start size so the sprite's rear edge sits at the muzzle and the
+        /// flame leaves the barrel. It is then parented to the bore host (the FP prop in first
+        /// person), the same detach/reset/place/parent/scale order <see cref="Spawn"/> uses, so it
+        /// rides the viewmodel through the camera kick instead of hanging in world space where the
+        /// shot left. With no host it stays a world-space root. The particle systems simulate and
+        /// scale in Local space, so the flame is carried along with that transform either way.
+        ///
+        /// It shares the flash cache, so the per-key cap, the global cap, death retirement, the
+        /// in-place recycle at the cap (#680 K), parking and the round-reset <see cref="StopAll"/>
+        /// all cover it; <see cref="VfxInstanceCache"/> reparents to its parking root before
+        /// banking, so a parented flare never dies with its weapon while pooled.
+        /// </summary>
+        private static void SpawnVanillaFlare(
+            Vector3 origin,
+            Vector3 direction,
+            Vector3 shotDirection,
+            Transform host,
+            bool firstPerson,
+            float scale)
+        {
+            GameObject template = WeaponVfxRuntimeAssets.LoadVanillaFlareTemplate();
+            if (template == null)
+                return;
+
+            bool recycled = Cache.TryRecycleOldest(
+                WeaponVfxRuntimeAssets.VanillaShotgunFlare, MaxLiveFlashesPerPrefab, InstanceLifetime,
+                out VfxInstanceCache.Entry flare);
+            if (!recycled)
+                Cache.EnforceCapacityForNewInstance();
+
+            // Same facing and per-shot variation as the RVFX flash; the cone emits along local +Z.
+            Vector3 facing = shotDirection.sqrMagnitude > 1e-6f ? shotDirection.normalized : direction;
+            Quaternion orientation = Quaternion.LookRotation(facing)
+                * Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
+            float shotJitter = Random.Range(0.85f, 1.15f);
+            float fpFactor = firstPerson ? FirstPersonFlareScale : 1f;
+            float effectiveScale = scale * fpFactor * shotJitter;
+            if (!recycled)
+                flare = RentVanillaFlare(template);
+            GameObject instance = flare.Instance;
+            FlashState flareState = (FlashState)flare.State;
+
+            // Half the billboard's world-space edge, so its rear edge sits at the muzzle. The start
+            // size is captured once at template build; BaseScale is the authored transform scale
+            // (the flare's Local scaling mode makes transform scale its size).
+            float worldStartSize = flare.BaseScale.x * effectiveScale * WeaponVfxRuntimeAssets.VanillaFlareStartSizeMax;
+            float forwardOffset = 0.5f * worldStartSize;
+            Vector3 offsetOrigin = origin + facing * forwardOffset;
+
+            // Same order as Spawn: a pooled flare comes back parented to the parking root and a
+            // recycled one to whatever weapon last fired it, so detach and restore the authored
+            // scale FIRST (worldPositionStays would bake the previous host's scale into localScale
+            // and compound per reuse), place in world space, parent, and only then apply the size.
+            // A flare already under this host (recycled on the same gun) is only re-placed;
+            // its size is assigned below either way.
+            Transform placed = instance.transform;
+            bool parented = host != null;
+            if (placed.parent == host)
+            {
+                placed.SetPositionAndRotation(offsetOrigin, orientation);
+            }
+            else
+            {
+                placed.SetParent(null, worldPositionStays: false);
+                placed.localScale = flare.BaseScale;
+                placed.SetPositionAndRotation(offsetOrigin, orientation);
+                if (parented)
+                    placed.SetParent(host, worldPositionStays: true);
+            }
+
+            // ASSIGN, never multiply. worldPositionStays just divided localScale by the host's
+            // lossy scale so the flare keeps its world size, and that compensation is right for the
+            // RVFX flash in Spawn, whose systems use Hierarchy scaling (parent scale reaches the
+            // particles, so the compensated localScale is what keeps the world size). This flare's
+            // systems use Local scaling: Unity sizes the particles from the flare's OWN localScale
+            // and ignores every parent, so the compensated value would draw it at
+            // BaseScale * scale / hostLossyScale (tiny on a small FP prop). Assigning the authored
+            // size times the configured scale makes the drawn size independent of the host's scale;
+            // with no host the transform has no parent and the result is the same as before.
+            placed.localScale = flare.BaseScale * effectiveScale;
+
+            ApplyViewLayers(instance, flareState, firstPerson, host);
+            ApplyFlareLight(flareState);
+
+            // A parked or recycled flare is active; only a fresh clone of the inactive template is
+            // not.
+            if (!instance.activeSelf)
+                instance.SetActive(true);
+            ReplaySystems(flare.Systems);
+
+            if (!recycled)
+                Cache.Track(flare, InstanceLifetime);
+            WeaponVfxHousekeeping.EnsureDriver();
+        }
+
+        /// <summary>
+        /// Global budget on lit vanilla flares (#680 K): a flare's Lights module is switched on only
+        /// when at least this long has passed since the last lit flare from any weapon or shooter.
+        /// Each lit flare spawns ~1.7 real-time HDRP point lights (7 m range, volumetric) for up to
+        /// 0.18 s; at the MX16A4's 12.5 shots/s that kept ~4 alive on average and up to ~15. A
+        /// semi-auto cadence (0.7 s and slower) is never held back; full auto lights about every
+        /// other shot. The flame sprite plays on every shot either way.
+        /// </summary>
+        private const float MinLitFlareIntervalSeconds = 0.15f;
+
+        private static float _lastLitFlareTime = float.NegativeInfinity;
+
+        /// <summary>
+        /// Light the flare's own Lights module at vanilla's own intensity. The intensity is always
+        /// set from the base captured at template build, never from the pooled module's current
+        /// value, so repeated rents of one instance cannot compound; a flare inside the
+        /// <see cref="MinLitFlareIntervalSeconds"/> budget switches the module off (the flame sprite
+        /// stays), and the next lit rent switches it back on. The module is the one cached at clone
+        /// time, not a <c>GetComponent</c> per shot.
+        /// </summary>
+        private static void ApplyFlareLight(FlashState flareState)
+        {
+            if (!flareState.FlareHasLight)
+                return;
+
+            ParticleSystem.LightsModule lights = flareState.FlareLights;
+            float now = Time.time;
+            if (now - _lastLitFlareTime < MinLitFlareIntervalSeconds)
+            {
+                lights.enabled = false;
+                return;
+            }
+
+            _lastLitFlareTime = now;
+            lights.enabled = true;
+            lights.intensityMultiplier = WeaponVfxRuntimeAssets.VanillaFlareBaseLightIntensity;
+        }
+
+        /// <summary>Render wherever the FP prop renders, or put the authored layers back. See the
+        /// layer note in <see cref="Spawn"/>. A flash re-fired on the same FP prop already carries
+        /// that layer (#680 K), so the recursive walk is skipped unless the host, its layer or the
+        /// instance's own layer moved.</summary>
+        private static void ApplyViewLayers(GameObject instance, FlashState flashState, bool firstPerson, Transform host)
+        {
             if (firstPerson && host != null)
             {
-                SetLayerRecursively(instance, host.gameObject.layer);
+                int layer = host.gameObject.layer;
+                if (flashState.LayersDirty
+                    && flashState.AppliedLayer == layer
+                    && flashState.AppliedLayerHost == host
+                    && instance.layer == layer)
+                    return;
+
+                SetLayerRecursively(instance, layer);
                 flashState.LayersDirty = true;
+                flashState.AppliedLayer = layer;
+                flashState.AppliedLayerHost = host;
             }
             else if (flashState.LayersDirty)
             {
                 int cursor = 0;
                 RestoreLayersRecursively(instance, flashState.AuthoredLayers, ref cursor);
                 flashState.LayersDirty = false;
+                flashState.AppliedLayerHost = null;
             }
+        }
 
-            // After reparenting, so it is not undone by worldPositionStays recomputing localScale.
-            // The particle systems use Hierarchy scaling mode, so this scales the effect itself.
-            // shotJitter rides on top of the configured scale so the dial still means what it says.
-            float effectiveScale = (scale > 0f ? scale : 1f) * shotJitter;
-            if (!Mathf.Approximately(effectiveScale, 1f))
-                instance.transform.localScale *= effectiveScale;
-
-            instance.SetActive(true);
-            ParticleSystem[] systems = flash.Systems;
+        /// <summary>
+        /// Restart every cached system from its first frame. <see cref="VfxInstanceCache.Entry.Systems"/>
+        /// is <c>GetComponentsInChildren(true)</c> on the clone — the root and every descendant
+        /// system — so each is visited once, non-recursively, the impact bursts' pattern (#680 K);
+        /// the recursive form restarted every descendant once per ancestor. Stop-and-clear rather
+        /// than a bare Clear: a recycled flash is still playing, and Play on a playing system does
+        /// not rewind it, so its time-zero bursts would never fire again. A banked system is
+        /// already stopped.
+        /// </summary>
+        private static void ReplaySystems(ParticleSystem[] systems)
+        {
             for (int i = 0; i < systems.Length; i++)
             {
                 if (systems[i] == null)
                     continue;
-                systems[i].Clear(true);
-                systems[i].Play(true);
+                systems[i].Stop(false, ParticleSystemStopBehavior.StopEmittingAndClear);
+                systems[i].Play(false);
             }
-
-            // The single most valuable line in the whole run: it says the effect existed, where it
-            // was, and what it was made of. Composed once, only when diagnostics are on.
-            if (WeaponVfxDiagnostics.Once("play.instance"))
-            {
-                WeaponVfxDiagnostics.Emit(
-                    $"Muzzle flash fired. prefab='{prefabName}' " +
-                    $"source={WeaponVfxRuntimeAssets.SourceFor(prefabName) ?? "<unknown>"} " +
-                    $"model={(firstPerson ? "fp-prop" : "world")} origin={origin.ToString("F3")} " +
-                    $"boreDir={direction.ToString("F3")} facing={facing.ToString("F3")} scale={scale:F2} " +
-                    $"host='{(host != null ? host.name : "<none>")}'" +
-                    WeaponVfxDiagnostics.DescribeBoreAlignment(host, direction) + " " +
-                    WeaponVfxDiagnostics.DescribeInstance(instance, origin));
-                WeaponVfxDiagnostics.SampleAliveOverTime(instance, "play.instance");
-            }
-
-            if (WeaponVfxDiagnostics.Once("play.renderstate"))
-                WeaponVfxDiagnostics.Emit(WeaponVfxDiagnostics.DescribeCameraRenderState());
-
-            Cache.Track(flash, InstanceLifetime);
-            WeaponVfxHousekeeping.EnsureDriver();
         }
 
         /// <summary>Effect-owned pooled state: the prefab's authored per-child layers (preorder,
@@ -291,6 +530,16 @@ namespace Y4NGZUpgrades.Weapons
         {
             public int[] AuthoredLayers;
             public bool LayersDirty;
+
+            /// <summary>The FP layer last applied and the host it came from, while
+            /// <see cref="LayersDirty"/> (#680 K).</summary>
+            public int AppliedLayer;
+            public Transform AppliedLayerHost;
+
+            /// <summary>Vanilla flare only: its root system's Lights module, resolved once at clone
+            /// time (#680 K), and whether that module has a light template to drive at all.</summary>
+            public ParticleSystem.LightsModule FlareLights;
+            public bool FlareHasLight;
         }
 
         /// <summary>
@@ -298,19 +547,28 @@ namespace Y4NGZUpgrades.Weapons
         /// prefab, walking its particle hierarchy, capturing authored layers — happens only on a
         /// pool miss; per shot we only move, relayer, clear and replay the cached systems.
         /// </summary>
-        private static VfxInstanceCache.Entry RentFlash(
-            string prefabName,
-            GameObject prefab,
-            Transform stagingParent = null)
+        private static VfxInstanceCache.Entry RentFlash(string prefabName, GameObject prefab)
         {
             if (Cache.TryRent(prefabName, out VfxInstanceCache.Entry flash))
                 return flash;
 
-            // The fire path never passes a parent, so its clone stays byte-identical; only the
-            // round-start prewarm stages the clone under an inactive root (#385).
-            GameObject instance = stagingParent != null
-                ? Object.Instantiate(prefab, stagingParent)
+            return CreateFlash(prefabName, prefab, parkingRoot: null);
+        }
+
+        /// <summary>Clone one flash hierarchy and capture what every later replay needs. The fire
+        /// path passes no parent, so its clone stays byte-identical and <see cref="Spawn"/> places
+        /// it and activates it if its template was inactive. The round-start prewarm passes the
+        /// cache's <see cref="VfxInstanceCache.ParkingRoot"/> (#680 K): the clone is activated
+        /// there, once, now, and the <see cref="VfxInstanceCache.Bank"/> that follows in the same
+        /// call stops and clears whatever its play-on-awake systems started, so the first
+        /// activation lands on a prewarm frame and nothing plays at the parking spot.</summary>
+        private static VfxInstanceCache.Entry CreateFlash(string prefabName, GameObject prefab, Transform parkingRoot)
+        {
+            GameObject instance = parkingRoot != null
+                ? Object.Instantiate(prefab, parkingRoot)
                 : Object.Instantiate(prefab);
+            if (parkingRoot != null && !instance.activeSelf)
+                instance.SetActive(true);
             var layers = new List<int>();
             CaptureLayersRecursively(instance, layers);
 
@@ -324,33 +582,117 @@ namespace Y4NGZUpgrades.Weapons
             };
         }
 
-        /// <summary>
-        /// Bank one inactive instance of every flash prefab before the first shot (#385), so the
-        /// first <c>Play</c> of a round rents from the pool instead of paying the clone and
-        /// hierarchy walk on a rendered frame. Clones are created under an inactive
-        /// <paramref name="stagingParent"/> and deactivated before the cache banks them, so nothing
-        /// ever plays or draws. Idempotent: an already-banked prefab is rented and re-banked.
-        /// Returns how many prefabs were cycled through the pool.
-        /// </summary>
-        internal static int Prewarm(Transform stagingParent)
+        /// <summary><see cref="RentFlash"/> for the vanilla flare overlay.</summary>
+        private static VfxInstanceCache.Entry RentVanillaFlare(GameObject template)
         {
-            int warmed = 0;
+            if (Cache.TryRent(WeaponVfxRuntimeAssets.VanillaShotgunFlare, out VfxInstanceCache.Entry flare))
+                return flare;
+
+            return CreateVanillaFlare(template, parkingRoot: null);
+        }
+
+        /// <summary>
+        /// <see cref="CreateFlash"/> for the vanilla flare overlay. The template is hidden
+        /// (HideAndDontSave) and <c>Object.Instantiate</c> copies hideFlags, so every clone is reset
+        /// to an ordinary scene object: DontSave would let a live flare outlive a scene load the way
+        /// no other live flash does (parked ones outlive it under the DontDestroyOnLoad parking
+        /// root, and <see cref="StopAll"/> ends them). The template is also inactive, so a
+        /// fire-path clone is the one instance <see cref="Spawn"/>'s activation rule still
+        /// activates. Its root system's Lights module is cached here for
+        /// <see cref="ApplyFlareLight"/> (#680 K).
+        /// </summary>
+        private static VfxInstanceCache.Entry CreateVanillaFlare(GameObject template, Transform parkingRoot)
+        {
+            VfxInstanceCache.Entry flare = CreateFlash(WeaponVfxRuntimeAssets.VanillaShotgunFlare, template, parkingRoot);
+            flare.Instance.hideFlags = HideFlags.None;
+
+            ParticleSystem root = flare.Instance.GetComponent<ParticleSystem>();
+            if (root != null)
+            {
+                var state = (FlashState)flare.State;
+                state.FlareLights = root.lights;
+                state.FlareHasLight = state.FlareLights.light != null;
+            }
+
+            return flare;
+        }
+
+        /// <summary>Round-start banked copies (#680 K) of a flash prefab no full-auto weapon fires.</summary>
+        private const int PrewarmPerOtherFlashPrefab = 2;
+
+        /// <summary>Round-start banked vanilla flares (#680 K). A flare is dead within ~0.2 s, so
+        /// even 750 RPM keeps about three alive.</summary>
+        private const int PrewarmVanillaFlares = 3;
+
+        /// <summary>The flash cache's <see cref="VfxInstanceCache.Epoch"/>: moves on every
+        /// <see cref="StopAll"/>, which ends a prewarm that is still spreading over frames.</summary>
+        internal static int PrewarmEpoch => Cache.Epoch;
+
+        /// <summary>
+        /// Clone and park ONE more instance toward the round-start working set (#385, #680 K), or
+        /// return false when the set is complete or the pool is full. The set is what a sustained
+        /// burst would otherwise clone on rendered frames: <see cref="MaxLiveFlashesPerPrefab"/> of
+        /// each flash prefab a full-auto weapon fires (the MX16A4's flash02), so the cap is reached
+        /// from the pool and then recycles in place; <see cref="PrewarmPerOtherFlashPrefab"/> of
+        /// every other flash prefab; and <see cref="PrewarmVanillaFlares"/> flares when the template
+        /// resolved. 8 + 2 + 2 + 3 = 15 sits under the pooled cap of 24, which
+        /// <see cref="VfxInstanceCache.PoolHasRoom"/> enforces regardless. Each clone is made under
+        /// the cache's active parking root, so it pays its one activation here, on a prewarm frame,
+        /// and is banked in the same call, which parks it with its systems stopped and cleared: it
+        /// never plays or draws, and the first shots rent it active. Already-banked instances
+        /// count, so a second run in one round only tops up. <see cref="WeaponVfxPrewarm"/> paces
+        /// the calls over frames.
+        /// </summary>
+        internal static bool PrewarmNext()
+        {
+            if (!Cache.PoolHasRoom)
+                return false;
+
             for (int i = 0; i < PrewarmPrefabNames.Length; i++)
             {
                 string prefabName = PrewarmPrefabNames[i];
+                if (Cache.PooledCount(prefabName) >= PrewarmTargetFor(prefabName))
+                    continue;
+
                 GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
                 if (prefab == null)
                     continue;
 
-                VfxInstanceCache.Entry flash = RentFlash(prefabName, prefab, stagingParent);
-                flash.Instance.SetActive(false);
-                Cache.Track(flash, 0f);
-                warmed++;
+                Cache.Bank(CreateFlash(prefabName, prefab, Cache.ParkingRoot));
+                return true;
             }
 
-            // A zero lifetime expires immediately, and Release unparents and banks the instance.
-            Cache.RetireExpired();
-            return warmed;
+            if (Cache.PooledCount(WeaponVfxRuntimeAssets.VanillaShotgunFlare) < PrewarmVanillaFlares)
+            {
+                GameObject flareTemplate = WeaponVfxRuntimeAssets.LoadVanillaFlareTemplate();
+                if (flareTemplate != null)
+                {
+                    Cache.Bank(CreateVanillaFlare(flareTemplate, Cache.ParkingRoot));
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        /// <summary>The working-set size for one flash prefab: the per-prefab live cap when any
+        /// registered full-auto weapon fires it, otherwise <see cref="PrewarmPerOtherFlashPrefab"/>.
+        /// Round start only.</summary>
+        private static int PrewarmTargetFor(string prefabName)
+        {
+            foreach (WeaponConfig config in WeaponCatalog.AllRegistered())
+            {
+                if (config == null || config.FireMode != WeaponFireMode.FullAutoHitscan)
+                    continue;
+
+                string fired = string.IsNullOrWhiteSpace(config.MuzzleFlashPrefabName)
+                    ? WeaponVfxRuntimeAssets.MuzzleFlash01
+                    : config.MuzzleFlashPrefabName;
+                if (fired == prefabName)
+                    return MaxLiveFlashesPerPrefab;
+            }
+
+            return PrewarmPerOtherFlashPrefab;
         }
 
         private static readonly string[] PrewarmPrefabNames =
@@ -380,56 +722,6 @@ namespace Y4NGZUpgrades.Weapons
                 RestoreLayersRecursively(root.transform.GetChild(i).gameObject, layers, ref cursor);
         }
 
-        /// <summary>
-        /// Diagnostic isolation test: spawn the flash unparented, a fixed distance straight in front
-        /// of the camera, and report it.
-        ///
-        /// This separates two questions the in-weapon path cannot: <b>does the effect render at
-        /// all</b>, and <b>is it placed where you can see it</b>. These are RVFX effects authored for
-        /// a rifle and mounted on a pistol with no scaling pass, so "renders correctly, 13 cm from
-        /// the camera, at rifle scale" is a live possibility that looks exactly like "renders
-        /// nothing". Ignores the live cap and the landmark contract on purpose — it is testing the
-        /// asset, not the mounting.
-        /// </summary>
-        internal static void PlayIsolatedInFrontOfCamera(string prefabName, float distance = 1.5f)
-        {
-            Camera camera = WeaponVfxDiagnostics.ResolveViewCamera();
-            if (camera == null)
-            {
-                Plugin.Log?.LogWarning("[Y4NGZWeaponVfx] Isolation test skipped: no camera resolved.");
-                return;
-            }
-
-            GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
-            if (prefab == null)
-            {
-                Plugin.Log?.LogWarning(
-                    $"[Y4NGZWeaponVfx] Isolation test skipped: prefab '{prefabName}' did not resolve.");
-                return;
-            }
-
-            Vector3 origin = camera.transform.position + camera.transform.forward * distance;
-            GameObject instance = Object.Instantiate(prefab, origin, camera.transform.rotation);
-            instance.SetActive(true);
-            PlayAllSystems(instance);
-
-            // Unconditional: this only runs from a deliberate key press, so it always reports. At
-            // Message level for the same reason WeaponVfxDiagnostics.Emit is — Info reaches no file
-            // on the profile this is actually run on.
-            Plugin.Log?.LogMessage(
-                $"[Y4NGZWeaponVfx] ISOLATION TEST prefab='{prefabName}' " +
-                $"source={WeaponVfxRuntimeAssets.SourceFor(prefabName) ?? "<unknown>"} " +
-                $"distance={distance:F2}m unparented " +
-                WeaponVfxDiagnostics.DescribeInstance(instance, origin));
-            Plugin.Log?.LogMessage($"[Y4NGZWeaponVfx] {WeaponVfxDiagnostics.DescribeCameraRenderState()}");
-            WeaponVfxDiagnostics.SampleAliveOverTime(instance, "isolation:" + prefabName);
-
-            // Systems deliberately not tracked: this is backstop-only retirement, so the instance
-            // holds for the full 6 s — longer than a real flash — whether or not it is still
-            // emitting, because the point is to have time to actually look at it.
-            Cache.Track(instance, null, 6f);
-        }
-
         private static void SetLayerRecursively(GameObject root, int layer)
         {
             if (root == null)
@@ -438,19 +730,6 @@ namespace Y4NGZUpgrades.Weapons
             root.layer = layer;
             for (int i = 0; i < root.transform.childCount; i++)
                 SetLayerRecursively(root.transform.GetChild(i).gameObject, layer);
-        }
-
-        private static ParticleSystem[] PlayAllSystems(GameObject instance)
-        {
-            ParticleSystem[] systems = instance.GetComponentsInChildren<ParticleSystem>(true);
-            for (int i = 0; i < systems.Length; i++)
-            {
-                if (systems[i] == null)
-                    continue;
-                systems[i].Clear(true);
-                systems[i].Play(true);
-            }
-            return systems;
         }
 
         /// <summary>

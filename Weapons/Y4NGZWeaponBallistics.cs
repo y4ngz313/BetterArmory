@@ -66,6 +66,9 @@ namespace Y4NGZUpgrades.Weapons
         /// sweep covers the grapple range and nothing else. The value it replaced was <b>10 m</b>,
         /// which gave every shot a ten-metre lever arm that let enemies standing beside and behind
         /// the shooter enter the tube.
+        ///
+        /// An enemy close enough that the sweep STARTS inside it is reported at distance 0 with no
+        /// usable point, and is resolved against <see cref="EnemyTubeHits"/> instead (#660).
         /// </summary>
         private const float EnemyCastBackoffMeters = 1f;
 
@@ -79,6 +82,23 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Reused so a sustained-fire weapon does not allocate per shot.</summary>
         private static readonly RaycastHit[] EnemyHits = new RaycastHit[16];
         private static readonly List<WeaponHit> HitsThisShot = new List<WeaponHit>(16);
+
+        /// <summary>Pass-1 verdicts, one per <see cref="EnemyHits"/> slot, for
+        /// <see cref="EnemyHitSelection.Choose"/> (#660).</summary>
+        private static readonly EnemyHitSelection.Candidate[] EnemyCandidates =
+            new EnemyHitSelection.Candidate[EnemyHits.Length];
+
+        /// <summary>Where each valid candidate is struck and what takes its force, parallel to
+        /// <see cref="EnemyCandidates"/>; read only at the index <c>Choose</c> returns.</summary>
+        private static readonly EnemyCandidateTarget[] EnemyCandidateTargets =
+            new EnemyCandidateTarget[EnemyHits.Length];
+
+        /// <summary>
+        /// The forward tube a start-inside collider must lie in to count (#660): the enemy colliders
+        /// overlapping a capsule of the cast radius from the muzzle to the pellet's reach. Filled
+        /// at most once per pellet segment, and only when the sweep reported a start-inside hit.
+        /// </summary>
+        private static readonly Collider[] EnemyTubeHits = new Collider[16];
 
         /// <summary>
         /// One force application per enemy PER PELLET (#286). This list was <c>HitEnemiesThisShot</c>
@@ -111,6 +131,33 @@ namespace Y4NGZUpgrades.Weapons
         private static readonly List<EnemyAI> SilverKillsThisShot = new List<EnemyAI>(2);
 
         /// <summary>
+        /// Fractional enemy force owed per creature (#675), shared by every weapon that sets
+        /// <see cref="WeaponConfig.EnemyForce"/>: the X18's half a shovel blow per round alternates
+        /// 0, 1 on each creature on its own. Host only (clients never apply enemy damage). Pruned of
+        /// dead and destroyed creatures before each use, forgotten when a hit kills, cleared at round
+        /// start and on disconnect (<see cref="ResetEnemyForceCarry"/>).
+        /// </summary>
+        private static readonly EnemyForceCarry<UnityEngine.Object> FractionalForceCarry =
+            new EnemyForceCarry<UnityEngine.Object>();
+
+        private static readonly System.Predicate<UnityEngine.Object> EnemyGoneCheck = IsEnemyGone;
+
+        /// <summary>One creature's pellets in the shot being resolved on a capped weapon (#675).</summary>
+        private struct ShotForceEntry
+        {
+            public UnityEngine.Object Key;
+            public EnemyAICollisionDetect Detect;
+            public IHittable Hittable;
+            public Vector3 Direction;
+            public int Sum;
+            public float Nearest;
+        }
+
+        /// <summary>Per-creature pellet force of the shot in flight, reused so a shot allocates nothing;
+        /// filled by <see cref="RecordShotForce"/>, drained by <see cref="FlushShotForce"/>.</summary>
+        private static readonly List<ShotForceEntry> ShotForceThisShot = new List<ShotForceEntry>(8);
+
+        /// <summary>
         /// Resolve one shot on this client. Returns one impact per pellet for cosmetic consumers —
         /// a surface hit, or an enemy hit flagged with <see cref="WeaponHit.HitEnemy"/> when the
         /// pellet reached a creature first (#116), never both. The returned list is reused between
@@ -130,6 +177,12 @@ namespace Y4NGZUpgrades.Weapons
         /// damage-side effect — Hollow Point, Silver Bullets, and Long Barrel's reach and falloff —
         /// also needs the host's own switches; a host that refuses Long Barrel resolves enemy damage
         /// over the authored range while the shot still looks longer.
+        ///
+        /// <b>Shot redirects (#543).</b> A redirect has no collider, so a pellet whose world ray
+        /// reaches a live entry is carried out of its linked exit with the range it has left, at
+        /// most <see cref="IShotRedirectProvider.MaxRedirects"/> times. Every peer follows its own
+        /// provider's chain, so the authority split above is untouched: enemies before and after a
+        /// redirect take host damage, a player beyond one takes victim-local damage.
         /// </summary>
         internal static List<WeaponHit> ResolveShot(
             Y4NGZWeaponBase weapon,
@@ -143,6 +196,7 @@ namespace Y4NGZUpgrades.Weapons
         {
             HitsThisShot.Clear();
             SilverKillsThisShot.Clear();
+            ShotForceThisShot.Clear();
 
             if (config == null)
                 return HitsThisShot;
@@ -174,97 +228,135 @@ namespace Y4NGZUpgrades.Weapons
                 silverBullets = lgu.SilverBullets && BetterArmory.LguFirearmBridge.HostAppliesSilverBullets();
             }
 
-            // Diagnostic-only (#111). Collapsing the cone puts every pellet on the aim axis, which
-            // turns the probe's pass criteria into geometric identities instead of statistics — the
-            // shot ray can then be measured directly rather than inferred from a pattern. Read once
-            // per shot, so a pellet cannot disagree with its own siblings mid-pattern. It overrides
-            // the resolved cone rather than the authored one, so the probe still zeroes a bloomed
-            // shot fired on the move.
-            float spreadDegrees = WeaponVfxDiagnostics.AimProbeZeroSpread
-                ? 0f
-                : Mathf.Max(0f, effectiveSpreadDegrees);
+            float spreadDegrees = Mathf.Max(0f, effectiveSpreadDegrees);
+
+            // One lookup per shot: with no live redirect anywhere every pellet below takes the
+            // plain casts.
+            IShotRedirectProvider redirects = ExternalWeapons.LiveShotRedirect;
+            ShotRedirect first = default;
+            bool hasFirstRedirect = false;
+            int shotSegments = 1;
 
             for (int i = 0; i < pellets; i++)
             {
                 Vector3 direction = ApplySpread(forward, spreadDegrees, seed, i);
 
-                bool rayHit = Physics.Raycast(origin, direction, out RaycastHit hit, range, worldMask,
-                    QueryTriggerInteraction.Ignore);
+                // A pellet that enters a redirect carries on out of its linked exit, so it is
+                // traced in segments: segment 0 from the muzzle, one more per redirect. Only where it
+                // finally stops is reported, so the wall an entry sits on takes no impact.
+                Vector3 segOrigin = origin;
+                Vector3 segDir = direction;
+                float travelled = 0f;
+                float remaining = range;
+                int n = 0;
 
-                // Pass-through guard, required by the camera-authoritative origin (#111). The ray
-                // now starts AT the camera instead of 45 cm below it, so whenever the player's head
-                // is clipping geometry — a doorframe, a railing, a stair nose — the origin is inside
-                // that collider and physics answers with a hit at ~0 m. That would put every impact
-                // burst on the inside of the player's own face, closer than the 0.05 m near clip can
-                // even draw. The old offset hid this by starting the ray somewhere else; treat it as
-                // the pellet passing through instead.
-                bool hitWorld = rayHit && hit.distance >= MinimumImpactDistance;
-                if (rayHit && !hitWorld && WeaponVfxDiagnostics.Once("fire.passthrough"))
+                while (true)
                 {
-                    WeaponVfxDiagnostics.Emit(
-                        $"Pellet passed through '{(hit.collider != null ? hit.collider.name : "<none>")}' at " +
-                        $"{hit.distance:F3} m — inside the pass-through guard ({MinimumImpactDistance:F2} m), " +
-                        "so no impact was registered. Expected when the camera is clipping geometry.");
-                }
+                    bool rayHit = Physics.Raycast(segOrigin, segDir, out RaycastHit hit, remaining, worldMask,
+                        QueryTriggerInteraction.Ignore);
 
-                // How far this pellet actually got. Enemy resolution is bounded by it, so nothing
-                // takes damage through the wall the round stopped at (#116). Never beyond
-                // enemyRange, which is the full range unless the host refused Long Barrel.
-                float reach = Mathf.Min(hitWorld ? hit.distance : range, enemyRange);
+                    // Pass-through guard, required by the camera-authoritative origin. The ray starts
+                    // AT the camera, so whenever the player's head is clipping geometry — a doorframe,
+                    // a railing, a stair nose — the origin is inside that collider and physics answers
+                    // with a hit at ~0 m. That would put every impact burst on the inside of the
+                    // player's own face, closer than the 0.05 m near clip can even draw; treat it as
+                    // the pellet passing through instead. Segment 0 only: a later segment starts just
+                    // off the redirect's exit, so a close hit there is real, such as a blocked exit.
+                    bool hitWorld = rayHit && (n > 0 || hit.distance >= MinimumImpactDistance);
 
-                EnemyPelletHit enemy = LegacyEnemySpherecast
-                    ? default(EnemyPelletHit)
-                    : ResolvePelletEnemies(
-                        weapon, config, origin, direction, reach, applyEnemyDamage, firedBy,
-                        enemyRange, damageMultiplier, silverBullets, seed, i);
+                    // The pellet enters a redirect ahead of it unless something in front of the
+                    // entry stops it first; the wall the entry sits on never does.
+                    ShotRedirect redirect = default;
+                    bool throughRedirect = redirects != null
+                        && n < redirects.MaxRedirects
+                        && redirects.TryRedirect(segOrigin, segDir, remaining, rayHit, hit.point, hit.distance, out redirect);
 
-                // An enemy nearer than the wall means the pellet stopped in the enemy, so the
-                // surface impact never happens: WeaponImpactEffects suppresses its concrete burst
-                // on HitEnemy, and the creature blood/spark work (#120, #121) reads this point and
-                // normal instead of re-tracing the shot.
-                if (enemy.Hit)
-                {
-                    HitsThisShot.Add(new WeaponHit
+                    // How far this segment actually got. Enemy resolution is bounded by it, so nothing
+                    // takes damage through the wall the round stopped at (#116) or behind the redirect
+                    // it went into. Never beyond enemyRange in total, which is the full range unless
+                    // the host refused Long Barrel.
+                    float segmentEnd = throughRedirect ? redirect.Consumed : (hitWorld ? hit.distance : remaining);
+                    float reach = Mathf.Min(segmentEnd, enemyRange - travelled);
+
+                    if (WeaponHitResolutionDiagnostics.Enabled)
                     {
-                        Point = enemy.Point,
-                        Normal = enemy.Normal,
-                        Collider = enemy.Collider,
-                        Distance = enemy.Distance,
-                        HitEnemy = true,
-                        SurfaceIndex = WeaponSurfaceClassifier.UnknownSurface,
-                    });
-                }
-                else if (hitWorld)
-                {
-                    HitsThisShot.Add(new WeaponHit
+                        WeaponHitResolutionDiagnostics.Segment(
+                            config.Id, seed, i, n, applyEnemyDamage, firedBy, segOrigin, segDir,
+                            rayHit, hitWorld, hit, segmentEnd, reach);
+                    }
+
+                    EnemyPelletHit enemy = !LegacyEnemySpherecast && reach > 0f
+                        ? ResolvePelletEnemies(
+                            weapon, config, segOrigin, segDir, reach, travelled, applyEnemyDamage, firedBy,
+                            enemyRange, damageMultiplier, silverBullets, seed, i)
+                        : default(EnemyPelletHit);
+
+                    if (WeaponHitResolutionDiagnostics.Enabled)
+                        WeaponHitResolutionDiagnostics.FlushInventories();
+
+                    // An enemy nearer than the wall or the redirect means the pellet stopped in the
+                    // enemy, so the surface impact never happens: WeaponImpactEffects suppresses its
+                    // concrete burst on HitEnemy, and the creature blood/spark work (#120, #121) reads
+                    // this point and normal instead of re-tracing the shot.
+                    if (enemy.Hit)
                     {
-                        Point = hit.point,
-                        Normal = hit.normal,
-                        Collider = hit.collider,
-                        Distance = hit.distance,
-                        HitEnemy = false,
-                        SurfaceIndex = WeaponSurfaceClassifier.ResolveSurfaceIndex(hit.collider),
-                    });
+                        HitsThisShot.Add(new WeaponHit
+                        {
+                            Point = enemy.Point,
+                            Normal = enemy.Normal,
+                            Collider = enemy.Collider,
+                            Distance = enemy.Distance,
+                            HitEnemy = true,
+                            SurfaceIndex = WeaponSurfaceClassifier.UnknownSurface,
+                        });
+                        break;
+                    }
+
+                    if (throughRedirect)
+                    {
+                        if (!hasFirstRedirect)
+                        {
+                            first = redirect;
+                            hasFirstRedirect = true;
+                        }
+                        travelled += redirect.Consumed;
+                        remaining -= redirect.Consumed;
+                        segOrigin = redirect.ExitOrigin;
+                        segDir = redirect.ExitDirection;
+                        n++;
+                        continue;
+                    }
+
+                    if (hitWorld)
+                    {
+                        HitsThisShot.Add(new WeaponHit
+                        {
+                            Point = hit.point,
+                            Normal = hit.normal,
+                            Collider = hit.collider,
+                            Distance = travelled + hit.distance,
+                            HitEnemy = false,
+                            SurfaceIndex = WeaponSurfaceClassifier.ResolveSurfaceIndex(hit.collider),
+                        });
+                    }
+
+                    break;
                 }
 
-                // Pellet 0 carries the aim measurement: it is the shot's own axis, and the rest of
-                // the pattern is drawn around it. One bool test per shot when diagnostics are off.
-                if (i == 0 && WeaponVfxDiagnostics.Enabled)
-                {
-                    WeaponVfxDiagnostics.SampleShotAim(
-                        origin,
-                        direction,
-                        hitWorld,
-                        hit.point,
-                        hit.distance,
-                        hitWorld ? hit.collider : null,
-                        config.Id,
-                        spreadDegrees,
-                        firedBy);
-                }
+                if (n + 1 > shotSegments)
+                    shotSegments = n + 1;
             }
 
-            ResolveLocalPlayerDamage(config, origin, forward, firedBy);
+            // Capped weapons (#675): each creature the pellets reached takes ONE hit, the summed force
+            // held to its vanilla distance band. Host only: the list is only ever filled where damage
+            // applies.
+            if (ShotForceThisShot.Count > 0)
+                FlushShotForce(config, firedBy, damageMultiplier, silverBullets, seed);
+
+            if (shotSegments > 1)
+                redirects.ReportShotThrough(first, config.Id, shotSegments);
+
+            ResolveLocalPlayerDamage(config, origin, forward, firedBy, redirects, range);
 
             if (LegacyEnemySpherecast && applyEnemyDamage)
                 ResolveEnemyDamageLegacy(
@@ -322,9 +414,21 @@ namespace Y4NGZUpgrades.Weapons
         ///
         /// This runs on every client, and each client only ever damages itself — which is exactly
         /// how vanilla's shotgun does it, and why no extra networking is needed here.
+        ///
+        /// <b>Through redirects (#543).</b> When the muzzle check misses and the shot's un-spread axis
+        /// enters a redirect (the pellet rule, over <paramref name="range"/>), the same check runs
+        /// again from each exit, at most <see cref="IShotRedirectProvider.MaxRedirects"/> times, with the
+        /// distance already travelled counted towards range and falloff. The first segment that
+        /// reaches the player damages them, so a shot never damages them twice. Nothing is traced
+        /// unless this client has a victim candidate and a redirect is live.
         /// </summary>
         private static void ResolveLocalPlayerDamage(
-            WeaponConfig config, Vector3 origin, Vector3 forward, PlayerControllerB firedBy)
+            WeaponConfig config,
+            Vector3 origin,
+            Vector3 forward,
+            PlayerControllerB firedBy,
+            IShotRedirectProvider redirects,
+            float range)
         {
             PlayerControllerB localPlayer = GameNetworkManager.Instance?.localPlayerController;
             if (localPlayer == null || localPlayer.isPlayerDead || localPlayer.playerCollider == null)
@@ -334,26 +438,59 @@ namespace Y4NGZUpgrades.Weapons
             if (firedBy != null && firedBy == localPlayer)
                 return;
 
+            if (TryDamageLocalPlayer(config, localPlayer, origin, forward, 0f) || redirects == null)
+                return;
+
+            int worldMask = WorldMask;
+            Vector3 segOrigin = origin;
+            Vector3 segDir = forward;
+            float travelled = 0f;
+            float remaining = range;
+            for (int n = 0; n < redirects.MaxRedirects; n++)
+            {
+                bool rayHit = Physics.Raycast(segOrigin, segDir, out RaycastHit hit, remaining, worldMask,
+                    QueryTriggerInteraction.Ignore);
+                if (!redirects.TryRedirect(segOrigin, segDir, remaining, rayHit, hit.point, hit.distance,
+                        out ShotRedirect redirect))
+                    return;
+
+                travelled += redirect.Consumed;
+                remaining -= redirect.Consumed;
+                segOrigin = redirect.ExitOrigin;
+                segDir = redirect.ExitDirection;
+                if (TryDamageLocalPlayer(config, localPlayer, segOrigin, segDir, travelled))
+                    return;
+            }
+        }
+
+        /// <summary>
+        /// One friendly-fire check from <paramref name="origin"/> along <paramref name="direction"/>,
+        /// <paramref name="travelled"/> metres into the shot. True when the shot reached the local
+        /// player, which ends the search: a shot damages its victim at most once.
+        /// </summary>
+        private static bool TryDamageLocalPlayer(
+            WeaponConfig config, PlayerControllerB localPlayer, Vector3 origin, Vector3 direction, float travelled)
+        {
             Vector3 closest = localPlayer.playerCollider.ClosestPoint(origin);
             Vector3 toPlayer = closest - origin;
-            float distance = toPlayer.magnitude;
+            float distance = travelled + toPlayer.magnitude;
             if (distance > config.MaxRangeMeters)
-                return;
+                return false;
 
-            if (Vector3.Angle(forward, toPlayer) > 30f)
-                return;
+            if (Vector3.Angle(direction, toPlayer) > 30f)
+                return false;
 
             if (Physics.Linecast(origin, closest, WorldMask, QueryTriggerInteraction.Ignore))
-                return;
+                return false;
 
             int damage = DamageAtDistance(config, distance);
             if (damage <= 0)
-                return;
+                return false;
 
             // Late Game Upgrades Bullet Resistance (#435), once for this shot, on the victim's own
             // client, which is the only one that knows its rank. This is the ballistics hit path, so
-            // the flame thrower and the grenade launcher never reach it; vanilla shotguns and turrets
-            // keep LGU's own reduction, since nothing here patches DamagePlayer.
+            // the flamethrower never reaches it; vanilla shotguns and turrets keep LGU's own
+            // reduction, since nothing here patches DamagePlayer.
             int resisted = BetterArmory.LguFirearmBridge.ResolveIncomingFirearmDamage(damage);
             if (resisted > 0)
             {
@@ -364,10 +501,11 @@ namespace Y4NGZUpgrades.Weapons
                     CauseOfDeath.Gunshots,
                     0,
                     fallDamage: false,
-                    forward * 30f);
+                    direction * 30f);
             }
 
             ApplyShotFeedback(distance);
+            return true;
         }
 
         /// <summary>Camera shake and ears ringing scale with how close the muzzle was, as vanilla's
@@ -384,7 +522,8 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        /// <summary>The nearest enemy a single pellet reached. Since #288 that is also the ONLY
+        /// <summary>The enemy collider a single pellet stopped in: the nearest damageable one it
+        /// reached, else the nearest cosmetic-only one (#660). Since #288 that is also the ONLY
         /// enemy the pellet damages, so this carries both the damage target and the point the
         /// blood/spark burst belongs on — they can no longer disagree.</summary>
         private struct EnemyPelletHit
@@ -394,6 +533,17 @@ namespace Y4NGZUpgrades.Weapons
             public Vector3 Normal;
             public Collider Collider;
             public float Distance;
+        }
+
+        /// <summary>What pass 1 resolved for one valid enemy candidate (#660): where it is struck —
+        /// for a start-inside one the resolved point, not the sweep's — and the components pass 2
+        /// reuses without a second lookup.</summary>
+        private struct EnemyCandidateTarget
+        {
+            public Vector3 Point;
+            public Vector3 Normal;
+            public EnemyAICollisionDetect Detect;
+            public IHittable Hittable;
         }
 
         /// <summary>
@@ -433,6 +583,36 @@ namespace Y4NGZUpgrades.Weapons
         /// shape — and it is an accepted behavior change, documented in
         /// <c>docs/weapons/README.md</c>.
         ///
+        /// <b>Damageable first (#660).</b> The pellet stops in the nearest candidate that can take
+        /// the hit, and only when none can does it stop in the nearest one that cannot. A candidate
+        /// is cosmetic-only when it has no <c>IHittable</c>, or its <c>EnemyAICollisionDetect</c> is
+        /// grounded-only (vanilla's <c>IHittable.Hit</c> refuses there without touching the enemy) or
+        /// has no <c>mainScript</c>. Ranking by distance alone let such a collider in front of a live
+        /// hitbox take the pellet: the burst drew and <c>Hit</c> did nothing. A cosmetic-only
+        /// candidate still stops the pellet for the blood/spark burst when nothing damageable was
+        /// reached, and never takes <c>Hit</c>. Death is deliberately not a ranking input: on the
+        /// host an earlier pellet can kill the front creature mid-shot while a non-host shooter still
+        /// ranks it alive, so their bursts and the host's damage would part ways. It is still one
+        /// creature per pellet, because the ranking returns one index:
+        /// <see cref="EnemyHitSelection.Choose"/>, kept Unity-free so
+        /// <c>verification/EnemyHitSelectionChecks</c> can hold it.
+        ///
+        /// <b>A sweep that starts inside a collider (#660).</b> Physics reports that collider at
+        /// distance 0 with its point at the world origin. Vanilla treats it as a non-hit, and so did
+        /// this method, which dropped exactly the creature pressed against the muzzle — the one the
+        /// back-off sphere starts inside. It now counts only when its resolved point lies ahead of
+        /// the camera and the collider lies in the forward tube (<see cref="EnemyTubeHits"/>), a
+        /// capsule of the cast radius from the muzzle out to <paramref name="reach"/>; one that only
+        /// overlaps the back-off behind the camera still skips. The point is the collider's exact
+        /// closest to a probe one radius ahead of the muzzle, facing back along the pellet; a
+        /// collider with no exact closest point (anything but a box, sphere, capsule or convex mesh)
+        /// never counts, because an approximate point need not lie on the collider at all. The
+        /// forward test is separate from the tube because a reach shorter than the radius pulls the
+        /// tube's near cap back past the camera. When the tube overlap fills its buffer, a collider
+        /// missing from it counts if its point is ahead and within the tube's near sphere. An
+        /// accepted one faces the same holder and occlusion tests as any other candidate;
+        /// <see cref="EnemyHitSelection.AcceptStartInside"/> holds the decision.
+        ///
         /// <see cref="Physics.SphereCastNonAlloc"/> does NOT sort its results, so "nearest" is a
         /// min over the valid hits rather than index 0.
         ///
@@ -442,6 +622,14 @@ namespace Y4NGZUpgrades.Weapons
         /// <paramref name="falloffRange"/> is the shot's Long Barrel range, which is also what the
         /// damage falloff stretches over. <paramref name="damageMultiplier"/> and
         /// <paramref name="silverBullets"/> are already vetted by the host (#443).
+        ///
+        /// <b>Redirected segments (#543).</b> A pellet that went through a redirect resolves each segment
+        /// from that segment's own <paramref name="origin"/> and <paramref name="direction"/>, so
+        /// the back-off and the occlusion linecast are relative to where the segment starts; a
+        /// back-off sphere reaching behind the exit wall is refused by that linecast.
+        /// <paramref name="travelled"/> is how far the pellet came before this segment: it is added
+        /// to the reported distance and to the falloff, so a shot through a redirect does not land
+        /// as if fresh from the muzzle.
         /// </summary>
         private static EnemyPelletHit ResolvePelletEnemies(
             Y4NGZWeaponBase weapon,
@@ -449,6 +637,7 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 origin,
             Vector3 direction,
             float reach,
+            float travelled,
             bool applyDamage,
             PlayerControllerB firedBy,
             float falloffRange,
@@ -476,86 +665,305 @@ namespace Y4NGZUpgrades.Weapons
                 EnemyMask,
                 QueryTriggerInteraction.Collide);
 
-            int worldMask = WorldMask;
-            float nearest = float.MaxValue;
-            int nearestIndex = -1;
-            EnemyAICollisionDetect nearestDetect = null;
+            // Diagnostic-only (#660): read once so a pellet cannot flip mid-resolution. Nothing below
+            // that is gated on it feeds back into selection or damage.
+            bool diag = WeaponHitResolutionDiagnostics.Enabled;
+            if (diag)
+                WeaponHitResolutionDiagnostics.CastHeader(
+                    ray.origin, direction, radius, reach + EnemyCastBackoffMeters, count, EnemyHits.Length);
 
-            // Pass 1: pick the nearest VALID enemy hit. Nothing is damaged in here, because the
-            // sweep's results arrive in physics order and the first creature the pellet reached can
-            // be at any index.
+            int worldMask = WorldMask;
+
+            // Where a start-inside collider is struck from, and the near end of the forward tube: one
+            // radius ahead of the muzzle, so the tube's near cap stops at the muzzle (#660). A reach
+            // shorter than the radius pulls it back past the camera, which is why an accepted point
+            // must also lie ahead of the origin. The tube itself is overlapped lazily, at most once,
+            // by the first start-inside hit that needs it.
+            Vector3 probe = origin + direction * Mathf.Min(radius, reach);
+            int tubeCount = -1;
+
+            // Pass 1: judge every hit; EnemyHitSelection.Choose picks the one the pellet stops in.
+            // Nothing is damaged in here, because the sweep's results arrive in physics order and the
+            // first creature the pellet reached can be at any index.
             for (int i = 0; i < count; i++)
             {
+                EnemyCandidates[i] = default;
+
                 Transform hitTransform = EnemyHits[i].transform;
                 if (hitTransform == null)
+                {
+                    if (diag)
+                        WeaponHitResolutionDiagnostics.Candidate(i, EnemyHits[i], origin, worldMask, "skip:noTransform");
                     continue;
+                }
 
-                EnemyAICollisionDetect detect = hitTransform.GetComponent<EnemyAICollisionDetect>();
+                EnemyAICollisionDetect detect = ResolveEnemyHitbox(hitTransform, out IHittable hittable);
                 if (detect == null)
+                {
+                    if (diag)
+                        WeaponHitResolutionDiagnostics.Candidate(i, EnemyHits[i], origin, worldMask, "skip:noDetect");
                     continue;
+                }
 
                 if (weapon != null && weapon.HeldByEnemy != null && weapon.HeldByEnemy == detect.mainScript)
+                {
+                    if (diag)
+                        WeaponHitResolutionDiagnostics.Candidate(i, EnemyHits[i], origin, worldMask, "skip:holder");
                     continue; // an enemy holding the gun does not shoot itself
+                }
 
-                // distance 0 means the cast started inside the collider — vanilla treats that as a
-                // non-hit rather than a point-blank hit, and so do we.
-                if (EnemyHits[i].distance == 0f)
-                    continue;
+                // distance 0 means the cast started inside the collider, with the point at the world
+                // origin. Vanilla treats that as a non-hit; here it is a point-blank hit only when its
+                // exact closest point is ahead of the camera and the collider is in the forward tube,
+                // so a creature at the muzzle registers and one only overlapping the back-off behind
+                // the camera does not (#660). EnemyHitSelection.AcceptStartInside makes the decision.
+                Vector3 point = EnemyHits[i].point;
+                Vector3 normal = EnemyHits[i].normal;
+                bool startInside = EnemyHits[i].distance == 0f;
+                string diagStartInside = "no";
+                if (startInside)
+                {
+                    Collider collider = EnemyHits[i].collider;
+                    if (tubeCount < 0)
+                    {
+                        tubeCount = Physics.OverlapCapsuleNonAlloc(
+                            probe,
+                            origin + direction * reach,
+                            radius,
+                            EnemyTubeHits,
+                            EnemyMask,
+                            QueryTriggerInteraction.Collide);
+                    }
+
+                    bool exactPoint = TryClosestPointOn(collider, probe, out point);
+                    normal = -direction;
+                    float forward = Vector3.Dot(point - origin, direction);
+                    bool inTube = InEnemyTube(collider, tubeCount);
+                    bool tubeSaturated = tubeCount == EnemyTubeHits.Length;
+                    bool accepted = EnemyHitSelection.AcceptStartInside(
+                        exactPoint, forward, inTube, tubeSaturated, (point - probe).sqrMagnitude, radius * radius);
+                    if (diag)
+                    {
+                        // "(saturated)" marks the verdicts the near-sphere fallback decided.
+                        bool fallback = tubeSaturated && !inTube;
+                        diagStartInside = !exactPoint
+                            ? "unsupported"
+                            : accepted
+                                ? (fallback ? "front(saturated)" : "front")
+                                : (fallback ? "behind(saturated)" : "behind");
+                    }
+
+                    if (!accepted)
+                    {
+                        if (diag)
+                        {
+                            // An unsupported collider has no point to report, so the line falls back
+                            // to the sweep's own.
+                            WeaponHitResolutionDiagnostics.Candidate(
+                                i, EnemyHits[i], origin, worldMask,
+                                exactPoint ? "skip:startInsideBehind" : "skip:startInsideUnsupported",
+                                diagStartInside, exactPoint ? point : (Vector3?)null);
+                        }
+                        continue;
+                    }
+                }
 
                 // Kept from the old cast: the sphere's edge can clear a corner its centre-line
                 // cannot, and the sweep is now bounded by the pellet's reach rather than a flat
-                // 25 m, so this is the second of two guards against damage through geometry.
-                if (Physics.Linecast(origin, EnemyHits[i].point, worldMask, QueryTriggerInteraction.Ignore))
-                    continue;
-
-                float distance = Vector3.Distance(origin, EnemyHits[i].point);
-                if (distance >= nearest)
-                    continue;
-
-                nearest = distance;
-                nearestIndex = i;
-                nearestDetect = detect;
-            }
-
-            if (nearestIndex < 0)
-                return result;
-
-            result.Hit = true;
-            result.Point = EnemyHits[nearestIndex].point;
-            result.Normal = EnemyHits[nearestIndex].normal;
-            result.Collider = EnemyHits[nearestIndex].collider;
-            result.Distance = nearest;
-
-            // Pass 2: the pellet stops in that creature. The cosmetic burst above and the damage
-            // below are the same collider by construction (#288).
-            if (applyDamage
-                && EnemyHits[nearestIndex].transform.TryGetComponent(out IHittable hittable)
-                && !(nearestDetect.mainScript != null
-                    && HitEnemiesThisPellet.Contains(nearestDetect.mainScript)))
-            {
-                int force = LguFirearmMath.DitherForce(
-                    ForceAtDistance(config, nearest, falloffRange), damageMultiplier, seed, pelletIndex);
-                if (force > 0 // authored "does not damage creatures", not a floor (#286)
-                    && hittable.Hit(force, direction, firedBy, playHitSFX: true))
+                // 25 m, so this is the second of two guards against damage through geometry. A
+                // start-inside candidate is tested at its resolved point like any other.
+                if (Physics.Linecast(origin, point, worldMask, QueryTriggerInteraction.Ignore))
                 {
-                    if (nearestDetect.mainScript != null)
-                        HitEnemiesThisPellet.Add(nearestDetect.mainScript);
-                    // Only a pellet that registered a hit may kill, as with LGU's own postfix.
-                    if (silverBullets)
-                        KillWithSilverBullets(nearestDetect.mainScript);
+                    if (diag)
+                    {
+                        WeaponHitResolutionDiagnostics.Candidate(
+                            i, EnemyHits[i], origin, worldMask, "skip:blocked", diagStartInside, point);
+                    }
+                    continue;
+                }
+
+                EnemyHitCosmeticReason cosmetic = ClassifyHittable(hittable);
+                EnemyCandidates[i] = new EnemyHitSelection.Candidate
+                {
+                    Valid = true,
+                    Damageable = cosmetic == EnemyHitCosmeticReason.None,
+                    Distance = Vector3.Distance(origin, point),
+                };
+                EnemyCandidateTargets[i] = new EnemyCandidateTarget
+                {
+                    Point = point,
+                    Normal = normal,
+                    Detect = detect,
+                    Hittable = hittable,
+                };
+                if (diag)
+                {
+                    WeaponHitResolutionDiagnostics.Candidate(
+                        i, EnemyHits[i], origin, worldMask, "valid", diagStartInside, point, cosmetic);
                 }
             }
 
-            if (result.Hit && WeaponVfxDiagnostics.Once("fire.enemycast"))
+            if (diag)
+                WeaponHitResolutionDiagnostics.Overlaps(ray.origin, origin, radius, EnemyMask);
+
+            int chosen = EnemyHitSelection.Choose(EnemyCandidates, count);
+            if (chosen < 0)
             {
-                WeaponVfxDiagnostics.Emit(
-                    $"Enemy cast (#116) radius={radius:F2}m backoff={EnemyCastBackoffMeters:F2}m " +
-                    $"reach={reach:F2}m candidates={count} nearest={result.Distance:F2}m " +
-                    $"force={ForceAtDistance(config, result.Distance, falloffRange)} applyDamage={applyDamage} " +
-                    $"collider='{(result.Collider != null ? result.Collider.name : "<none>")}'.");
+                if (diag)
+                    WeaponHitResolutionDiagnostics.Result(-1, default, false, 0f, 0f, 0, null);
+                return result;
+            }
+
+            bool damageable = EnemyCandidates[chosen].Damageable;
+            float nearest = EnemyCandidates[chosen].Distance;
+            EnemyCandidateTarget target = EnemyCandidateTargets[chosen];
+            EnemyAICollisionDetect chosenDetect = target.Detect;
+            result.Hit = true;
+            result.Point = target.Point;
+            result.Normal = target.Normal;
+            result.Collider = EnemyHits[chosen].collider;
+            result.Distance = travelled + nearest;
+
+            // Pass 2: the pellet stops in that collider. The cosmetic burst above and the damage
+            // below are the same collider by construction (#288); a cosmetic-only one takes no Hit.
+            string diagOutcome = null;
+            int diagForce = 0;
+            if (applyDamage
+                && damageable
+                && !(chosenDetect.mainScript != null
+                    && HitEnemiesThisPellet.Contains(chosenDetect.mainScript)))
+            {
+                bool fractional = config.EnemyForce.HasValue;
+                if (!fractional && IsShotCapped(config))
+                {
+                    // Capped weapon (#675): this pellet only adds its base force to its creature's
+                    // shot total; FlushShotForce lands one capped hit after the pellet loop.
+                    int pelletForce = ForceAtDistance(config, result.Distance, falloffRange);
+                    RecordShotForce(chosenDetect, target.Hittable, direction, pelletForce, result.Distance);
+                    if (chosenDetect.mainScript != null)
+                        HitEnemiesThisPellet.Add(chosenDetect.mainScript);
+                    if (diag)
+                    {
+                        diagForce = pelletForce;
+                        diagOutcome = "deferred(cap)";
+                    }
+                }
+                else
+                {
+                    float previousCarry = 0f;
+                    int force = fractional
+                        ? ConsumeFractionalForce(config.EnemyForce.Value, damageMultiplier, chosenDetect, out previousCarry)
+                        : LguFirearmMath.DitherForce(
+                            ForceAtDistance(config, result.Distance, falloffRange), damageMultiplier, seed, pelletIndex);
+                    // Called exactly once; the return value is captured so the diagnostic can report it.
+                    // A fractional weapon calls Hit even for a zero blow: the creature is still alerted
+                    // and hears the shot, like a zero melee blow (#675).
+                    bool registered = (force > 0 || fractional) // authored "does not damage creatures", not a floor (#286)
+                        && target.Hittable.Hit(force, direction, firedBy, playHitSFX: true);
+                    if (fractional)
+                    {
+                        // A rejected hit dealt nothing and alerted nothing: the creature still owes it.
+                        if (!registered)
+                            FractionalForceCarry.Restore(EnemyForceKey(chosenDetect), previousCarry);
+                        ForgetIfDead(chosenDetect);
+                    }
+                    if (diag)
+                    {
+                        diagForce = force;
+                        diagOutcome = force <= 0 && !fractional ? "force0" : registered ? "Hit=true" : "Hit=false";
+                    }
+
+                    if (registered)
+                    {
+                        HitConfirmNet.ServerConfirmRemoteShooter(firedBy, HitConfirmKind.Gun, force);
+                        if (chosenDetect.mainScript != null)
+                            HitEnemiesThisPellet.Add(chosenDetect.mainScript);
+                        // Only a pellet that registered a hit may kill, as with LGU's own postfix.
+                        if (silverBullets)
+                            KillWithSilverBullets(chosenDetect.mainScript);
+                    }
+                }
+            }
+            else if (diag)
+            {
+                diagOutcome = !applyDamage
+                    ? "notCalled(client)"
+                    : !damageable
+                        ? "notCalled(cosmetic)"
+                        : "notCalled(dedupe)";
+            }
+
+            if (diag)
+            {
+                WeaponHitResolutionDiagnostics.Result(
+                    chosen, EnemyHits[chosen], damageable, nearest, result.Distance, diagForce, diagOutcome);
             }
 
             return result;
+        }
+
+        /// <summary>
+        /// The hitbox behind one sweep hit: the <c>EnemyAICollisionDetect</c> that names the creature,
+        /// and the <c>IHittable</c> that takes the force (null when there is none). Both are looked up
+        /// on the hit transform itself, as vanilla's shotgun does. This is the only place that lookup
+        /// lives, so a parent/child fallback is a change here and nowhere else.
+        /// </summary>
+        private static EnemyAICollisionDetect ResolveEnemyHitbox(Transform hitTransform, out IHittable hittable)
+        {
+            hittable = null;
+            EnemyAICollisionDetect detect = hitTransform.GetComponent<EnemyAICollisionDetect>();
+            if (detect != null)
+                hitTransform.TryGetComponent(out hittable);
+            return detect;
+        }
+
+        /// <summary>Damageable or cosmetic-only (#660), from what <see cref="ResolveEnemyHitbox"/>
+        /// found. The rule itself is <see cref="EnemyHitSelection.Classify"/>, which deliberately
+        /// takes nothing the shot itself can change, so the enemy's death is not read here.</summary>
+        private static EnemyHitCosmeticReason ClassifyHittable(IHittable hittable)
+        {
+            if (!(hittable is EnemyAICollisionDetect detect))
+            {
+                return EnemyHitSelection.Classify(
+                    hasHittable: hittable != null,
+                    hittableIsDetect: false,
+                    onlyCollideWhenGrounded: false,
+                    alwaysAllowHitting: false,
+                    hasMainScript: false);
+            }
+
+            return EnemyHitSelection.Classify(
+                hasHittable: true,
+                hittableIsDetect: true,
+                onlyCollideWhenGrounded: detect.onlyCollideWhenGrounded,
+                alwaysAllowHitting: detect.alwaysAllowHitting,
+                hasMainScript: detect.mainScript != null);
+        }
+
+        /// <summary>Whether <paramref name="collider"/> is among the first <paramref name="tubeCount"/>
+        /// entries of <see cref="EnemyTubeHits"/>, by reference.</summary>
+        private static bool InEnemyTube(Collider collider, int tubeCount)
+        {
+            for (int k = 0; k < tubeCount; k++)
+            {
+                if (ReferenceEquals(EnemyTubeHits[k], collider))
+                    return true;
+            }
+
+            return false;
+        }
+
+        /// <summary>The exact point on <paramref name="collider"/> nearest <paramref name="probe"/>.
+        /// <see cref="Collider.ClosestPoint"/> supports only box, sphere, capsule and convex mesh
+        /// colliders and logs an error on any other; those return false with no point at all
+        /// (<paramref name="point"/> is then meaningless), never an approximation such as the
+        /// collider's bounds, which a start-inside hit must not be struck at (#660).</summary>
+        private static bool TryClosestPointOn(Collider collider, Vector3 probe, out Vector3 point)
+        {
+            bool supported = collider is BoxCollider || collider is SphereCollider || collider is CapsuleCollider
+                || (collider is MeshCollider mesh && mesh.convex);
+            point = supported ? collider.ClosestPoint(probe) : default;
+            return supported;
         }
 
         /// <summary>
@@ -583,6 +991,109 @@ namespace Y4NGZUpgrades.Weapons
             if (!enemy.enemyType.canBeDestroyed)
                 enemy.enemyType.canBeDestroyed = true;
             enemy.KillEnemy(destroy: true);
+        }
+
+        /// <summary>Whether <paramref name="config"/> caps the force one shot lands on one creature (#675).</summary>
+        private static bool IsShotCapped(WeaponConfig config) =>
+            config.EnemyShotForceCapNear > 0 || config.EnemyShotForceCapMid > 0 || config.EnemyShotForceCapFar > 0;
+
+        /// <summary>A band cap of 0 is "uncapped" in that band.</summary>
+        private static int CapOrUncapped(int cap) => cap > 0 ? cap : int.MaxValue;
+
+        /// <summary>What a creature's carry is keyed by: its <c>EnemyAI</c>, else the hitbox itself, so a
+        /// creature's several colliders share one fraction.</summary>
+        private static UnityEngine.Object EnemyForceKey(EnemyAICollisionDetect detect) =>
+            detect.mainScript != null ? (UnityEngine.Object)detect.mainScript : detect;
+
+        /// <summary>A destroyed creature, or one that is dead: its carry has nothing left to owe.</summary>
+        private static bool IsEnemyGone(UnityEngine.Object key) =>
+            key == null || (key is EnemyAI enemy && enemy.isEnemyDead);
+
+        /// <summary>
+        /// Whole force a fractional weapon (<see cref="WeaponConfig.EnemyForce"/>) deals this hit
+        /// (#675): the flat force times the host's Hollow Point multiplier joins the creature's carry.
+        /// Dead and destroyed creatures are pruned first, so the carry never outlives its creature.
+        /// </summary>
+        private static int ConsumeFractionalForce(
+            float enemyForce, float damageMultiplier, EnemyAICollisionDetect detect, out float previous)
+        {
+            FractionalForceCarry.Prune(EnemyGoneCheck);
+            return FractionalForceCarry.Consume(EnemyForceKey(detect), enemyForce * damageMultiplier, out previous);
+        }
+
+        /// <summary>A creature the hit just killed owes nothing more (#675).</summary>
+        private static void ForgetIfDead(EnemyAICollisionDetect detect)
+        {
+            EnemyAI enemy = detect.mainScript;
+            if (enemy != null && enemy.isEnemyDead)
+                FractionalForceCarry.Forget(enemy);
+        }
+
+        /// <summary>Clears every creature's fractional carry (#675). Round start and disconnect, beside
+        /// <c>FlamethrowerStreamDriver.ResetEnemyTouches</c>.</summary>
+        internal static void ResetEnemyForceCarry() => FractionalForceCarry.Clear();
+
+        /// <summary>Adds one pellet's base force to its creature's entry for this shot (#675).</summary>
+        private static void RecordShotForce(
+            EnemyAICollisionDetect detect, IHittable hittable, Vector3 direction, int pelletForce, float distance)
+        {
+            UnityEngine.Object key = EnemyForceKey(detect);
+            for (int i = 0; i < ShotForceThisShot.Count; i++)
+            {
+                ShotForceEntry entry = ShotForceThisShot[i];
+                if (entry.Key != key)
+                    continue;
+
+                entry.Sum += pelletForce;
+                if (distance < entry.Nearest)
+                    entry.Nearest = distance;
+                ShotForceThisShot[i] = entry;
+                return;
+            }
+
+            ShotForceThisShot.Add(new ShotForceEntry
+            {
+                Key = key,
+                Detect = detect,
+                Hittable = hittable,
+                Direction = direction,
+                Sum = pelletForce,
+                Nearest = distance,
+            });
+        }
+
+        /// <summary>
+        /// Lands each creature's capped force once (#675), host only, after the pellet loop: the pellet
+        /// forces summed, held to the vanilla distance band of the nearest pellet, then the Hollow
+        /// Point dither. Silver Bullets run on a registered hit, as on the per-pellet path.
+        /// </summary>
+        private static void FlushShotForce(
+            WeaponConfig config, PlayerControllerB firedBy, float damageMultiplier, bool silverBullets, uint seed)
+        {
+            int near = CapOrUncapped(config.EnemyShotForceCapNear);
+            int mid = CapOrUncapped(config.EnemyShotForceCapMid);
+            int far = CapOrUncapped(config.EnemyShotForceCapFar);
+            bool diag = WeaponHitResolutionDiagnostics.Enabled;
+            for (int i = 0; i < ShotForceThisShot.Count; i++)
+            {
+                ShotForceEntry entry = ShotForceThisShot[i];
+                int capped = FirearmEnemyForceRules.CapShotForce(entry.Sum, entry.Nearest, near, mid, far);
+                int force = LguFirearmMath.DitherForce(capped, damageMultiplier, seed, i);
+                bool registered = force > 0 && entry.Hittable.Hit(force, entry.Direction, firedBy, playHitSFX: true);
+                if (diag)
+                {
+                    Plugin.Log?.LogMessage(
+                        $"{WeaponHitResolutionDiagnostics.LogPrefix} FLUSH weapon={config.Id} seed={seed} creature={i} " +
+                        $"pelletSum={entry.Sum} nearest={entry.Nearest:F3} cap={capped} force={force} " +
+                        $"hit={(force <= 0 ? "force0" : registered ? "Hit=true" : "Hit=false")}");
+                }
+                if (registered) HitConfirmNet.ServerConfirmRemoteShooter(firedBy, HitConfirmKind.Gun, force);
+
+                if (registered && silverBullets)
+                    KillWithSilverBullets(entry.Detect.mainScript);
+            }
+
+            ShotForceThisShot.Clear();
         }
 
         /// <summary>
@@ -641,10 +1152,30 @@ namespace Y4NGZUpgrades.Weapons
                     continue; // one hit per enemy per shot
 
                 float distance = Vector3.Distance(origin, EnemyHits[i].point);
-                int force = LguFirearmMath.DitherForce(
-                    ForceAtDistance(config, distance, range), damageMultiplier, seed, i);
-                if (force <= 0 || !hittable.Hit(force, forward, firedBy, playHitSFX: true))
+                // A fractional weapon takes the same per-creature carry as the shot path, and its zero
+                // blow still calls Hit (#675); a legacy shot already hits each creature once.
+                bool fractional = config.EnemyForce.HasValue;
+                // The pellet path never reaches a cosmetic-only hitbox, and vanilla's Hit refuses one
+                // without notifying the creature, so a fractional weapon must not spend its carry on it.
+                if (fractional && ClassifyHittable(hittable) != EnemyHitCosmeticReason.None)
                     continue;
+                float previousCarry = 0f;
+                int force = fractional
+                    ? ConsumeFractionalForce(config.EnemyForce.Value, damageMultiplier, detect, out previousCarry)
+                    : LguFirearmMath.DitherForce(
+                        ForceAtDistance(config, distance, range), damageMultiplier, seed, i);
+                bool registered = (force > 0 || fractional)
+                    && hittable.Hit(force, forward, firedBy, playHitSFX: true);
+                if (fractional)
+                {
+                    // A rejected hit dealt nothing and alerted nothing: the creature still owes it.
+                    if (!registered)
+                        FractionalForceCarry.Restore(EnemyForceKey(detect), previousCarry);
+                    ForgetIfDead(detect);
+                }
+                if (!registered)
+                    continue;
+                HitConfirmNet.ServerConfirmRemoteShooter(firedBy, HitConfirmKind.Gun, force);
 
                 if (detect.mainScript != null)
                     HitEnemiesThisPellet.Add(detect.mainScript);

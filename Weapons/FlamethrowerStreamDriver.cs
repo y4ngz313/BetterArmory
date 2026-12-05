@@ -81,6 +81,26 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        /// <summary>
+        /// The stream's player burn (#675 D7): every player in the cone but the holder takes
+        /// <see cref="PlayerDamage"/> at most once per <see cref="PlayerIntervalSeconds"/>, by default
+        /// the molotov pool's 8 HP every 0.5 s, through the pool's burn route
+        /// (<see cref="MolotovNet.SendBurn"/>, a Burning death). Ground fire never burns players.
+        /// Mutable statics for the same reason as the enemy rate: <c>ArmoryContentConfig</c> applies
+        /// them before any driver exists. Only the host's values are ever read.
+        /// </summary>
+        internal static int PlayerDamage { get; private set; } = FlamethrowerPlayerBurnRules.DefaultPlayerDamage;
+        internal static float PlayerIntervalSeconds { get; private set; } = FlamethrowerPlayerBurnRules.DefaultIntervalSeconds;
+
+        /// <summary>Damage clamps to [0, <see cref="FlamethrowerPlayerBurnRules.MaxPlayerDamage"/>]
+        /// (0 disables the player burn); the interval goes through
+        /// <see cref="FlamethrowerPlayerBurnRules.ClampInterval"/>.</summary>
+        internal static void SetPlayerBurn(int damage, float intervalSeconds)
+        {
+            PlayerDamage = Mathf.Clamp(damage, 0, FlamethrowerPlayerBurnRules.MaxPlayerDamage);
+            PlayerIntervalSeconds = FlamethrowerPlayerBurnRules.ClampInterval(intervalSeconds);
+        }
+
         internal const float AimSendInterval = 0.1f;
         internal const float AimTimeout = 0.25f;
         internal const float ReloadDuration = 4.2f;
@@ -109,14 +129,8 @@ namespace Y4NGZUpgrades.Weapons
 
         private static readonly List<FlamethrowerStreamDriver> Instances =
             new List<FlamethrowerStreamDriver>();
-        // The handlers are bound to a CustomMessagingManager, not to the NetworkManager (#390).
-        // Netcode's NetworkManager survives a leave-and-rejoin as the same object, but
-        // Initialize() builds a NEW CustomMessagingManager on every StartHost/StartClient, so a
-        // guard on the manager alone leaves every Use/Aim/Reload/State/GroundFire handler hanging
-        // off the dead messaging object: the fire animation still plays locally and nothing else
-        // happens. Reported in the wild as the unofficial Thunderstore patch
-        // Lanzallamas/FlamethrowerReconnectFix, whose diagnosis matched this source.
-        private static CustomMessagingManager _registeredMessaging;
+        // Registration latch: see NamedMessageLatch (#536).
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
         private static NetworkManager _callbackManager;
 
         private ShotgunItem _shotgun;
@@ -146,6 +160,15 @@ namespace Y4NGZUpgrades.Weapons
         private GameObject _streamObject;
         private Transform _streamMuzzle;
         private AudioSource _streamAudio;
+        private AudioSource _streamCueAudio;
+        private AudioSource _reloadAudio;
+        // Audio owns its edges separately: prediction/teardown must never gate replicated visuals.
+        private bool _streamAudioFiring;
+        private bool _streamAudioSuppressed;
+        private ulong _streamAudioHolderId = ulong.MaxValue;
+        private bool _reloadAudioStateKnown;
+        private bool _reloadAudioSuppressed;
+        private ulong _reloadAudioHolderId = ulong.MaxValue;
         private float _nextEffectResolveTime;
         private Transform _cachedEffectMuzzle;
         private bool _cachedEffectMuzzleIsFirstPerson;
@@ -162,8 +185,14 @@ namespace Y4NGZUpgrades.Weapons
         private float _appliedSizeScale = float.NaN;
         private float _appliedBrightness = float.NaN;
         private float _streamAudioVolume = 1f;
-        private static readonly int EmissiveColorId = Shader.PropertyToID("_EmissiveColor");
-        private static readonly int EmissionColorId = Shader.PropertyToID("_EmissionColor");
+
+        // A holder of their own, so this type's static constructor makes no engine call:
+        // ArmoryContentConfig.ApplyToCatalogs sets the damage statics above in processes without one.
+        private static class ShaderIds
+        {
+            internal static readonly int EmissiveColor = Shader.PropertyToID("_EmissiveColor");
+            internal static readonly int EmissionColor = Shader.PropertyToID("_EmissionColor");
+        }
 
         private float _nextScorchSampleTime;
         private float _lastScorchSampleTime;
@@ -194,6 +223,8 @@ namespace Y4NGZUpgrades.Weapons
         private void OnDestroy()
         {
             Instances.Remove(this);
+            StopStreamAudio();
+            StopReloadAudio();
             // A normal release detaches the cosmetic tail from the lowering weapon.
             if (_streamObject != null)
                 Destroy(_streamObject);
@@ -201,6 +232,8 @@ namespace Y4NGZUpgrades.Weapons
 
         private void OnDisable()
         {
+            StopStreamAudio();
+            StopReloadAudio();
             if (_localTriggerHeld)
                 SetLocalUse(false);
             ResetLocalInput();
@@ -242,6 +275,9 @@ namespace Y4NGZUpgrades.Weapons
 
             if (IsServer())
                 ServerTick();
+
+            UpdateStreamAudio(_replicatedFiring);
+            UpdateReloadAudio();
 
             if (_replicatedFiring)
                 EnsureEffects();
@@ -304,9 +340,7 @@ namespace Y4NGZUpgrades.Weapons
             // would pass into the surface the flame is washing over.
             _streamReach = hit.distance;
 
-            float spacing = Plugin.ScorchMarkSpacing != null
-                ? Mathf.Max(0.05f, Plugin.ScorchMarkSpacing.Value)
-                : FlamethrowerScorchDecals.DefaultMinSpacing;
+            float spacing = FlamethrowerScorchDecals.DefaultMinSpacing;
 
             // The anchor deliberately does NOT follow the hit point. Holding still keeps charging one
             // spot; sweeping walks off the anchor and restarts, which is what spaces a trail of marks.
@@ -324,10 +358,7 @@ namespace Y4NGZUpgrades.Weapons
             _scorchDwellNormal = hit.normal;
             _scorchDwellSurface = ResolveHitRenderer(hit);
 
-            float required = Plugin.ScorchMarkDwellSeconds != null
-                ? Mathf.Max(0.05f, Plugin.ScorchMarkDwellSeconds.Value)
-                : ScorchDwellSeconds;
-            if (_scorchDwellSeconds < required)
+            if (_scorchDwellSeconds < ScorchDwellSeconds)
                 return;
 
             FlamethrowerScorchDecals.Spawn(_scorchDwellPoint, _scorchDwellNormal, _scorchDwellSurface);
@@ -373,6 +404,8 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             _localTriggerHeld = firing;
+            if (firing)
+                _streamAudioSuppressed = false;
             CrosshairSignals.SetContinuousStream(firing);
             _shotgun.isBeingUsed = firing;
             ResolveAim(probeFirstPerson: true, out Vector3 origin, out Vector3 direction);
@@ -380,7 +413,7 @@ namespace Y4NGZUpgrades.Weapons
             WeaponFirstPersonAnimation.SetContinuousFiring(_weapon, _shotgun.playerHeldBy, firing);
 
             if (!firing)
-                ApplyReplicatedState(false, _replicatedReloading, _shotgun.shellsLoaded, 0);
+                ApplyReplicatedState(false, _replicatedReloading, _shotgun.shellsLoaded, 0, authoritative: false);
         }
 
         internal bool TryBeginReload()
@@ -398,6 +431,7 @@ namespace Y4NGZUpgrades.Weapons
             _shotgun.isReloading = true;
             WeaponFirstPersonAnimation.OnWeaponReloadStarted(_weapon, _shotgun.playerHeldBy);
             TriggerWorldPropReload();
+            PlayReloadAudio();
             SendReload(Mathf.Min(missing, available));
             return true;
         }
@@ -412,11 +446,14 @@ namespace Y4NGZUpgrades.Weapons
 
         internal void ForceLocalStop()
         {
+            // Pocket/discard can run before vanilla clears the holder, so silence first.
+            StopStreamAudio();
+            StopReloadAudio();
             SetLocalUse(false);
             ResetLocalInput();
             if (_shotgun != null)
                 _shotgun.isReloading = false;
-            ApplyReplicatedState(false, false, _shotgun != null ? _shotgun.shellsLoaded : 0, 0);
+            ApplyReplicatedState(false, false, _shotgun != null ? _shotgun.shellsLoaded : 0, 0, authoritative: false);
             StopEffects();
         }
 
@@ -424,7 +461,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
-            if (messaging == null || messaging == _registeredMessaging)
+            bool rebound = Latch.IsArmed;
+            if (messaging == null || !Latch.TryArm(messaging, manager.ShutdownInProgress))
                 return;
 
             try
@@ -441,28 +479,37 @@ namespace Y4NGZUpgrades.Weapons
                     manager.OnClientDisconnectCallback += OnClientDisconnect;
                     _callbackManager = manager;
                 }
-                bool rebound = _registeredMessaging != null;
-                _registeredMessaging = messaging;
                 Plugin.Log?.LogInfo(rebound
                     ? "[Flamethrower] re-registered stream network handlers on a new session's messaging manager."
                     : "[Flamethrower] registered stream network handlers.");
             }
             catch (Exception exception)
             {
+                Latch.Disarm();
                 Plugin.Log?.LogWarning("[Flamethrower] network handler registration failed: " + exception.Message);
             }
         }
 
         /// <summary>
-        /// Forget the messaging manager the handlers were bound to. Called from the
-        /// GameNetworkManager.Disconnect postfix, the same seam Y4NGZWeaponNet.Reset uses, so the
-        /// next session's Awake/Update re-registers against whatever Netcode builds next. The
-        /// identity guard above would catch a replaced messaging manager on its own; the reset
-        /// makes the rebind explicit and keeps a reused instance from being mistaken for a bound one.
+        /// Disarm the registration latch. Called from the GameNetworkManager.Disconnect postfix,
+        /// the same seam Y4NGZWeaponNet.Reset uses, so the next session's Awake/Update
+        /// re-registers against whatever Netcode builds next.
         /// </summary>
         internal static void ResetNetworkHandlers()
         {
-            _registeredMessaging = null;
+            Latch.Disarm();
+            StopAllAudio();
+        }
+
+        /// <summary>Round/session teardown silences audio without changing firing or its envelope.</summary>
+        internal static void StopAllAudio()
+        {
+            for (int i = 0; i < Instances.Count; i++)
+                if (Instances[i] != null)
+                {
+                    Instances[i].StopStreamAudio();
+                    Instances[i].StopReloadAudio();
+                }
         }
 
         private void ServerTick()
@@ -496,6 +543,7 @@ namespace Y4NGZUpgrades.Weapons
                         {
                             _nextDamageTime = Time.time + DamageScanInterval;
                             DamageExposedEnemies();
+                            BurnExposedPlayers(Time.time);
                         }
 
                         AdvanceGroundFireDwell();
@@ -636,7 +684,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            float radius = FlamethrowerGroundFire.ResolveRadius();
+            float radius = FlamethrowerGroundFire.DefaultRadius;
             if (_groundFireDwellValid && (hit.point - _groundFireDwellPoint).sqrMagnitude <= radius * radius)
             {
                 _groundFireDwellSeconds += elapsed;
@@ -648,17 +696,14 @@ namespace Y4NGZUpgrades.Weapons
                 _groundFireDwellSeconds = elapsed;
             }
 
-            float required = Plugin.GroundFireDwellSeconds != null
-                ? Mathf.Max(0.1f, Plugin.GroundFireDwellSeconds.Value)
-                : FlamethrowerGroundFire.DefaultDwellSeconds;
-            if (_groundFireDwellSeconds < required)
+            if (_groundFireDwellSeconds < FlamethrowerGroundFire.DefaultDwellSeconds)
                 return;
 
             _groundFireDwellSeconds = 0f;
             if (FlamethrowerGroundFire.HasPatchNear(_groundFireDwellPoint, radius))
                 return;
 
-            float duration = FlamethrowerGroundFire.ResolveDuration();
+            float duration = FlamethrowerGroundFire.DefaultDurationSeconds;
             FlamethrowerGroundFire.Spawn(_groundFireDwellPoint, radius, duration, _shotgun.playerHeldBy);
             BroadcastGroundFire(_groundFireDwellPoint, radius, duration);
         }
@@ -694,7 +739,7 @@ namespace Y4NGZUpgrades.Weapons
         private const int PruneThreshold = 32;
 
         /// <summary>
-        /// THE ONE DAMAGE CHANNEL for everything the flame thrower does to a creature (#401). The
+        /// THE ONE DAMAGE CHANNEL for everything the flamethrower does to a creature (#401). The
         /// stream's cone sweep and every ground-fire patch's sweep both land here, so whichever of
         /// them is touching a creature — or both — it takes <see cref="DirectDamage"/> at most once
         /// per <see cref="DamageInterval"/>. Server-only by its callers. The burn it sets is
@@ -723,6 +768,7 @@ namespace Y4NGZUpgrades.Weapons
                     ? (int)GameNetworkManager.Instance.localPlayerController.playerClientId
                     : -1;
                 enemy.HitEnemyClientRpc(DirectDamage, skipLocalPlayerId, false, DirectHitId);
+                HitConfirmNet.ServerConfirm(sourcePlayer, HitConfirmKind.Fire, DirectDamage);
 
                 if (Plugin.FlameDamageDebugLogging != null && Plugin.FlameDamageDebugLogging.Value)
                 {
@@ -736,7 +782,7 @@ namespace Y4NGZUpgrades.Weapons
                 }
             }
 
-            if (!known || now - touch.LastBurn >= BurnRefreshInterval)
+            if ((!known || now - touch.LastBurn >= BurnRefreshInterval) && !ExtinguisherDouse.IsEnemyDoused(enemy))
             {
                 touch.LastBurn = now;
                 EnemyStatusEffects.ApplyBurning(enemy, sourcePlayer, BurnDurationSeconds, 0, 1f);
@@ -756,6 +802,15 @@ namespace Y4NGZUpgrades.Weapons
         {
             Touched.Clear();
             SeenEnemies.Clear();
+        }
+
+        /// <summary>
+        /// Forgets every player's last stream burn (#675 D7), at the same two moments as
+        /// <see cref="ResetEnemyTouches"/>: round start and disconnect.
+        /// </summary>
+        internal static void ResetPlayerBurns()
+        {
+            PlayerBurns.Clear();
         }
 
         /// <summary>
@@ -880,7 +935,95 @@ namespace Y4NGZUpgrades.Weapons
             return lateral.sqrMagnitude <= radius * radius;
         }
 
-        private static EnemyAI ResolveEnemyFromCollider(Collider collider)
+        /// <summary>
+        /// Per-player limiter shared by every stream (#675 D7), the players' <see cref="Touched"/>.
+        /// HOST-ONLY state, never replicated: only <see cref="BurnExposedPlayers"/> touches it, which
+        /// only <see cref="ServerTick"/> calls, which <see cref="Update"/> runs only under
+        /// <see cref="IsServer"/>. A client never sweeps players or sends a burn, and a late joiner has
+        /// nothing to catch up on: its player burns once the host's sweep first sees it in the cone.
+        /// </summary>
+        private static readonly FlamethrowerPlayerBurnRules.PlayerBurnClock PlayerBurns =
+            new FlamethrowerPlayerBurnRules.PlayerBurnClock();
+        private static bool _playerBurnFailureLogged;
+        private const float PlayerChestHeight = 1f;
+
+        /// <summary>
+        /// The stream's player pass (#675 D7), on the creature pass's 0.25 s host sweep and under the
+        /// same firing and aim guards. Every player but the holder (the molotov's no-toggle
+        /// friendly-fire rule, minus the thrower grace: the holder never burns) who is controlled,
+        /// alive, not doused and exposed to the cone burns for <see cref="PlayerDamage"/>, at most once
+        /// per <see cref="PlayerIntervalSeconds"/> across every stream. No allocation.
+        /// </summary>
+        private void BurnExposedPlayers(float now)
+        {
+            int damage = PlayerDamage;
+            if (damage <= 0)
+                return;
+
+            PlayerControllerB holder = _shotgun.playerHeldBy;
+            StartOfRound round = StartOfRound.Instance;
+            PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
+            if (holder == null || players == null)
+                return;
+
+            for (int i = 0; i < players.Length; i++)
+            {
+                PlayerControllerB player = players[i];
+                if (player == null)
+                    continue;
+                if (!FlamethrowerPlayerBurnRules.IsBurnable(player == holder, player.isPlayerControlled,
+                        player.isPlayerDead, ExtinguisherDouse.IsPlayerDoused(player), damage))
+                    continue;
+                if (!IsPlayerExposed(player) ||
+                    !PlayerBurns.TryConsume(player.NetworkObjectId, now, PlayerIntervalSeconds))
+                    continue;
+
+                // Another mod's DamagePlayer patch may throw on the host's own player; that must not
+                // abort this ServerTick (ground fire, reload and the state broadcast run after it).
+                try
+                {
+                    MolotovNet.SendBurn(player, damage);
+                }
+                catch (Exception e)
+                {
+                    if (!_playerBurnFailureLogged)
+                    {
+                        _playerBurnFailureLogged = true;
+                        Plugin.Log?.LogWarning("[Flamethrower] player burn threw (logged once): " + e);
+                    }
+                }
+            }
+        }
+
+        /// <summary>
+        /// The creature collider test applied to a player: the point of <c>playerCollider</c> nearest
+        /// the cone axis, at the axis depth of its centre, must lie in the cone with no world geometry
+        /// before it (the mask holds no player layer, so a body never shields itself; vanilla's
+        /// shotgun friendly fire casts the same way). Without a live collider the chest and the head
+        /// are sampled instead.
+        /// </summary>
+        private bool IsPlayerExposed(PlayerControllerB player)
+        {
+            Collider collider = player.playerCollider;
+            if (collider != null && collider.enabled && collider.gameObject.activeInHierarchy)
+            {
+                float centreAlong = Mathf.Clamp(
+                    Vector3.Dot(collider.bounds.center - _serverOrigin, _serverDirection), 0f, MaxRange);
+                Vector3 point = ClosestPointOnCollider(collider, _serverOrigin + _serverDirection * centreAlong);
+                return IsPointInsideCone(point) && !IsWorldOccluded(_serverOrigin, point, null);
+            }
+
+            Vector3 chest = player.transform.position + Vector3.up * PlayerChestHeight;
+            if (IsPointInsideCone(chest) && !IsWorldOccluded(_serverOrigin, chest, null))
+                return true;
+            Camera camera = player.gameplayCamera;
+            if (camera == null)
+                return false;
+            Vector3 head = camera.transform.position;
+            return IsPointInsideCone(head) && !IsWorldOccluded(_serverOrigin, head, null);
+        }
+
+        internal static EnemyAI ResolveEnemyFromCollider(Collider collider)
         {
             EnemyAICollisionDetect detect = collider.GetComponent<EnemyAICollisionDetect>();
             if (detect != null && detect.mainScript != null)
@@ -893,7 +1036,7 @@ namespace Y4NGZUpgrades.Weapons
         /// falls back to its axis-aligned bounds, which is still the enemy's own volume rather than a
         /// point floating above its root.
         /// </summary>
-        private static Vector3 ClosestPointOnCollider(Collider collider, Vector3 point)
+        internal static Vector3 ClosestPointOnCollider(Collider collider, Vector3 point)
         {
             if (collider is MeshCollider mesh && !mesh.convex)
                 return collider.bounds.ClosestPoint(point);
@@ -913,7 +1056,7 @@ namespace Y4NGZUpgrades.Weapons
             return enemy.transform.position + Vector3.up * 0.8f;
         }
 
-        private static bool IsWorldOccluded(Vector3 origin, Vector3 point, EnemyAI target)
+        internal static bool IsWorldOccluded(Vector3 origin, Vector3 point, EnemyAI target)
         {
             Vector3 delta = point - origin;
             float distance = delta.magnitude;
@@ -1122,12 +1265,14 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             driver._serverOrigin = origin;
             driver._serverDirection = direction;
-            driver.ApplyReplicatedState(firing, reloading, fuel, reloadAdded);
+            driver.ApplyReplicatedState(firing, reloading, fuel, reloadAdded, authoritative: true);
         }
 
-        private void ApplyReplicatedState(bool firing, bool reloading, int fuel, int reloadAdded)
+        private void ApplyReplicatedState(bool firing, bool reloading, int fuel, int reloadAdded,
+            bool authoritative)
         {
             bool reloadStarted = reloading && !_replicatedReloading;
+            bool reloadEnded = !reloading && _replicatedReloading;
             _replicatedFiring = firing && fuel > 0;
             _replicatedReloading = reloading;
             _shotgun.shellsLoaded = Mathf.Clamp(fuel, 0, TankCapacity);
@@ -1150,6 +1295,11 @@ namespace Y4NGZUpgrades.Weapons
                 if (reloadStarted)
                     worldAnimator.SetTrigger("Y4NGZ_FlamethrowerProp_Reload");
             }
+
+            if (authoritative)
+                ApplyReloadAudioState(reloading, reloadStarted, reloadEnded);
+
+            UpdateStreamAudio(_replicatedFiring);
 
             if (_replicatedFiring)
                 EnsureEffects();
@@ -1235,23 +1385,186 @@ namespace Y4NGZUpgrades.Weapons
                 _streamEmitting = true;
             }
 
+            EnsureStreamAudio();
+        }
+
+        private void EnsureStreamAudio()
+        {
+            if (!_streamAudioFiring || _streamAudioSuppressed)
+                return;
             if (_streamAudio == null)
             {
-                _streamAudio = gameObject.AddComponent<AudioSource>();
-                _streamAudio.loop = true;
-                _streamAudio.playOnAwake = false;
-                _streamAudio.spatialBlend = 1f;
-                _streamAudio.minDistance = 1f;
-                _streamAudio.maxDistance = 25f;
-                _streamAudio.rolloffMode = AudioRolloffMode.Linear;
-                // The vanilla shotgun's mixer group, like every other gun source (#473).
-                WeaponSoundRegistry.ApplyFoleyBusGroup(_streamAudio);
-                _streamAudio.clip = FlamethrowerContentAssets.LoadLoopClip();
+                _streamAudio = CreateStreamAudio(loop: true);
                 _streamAudioVolume = _streamAudio.volume;
                 _streamAudio.volume = 0f;
             }
+            // A bundle absent at first use may become available during the same burst.
+            if (_streamAudio.clip == null)
+                _streamAudio.clip = FireAudioAssets.Get("flamethrower_loop");
             if (_streamAudio.clip != null && !_streamAudio.isPlaying)
                 _streamAudio.Play();
+        }
+
+        private AudioSource CreateStreamAudio(bool loop)
+        {
+            AudioSource source = gameObject.AddComponent<AudioSource>();
+            source.loop = loop;
+            source.playOnAwake = false;
+            source.spatialBlend = 1f;
+            source.minDistance = 1f;
+            source.maxDistance = 25f;
+            source.rolloffMode = AudioRolloffMode.Linear;
+            // The vanilla shotgun's mixer group, like every other gun source (#473).
+            WeaponSoundRegistry.ApplyFoleyBusGroup(source);
+            return source;
+        }
+
+        private void PlayStreamCue(string cue)
+        {
+            AudioClip clip = FireAudioAssets.Get(cue);
+            if (clip == null)
+                return;
+            if (_streamCueAudio == null)
+                _streamCueAudio = CreateStreamAudio(loop: false);
+            _streamCueAudio.PlayOneShot(clip);
+        }
+
+        private void UpdateStreamAudio(bool firing)
+        {
+            PlayerControllerB holder = _shotgun != null ? _shotgun.playerHeldBy : null;
+            if (!isActiveAndEnabled || !IsEquippedAndAlive() || !holder.isPlayerControlled)
+            {
+                // A late join may receive firing before the holder is assigned. Do not latch a
+                // teardown until this peer has actually owned audio for that holder.
+                if (_streamAudioFiring || (_streamAudio != null && _streamAudio.isPlaying) ||
+                    (_streamCueAudio != null && _streamCueAudio.isPlaying))
+                    StopStreamAudio();
+                return;
+            }
+            if (_streamAudioSuppressed)
+            {
+                // Repeated firing snapshots cannot resurrect a burst silenced by teardown.
+                if (!firing)
+                    _streamAudioSuppressed = false;
+                return;
+            }
+
+            bool audibleFiring = firing && (!IsLocalHolder() || _localTriggerHeld);
+            // A delayed firing snapshot after a local release still drives the original visuals,
+            // but must neither reignite the sound nor reopen its fading loop.
+            if (firing && !audibleFiring)
+                StopStreamLoop();
+            if (_streamAudioFiring == audibleFiring)
+                return;
+            _streamAudioFiring = audibleFiring;
+            if (audibleFiring)
+                _streamAudioHolderId = holder.actualClientId;
+            PlayStreamCue(audibleFiring ? "flamethrower_ignite" : "flamethrower_end");
+        }
+
+        private void StopStreamLoop()
+        {
+            if (_streamAudio == null)
+                return;
+            _streamAudio.volume = 0f;
+            if (_streamAudio.isPlaying)
+                _streamAudio.Stop();
+        }
+
+        private void StopStreamAudio()
+        {
+            _streamAudioFiring = false;
+            _streamAudioSuppressed = true;
+            StopStreamLoop();
+            if (_streamCueAudio != null)
+                _streamCueAudio.Stop();
+        }
+
+        private void ApplyReloadAudioState(bool reloading, bool reloadStarted, bool reloadEnded)
+        {
+            if (!reloading)
+            {
+                // The owner predicts the cue at the click, so an idle snapshot the host sent before it
+                // handled the reload message can arrive after the click. Only the replicated falling
+                // edge (host accepted, then finished or cancelled) ends the owner's cue; holder exit is
+                // handled by UpdateReloadAudio/ForceLocalStop. A predicted reload the host rejects plays out.
+                if (reloadEnded || !IsLocalHolder())
+                    StopReloadAudio();
+                _reloadAudioSuppressed = false;
+            }
+            else if (_reloadAudioStateKnown && reloadStarted && !IsLocalHolder())
+            {
+                // A holder transfer can arrive between Update and this snapshot.
+                UpdateReloadAudio();
+                if (!_reloadAudioSuppressed)
+                    PlayReloadAudio();
+            }
+
+            // A first snapshot already reloading has no start time. Late joiners skip that cue;
+            // local presentation clears must not re-arm a reload silenced by interruption.
+            _reloadAudioStateKnown = true;
+        }
+
+        private void PlayReloadAudio()
+        {
+            StopReloadAudio();
+            if (!isActiveAndEnabled || !IsEquippedAndAlive() || !_shotgun.playerHeldBy.isPlayerControlled)
+                return;
+
+            _reloadAudioSuppressed = false;
+            _reloadAudioHolderId = _shotgun.playerHeldBy.actualClientId;
+            AudioClip clip = WeaponSoundRegistry.GetReloadStartClip(WeaponCatalog.FlameThrowerId);
+            // Decode may still be pending. Consume this start edge without a delayed retry.
+            if (clip == null)
+                return;
+
+            if (_reloadAudio == null)
+            {
+                // Stay on the held item's transform, not the stream's detached release tail.
+                _reloadAudio = gameObject.AddComponent<AudioSource>();
+                _reloadAudio.playOnAwake = false;
+                _reloadAudio.loop = false;
+                _reloadAudio.dopplerLevel = 0f;
+                _reloadAudio.spatialBlend = 1f;
+                _reloadAudio.rolloffMode = AudioRolloffMode.Linear;
+                _reloadAudio.minDistance = 1f;
+                _reloadAudio.maxDistance = 25f;
+            }
+            WeaponSoundRegistry.ApplyFoleyBus(_reloadAudio);
+            // Take 3 is 4.16 s, its last sound ends 3.688 s in, and the reload ends at 4.2 s. The delay is
+            // the Flame Thrower row's ReloadStartCueDelaySeconds (doc 26), clamped so the falling edge
+            // never trims that last sound (ExtinguisherRules.ClampTankSwapCueDelay).
+            float delay = ExtinguisherRules.ClampTankSwapCueDelay(
+                WeaponCatalog.FlameThrower.ReloadStartCueDelaySeconds, ReloadDuration);
+            _reloadAudio.pitch = 1f;
+            _reloadAudio.clip = clip;
+            _reloadAudio.PlayDelayed(delay);
+        }
+
+        private void UpdateReloadAudio()
+        {
+            if (_reloadAudioHolderId == ulong.MaxValue)
+                return;
+
+            PlayerControllerB holder = _shotgun != null ? _shotgun.playerHeldBy : null;
+            if (!isActiveAndEnabled || !IsEquippedAndAlive() || !holder.isPlayerControlled ||
+                holder.actualClientId != _reloadAudioHolderId)
+                StopReloadAudio();
+        }
+
+        private void StopReloadAudio()
+        {
+            // Only a replicated reload in progress can deliver a stale reloading=true snapshot after a
+            // local clear, so only that raises the flag. An idle stop leaves it alone (it must not swallow
+            // the next rising edge, nor undo an earlier guard); PlayReloadAudio and reloading=false clear it.
+            if (_replicatedReloading)
+                _reloadAudioSuppressed = true;
+            _reloadAudioHolderId = ulong.MaxValue;
+            if (_reloadAudio == null)
+                return;
+            _reloadAudio.Stop();
+            _reloadAudio.clip = null;
+            _reloadAudio.pitch = 1f;
         }
 
         /// <summary>Snapshots the authored emission/size so the envelope can scale them without per-frame lookups.</summary>
@@ -1287,12 +1600,12 @@ namespace Y4NGZUpgrades.Weapons
                     BaseSize = main.startSizeMultiplier,
                     Renderer = renderer,
                     Properties = properties,
-                    HasEmissiveColor = material != null && material.HasProperty(EmissiveColorId),
-                    HasEmissionColor = material != null && material.HasProperty(EmissionColorId),
-                    EmissiveColor = material != null && material.HasProperty(EmissiveColorId)
-                        ? material.GetColor(EmissiveColorId) : Color.black,
-                    EmissionColor = material != null && material.HasProperty(EmissionColorId)
-                        ? material.GetColor(EmissionColorId) : Color.black
+                    HasEmissiveColor = material != null && material.HasProperty(ShaderIds.EmissiveColor),
+                    HasEmissionColor = material != null && material.HasProperty(ShaderIds.EmissionColor),
+                    EmissiveColor = material != null && material.HasProperty(ShaderIds.EmissiveColor)
+                        ? material.GetColor(ShaderIds.EmissiveColor) : Color.black,
+                    EmissionColor = material != null && material.HasProperty(ShaderIds.EmissionColor)
+                        ? material.GetColor(ShaderIds.EmissionColor) : Color.black
                 };
                 _streamTailSeconds = Mathf.Max(_streamTailSeconds, main.startLifetime.constantMax);
             }
@@ -1302,8 +1615,6 @@ namespace Y4NGZUpgrades.Weapons
         private void CreateStreamLight()
         {
             if (_streamObject == null)
-                return;
-            if (Plugin.FlameStreamLightEnabled != null && !Plugin.FlameStreamLightEnabled.Value)
                 return;
 
             // The stream object is re-aimed down _serverDirection every LateUpdate, so a child on
@@ -1330,8 +1641,7 @@ namespace Y4NGZUpgrades.Weapons
             if (_streamObject == null)
                 return;
 
-            _streamEnvelope.Tick(Time.deltaTime, Plugin.FlameStreamAttackSeconds?.Value ??
-                FlamethrowerStreamEnvelope.DefaultAttackSeconds);
+            _streamEnvelope.Tick(Time.deltaTime, FlamethrowerStreamEnvelope.DefaultAttackSeconds);
             ApplyStreamIntensity();
 
             if (_streamEmitting && !_streamEnvelope.ShouldEmit)
@@ -1350,9 +1660,7 @@ namespace Y4NGZUpgrades.Weapons
             float intensity = _streamEnvelope.Intensity;
             float emissionScale = _streamEnvelope.Emission;
             float sizeScale = Mathf.Lerp(StreamMinSizeScale, 1f, intensity);
-            float brightness = FlamethrowerStreamEnvelope.Bounded(
-                Plugin.FlameStreamBrightness?.Value ?? FlamethrowerStreamEnvelope.DefaultFlameBrightness,
-                FlamethrowerStreamEnvelope.DefaultFlameBrightness, 0f, 4f) * intensity;
+            float brightness = FlamethrowerStreamEnvelope.DefaultFlameBrightness * intensity;
             // Module and property-block writes only when the envelope moved (#475 M6). Sustained
             // fire holds all three at their ceiling, and this runs every frame the stream exists.
             if (_streamObject != null && _streamObject.activeSelf && _streamParticles != null
@@ -1375,9 +1683,9 @@ namespace Y4NGZUpgrades.Weapons
                     if (stream.Renderer != null && (stream.HasEmissiveColor || stream.HasEmissionColor))
                     {
                         if (stream.HasEmissiveColor)
-                            stream.Properties.SetColor(EmissiveColorId, stream.EmissiveColor * brightness);
+                            stream.Properties.SetColor(ShaderIds.EmissiveColor, stream.EmissiveColor * brightness);
                         if (stream.HasEmissionColor)
-                            stream.Properties.SetColor(EmissionColorId, stream.EmissionColor * brightness);
+                            stream.Properties.SetColor(ShaderIds.EmissionColor, stream.EmissionColor * brightness);
                         stream.Renderer.SetPropertyBlock(stream.Properties);
                     }
                 }
@@ -1385,7 +1693,7 @@ namespace Y4NGZUpgrades.Weapons
 
             if (_streamLight != null)
             {
-                _streamLight.enabled = intensity > 0f && Plugin.FlameStreamLightEnabled?.Value != false;
+                _streamLight.enabled = intensity > 0f;
                 if (_streamLight.enabled)
                 {
                     float flicker = 0.9f + Mathf.PerlinNoise(Time.time * 15f, GetInstanceID() * 0.01f) * 0.2f;
@@ -1417,21 +1725,13 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Cosmetic release: taper emission, then let the last particles finish with light/audio.</summary>
         private void ReleaseEffects()
         {
-            if (!_streamEnvelope.Release(Plugin.FlameStreamReleaseSeconds?.Value ??
-                    FlamethrowerStreamEnvelope.DefaultReleaseSeconds, _streamTailSeconds))
+            if (!_streamEnvelope.Release(FlamethrowerStreamEnvelope.DefaultReleaseSeconds, _streamTailSeconds))
                 return;
             if (_streamObject != null)
                 _streamObject.transform.SetParent(null, true);
         }
 
-        private static float ResolveVisibleLightLumens()
-        {
-            float configured = Plugin.FlameStreamLightLumens != null
-                ? Plugin.FlameStreamLightLumens.Value
-                : FlamethrowerStreamEnvelope.DefaultLightLumens;
-            return FlamethrowerStreamEnvelope.Bounded(configured,
-                FlamethrowerStreamEnvelope.DefaultLightLumens, 0f, 20000f);
-        }
+        private static float ResolveVisibleLightLumens() => FlamethrowerStreamEnvelope.DefaultLightLumens;
 
         /// <summary>
         /// The muzzle the stream and the aim origin ride on: the first-person prop's for the local
@@ -1505,12 +1805,8 @@ namespace Y4NGZUpgrades.Weapons
             }
             if (_streamLight != null)
                 _streamLight.enabled = false;
-            if (_streamAudio != null)
-            {
-                _streamAudio.volume = 0f;
-                if (_streamAudio.isPlaying)
-                    _streamAudio.Stop();
-            }
+            StopStreamAudio();
+            StopReloadAudio();
         }
 
         private void SuppressVanillaGunPresentation()
@@ -1548,12 +1844,19 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void OnClientDisconnect(ulong clientId)
         {
-            if (!IsServer())
-                return;
-            foreach (FlamethrowerStreamDriver driver in Instances.ToArray())
+            bool server = IsServer();
+            for (int i = 0; i < Instances.Count; i++)
             {
-                if (driver != null && driver._shotgun?.playerHeldBy != null &&
-                    driver._shotgun.playerHeldBy.actualClientId == clientId)
+                FlamethrowerStreamDriver driver = Instances[i];
+                if (driver == null)
+                    continue;
+                PlayerControllerB holder = driver._shotgun != null ? driver._shotgun.playerHeldBy : null;
+                bool heldByClient = holder != null && holder.actualClientId == clientId;
+                if (heldByClient || driver._streamAudioHolderId == clientId)
+                    driver.StopStreamAudio();
+                if (heldByClient || driver._reloadAudioHolderId == clientId)
+                    driver.StopReloadAudio();
+                if (server && heldByClient)
                 {
                     driver._serverReloading = false;
                     driver._serverReloadRequested = 0;

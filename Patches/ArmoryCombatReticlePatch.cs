@@ -65,9 +65,7 @@ namespace BetterArmory
             Reset();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void PostEndOfGame()
+        internal static void OnEndOfGame()
         {
             Reset();
         }

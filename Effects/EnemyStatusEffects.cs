@@ -1,6 +1,7 @@
 using System;
 using System.Reflection;
 using GameNetcodeStuff;
+using Y4NGZUpgrades;
 
 namespace BetterArmory.Effects
 {
@@ -31,7 +32,6 @@ namespace BetterArmory.Effects
 
         private static bool _resolved;
         private static MethodInfo _applyBurning;
-        private static bool _warned;
 
         internal static void ApplyBurning(
             EnemyAI enemy,
@@ -46,13 +46,21 @@ namespace BetterArmory.Effects
             Resolve();
             if (_applyBurning == null)
             {
-                if (!_warned)
+                if (LogGate.Once("BetterArmory.EnemyStatusEffects.unresolved", LogScope.Session))
                 {
-                    _warned = true;
-                    Plugin.Log?.LogWarning(
-                        "[BetterArmory] Burning status is unavailable: Y4NGZUpgrades' " +
-                        "EnemyStatusEffects.ApplyBurning could not be resolved. Flamethrower and " +
-                        "ground fire will deal their direct damage without setting enemies alight.");
+                    if (UpgradesBridge.IsUpgradesPresent)
+                    {
+                        Plugin.Log?.LogWarning(
+                            "[BetterArmory] Burning status is unavailable: Y4NGZUpgrades' " +
+                            "EnemyStatusEffects.ApplyBurning could not be resolved. Flamethrower and " +
+                            "ground fire will deal their direct damage without setting enemies alight.");
+                    }
+                    else
+                    {
+                        Plugin.Log?.LogInfo(
+                            "[BetterArmory.EnemyStatusEffects] Y4NGZUpgrades is not installed; flamethrower and " +
+                            "ground fire deal their direct damage without setting enemies alight.");
+                    }
                 }
 
                 return;
@@ -66,7 +74,12 @@ namespace BetterArmory.Effects
             }
             catch (Exception exception)
             {
-                Plugin.Log?.LogWarning($"[BetterArmory] ApplyBurning bridge threw: {exception.Message}");
+                if (LogGate.Once("BetterArmory.EnemyStatusEffects.call", LogScope.Round))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[BetterArmory] ApplyBurning bridge threw: {exception.GetBaseException().Message}");
+                    Plugin.Log?.LogDebug(exception.ToString());
+                }
             }
         }
 

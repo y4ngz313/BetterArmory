@@ -7,7 +7,7 @@
     <AssemblyName>BetterArmory</AssemblyName>
     <RootNamespace>BetterArmory</RootNamespace>
     <Description>Better Armory weapon plugin split out of Y4NGZUpgrades</Description>
-    <Version>1.0.8</Version>
+    <Version>1.1.4</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
@@ -24,8 +24,8 @@
       https://nuget.bepinex.dev/v3/index.json
     </RestoreAdditionalProjectSources>
     <GameManagedDir Condition="'$(GameManagedDir)' == ''">C:\Program Files (x86)\Steam\steamapps\common\Lethal Company\Lethal Company_Data\Managed</GameManagedDir>
-    <GaleProfile Condition="'$(GaleProfile)' == ''">$(AppData)\com.kesomannen.gale\lethal-company\profiles\Current</GaleProfile>
-    <BepInExPlugins>$(GaleProfile)\BepInEx\plugins</BepInExPlugins>
+    <!-- GaleProfile comes from src/Directory.Build.props (Y4NGZ_GALE_PROFILE or -p:GaleProfile); no default (#714). -->
+    <BepInExPlugins Condition="'$(GaleProfile)' != ''">$(GaleProfile)\BepInEx\plugins</BepInExPlugins>
     <!-- Same layout hazard as Y4NGZUpgrades: Gale names a locally imported package's plugin
          directory after the package, so a re-imported profile holds `BetterArmory` while a
          hand-made one holds `y4ngz-BetterArmory`. Deploying into the directory the profile does
@@ -33,8 +33,8 @@
          applied. This plugin is new, so `BetterArmory` is the canonical layout and the
          `y4ngz-` prefixed directory is only honoured when it already exists on its own.
          Override with -p:DeployTarget=<path>. -->
-    <DeployTarget Condition="'$(DeployTarget)' == '' and Exists('$(BepInExPlugins)\y4ngz-BetterArmory') and !Exists('$(BepInExPlugins)\BetterArmory')">$(BepInExPlugins)\y4ngz-BetterArmory</DeployTarget>
-    <DeployTarget Condition="'$(DeployTarget)' == ''">$(BepInExPlugins)\BetterArmory</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(GaleProfile)' != '' and Exists('$(BepInExPlugins)\y4ngz-BetterArmory') and !Exists('$(BepInExPlugins)\BetterArmory')">$(BepInExPlugins)\y4ngz-BetterArmory</DeployTarget>
+    <DeployTarget Condition="'$(DeployTarget)' == '' and '$(GaleProfile)' != ''">$(BepInExPlugins)\BetterArmory</DeployTarget>
   </PropertyGroup>
 
   <ItemGroup>
@@ -86,11 +86,26 @@
     <ProjectReference Include="$(Y4NGZInteractionsProjectPath)" Private="false" />
   </ItemGroup>
 
+  <!-- Helpers compiled into Y4NGZUpgrades and Better Armory alike; PortalGun uses Better Armory's copies. -->
+  <ItemGroup>
+    <!-- A public mirror carries the helpers in its own Shared folder, which the default glob compiles, so
+         this line is off there. Never create a Shared folder inside a plugin folder here (preflight fails on it). -->
+    <Compile Include="..\Shared\**\*.cs" Link="Shared\%(RecursiveDir)%(Filename)%(Extension)" Condition="!Exists('Shared')" />
+  </ItemGroup>
+
+  <!-- #595: the separately shipped weapon plugin registers through the internal
+       ExternalWeapons seam, so it compiles against this assembly's internals. -->
+  <ItemGroup>
+    <InternalsVisibleTo Include="PortalGun" />
+  </ItemGroup>
+
   <Target Name="ValidateY4NGZBuildInputs" BeforeTargets="ResolveReferences">
     <Error Text="Missing Y4NGZInteractions project. Set Y4NGZInteractionsProjectPath to the 1.x API project." Condition="!Exists('$(Y4NGZInteractionsProjectPath)')" />
   </Target>
 
   <Target Name="DeployToGaleProfile" AfterTargets="Build" Condition="'$(Configuration)' == 'Release'">
+    <Error Text="Y4NGZ_GALE_PROFILE is not set (full Gale profile folder path) and no -p:GaleProfile was passed; deploying to 'Current' is retired (#714)."
+           Condition="'$(DeployTarget)' == ''" />
     <Error Text="Missing optimized weapon texture bundle; rebuild the asset footprint before deploying."
            Condition="!Exists('..\..\runtime-assets-armory\y4ngz-upgrades-textures.armorybundle')" />
     <MakeDir Directories="$(DeployTarget)" />
@@ -109,9 +124,13 @@
       and is unaffected.
     -->
     <ItemGroup>
+      <!-- #595: the portal gun ships in its own plugin (runtime-assets-portalgun, plugins/PortalGun); delete stale copies left in this folder. -->
       <RetiredArmoryPayload Include="..\..\runtime-assets-armory\y4ngz-crossbow-fp-finger-poses.json;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-iktargets.animationbundle;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-livebody.manifest.json;..\..\runtime-assets-armory\y4ngz-interactions-crossbow-playeranimations.animationbundle" />
-      <ArmoryBundles Include="..\..\runtime-assets-armory\*.armorybundle" />
-      <ArmoryBundles Include="..\..\runtime-assets-armory\*.bundle" />
+      <RetiredArmoryPayload Include="..\..\runtime-assets-armory\ba-portalgun-world.armorybundle;..\..\runtime-assets-armory\ba-portalgun-fp.animationbundle;..\..\runtime-assets-armory\ba-portalgun-tp.animationbundle;..\..\runtime-assets-armory\ba-portalgun-livebody.manifest.json;..\..\runtime-assets-armory\y4ngz-upgrades-portalgun-thirdperson.manifest.json;..\..\runtime-assets-armory\ba-portalgun-fp-finger-poses.json" />
+      <!-- The grenade launcher no longer ships; delete stale copies left in this folder. -->
+      <RetiredArmoryPayload Include="..\..\runtime-assets-armory\y4ngz-grenadelauncher-fp-finger-poses.json;..\..\runtime-assets-armory\y4ngz-interactions-grenadelauncher-iktargets.animationbundle;..\..\runtime-assets-armory\y4ngz-interactions-grenadelauncher-livebody.manifest.json;..\..\runtime-assets-armory\y4ngz-interactions-grenadelauncher-playeranimations.animationbundle" />
+      <ArmoryBundles Include="..\..\runtime-assets-armory\*.armorybundle" Exclude="@(RetiredArmoryPayload)" />
+      <ArmoryBundles Include="..\..\runtime-assets-armory\*.bundle" Exclude="@(RetiredArmoryPayload)" />
       <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.animationbundle" Exclude="@(RetiredArmoryPayload)" />
       <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*.manifest.json" Exclude="@(RetiredArmoryPayload)" />
       <ArmoryAnimationAssets Include="..\..\runtime-assets-armory\*-fp-finger-poses.json" Exclude="@(RetiredArmoryPayload)" />

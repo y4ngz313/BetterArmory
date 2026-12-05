@@ -110,6 +110,11 @@ namespace Y4NGZUpgrades.Interactive.Feedback
             if (companion != null)
                 return ClassifyConfiguredWeapon(companion.Config);
 
+            // An ammo box is carried only to be loaded. Its name ("Shotgun Shells", "Rifle Rounds",
+            // "Rocket") would otherwise match the aimed-weapon heuristic below.
+            if (held.GetComponent<AmmoPickupItem>() != null)
+                return new ItemClassification { Interactive = true };
+
             // Any remaining ShotgunItem is genuinely non-Y4NGZ. Its type is a stronger signal than
             // names supplied by mods and always receives the inward-facing shotgun brackets.
             if (held is ShotgunItem)
@@ -171,10 +176,16 @@ namespace Y4NGZUpgrades.Interactive.Feedback
 
         private static ItemClassification ClassifyConfiguredWeapon(WeaponConfig config)
         {
+            // A melee swing weapon (#675) is a melee weapon, not an aimed one: an anonymous enemy hit
+            // while it is held was never its shot. Its reticle still comes from its crosshair family.
+            bool meleeSwing = config != null && config.FireMode == WeaponFireMode.MeleeSwing;
+            // An extinguisher (#675) deals no damage, so an anonymous enemy hit while it is held was
+            // never its shot either; it is not a melee weapon. Its reticle also comes from its family.
+            bool spray = config != null && config.FireMode == WeaponFireMode.ExtinguisherStream;
             return new ItemClassification
             {
-                Aimed = true,
-                Melee = false,
+                Aimed = !meleeSwing && !spray,
+                Melee = meleeSwing,
                 Interactive = true,
                 WeaponConfig = config,
                 // A missing config is still a declared Y4NGZ weapon; do not fall through to a name

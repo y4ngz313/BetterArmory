@@ -101,59 +101,17 @@ namespace Y4NGZUpgrades.Weapons
         };
 
         /// <summary>
-        /// Which prefab family a resolved surface draws from — classified by #118, routed by #140,
-        /// and keyed on the REAL tag strings since 2026-08-02.
-        ///
-        /// <b>The table is no longer a guess.</b> <see cref="WeaponSurfaceClassifier.LogSurfaceTable"/>
-        /// dumped the live 15-entry table on the first landing that ever loaded this code:
-        ///
-        /// <code>
-        ///  0 Concrete[HitDirt]    1 Gravel[HitDirt]    2 Catwalk[HitMetal]   3 Aluminum[HitMetal]
-        ///  4 Grass[HitDirt]       5 Rock[HitDirt]      6 Puddle[HitWater]    7 Tiles[HitDirt]
-        ///  8 Snow[HitDirt]        9 Carpet[HitCarpet] 10 Untagged[HitDirt]  11 Wood[HitWood]
-        /// 12 Slime[HitWater]     13 Tree[HitWood]     14 AnomalyObject[NO CLIP]
-        /// </code>
-        ///
-        /// <b>The first routing shipped matched the wrong substrings.</b> It looked for
-        /// <c>metal</c>/<c>catwalk</c>/<c>grate</c> and <c>wood</c>, which misses BOTH names the game
-        /// actually authors for metal — the ship hull is <c>Aluminum</c> — and misses <c>Tree</c>.
-        /// The live log recorded the result: <c>surface=3('Aluminum')</c> drawing concrete dust on a
-        /// metal hull. Vanilla settles the grouping itself, and this now agrees with it: Catwalk and
-        /// Aluminum share <c>HitMetal</c>, Wood and Tree share <c>HitWood</c>.
-        ///
-        /// Exact matches first, then a substring net for tags no vanilla moon authors — a modded
-        /// interior naming a surface <c>MetalGrate</c> should spark rather than fall back to rock
-        /// dust. Concrete remains the floor for everything else, which is the pre-#140 behaviour.
+        /// Which prefab family a resolved surface draws from — classified by #118, routed by #140:
+        /// the surface's authored tag through <see cref="WeaponWorldImpactFamilies.ForSurfaceTag"/>,
+        /// which holds the live tag table and the substring net. An unknown surface is Default
+        /// (concrete), the pre-#140 behaviour.
         /// </summary>
         private static WeaponWorldImpactFamily FamilyKeyFor(int surfaceIndex)
         {
             if (surfaceIndex == WeaponSurfaceClassifier.UnknownSurface)
                 return WeaponWorldImpactFamily.Default;
 
-            string tag = WeaponSurfaceClassifier.SurfaceTag(surfaceIndex);
-            if (string.IsNullOrEmpty(tag))
-                return WeaponWorldImpactFamily.Default;
-
-            // Vanilla's authored tags, exact — read off a live table, not guessed.
-            if (tag == "Catwalk" || tag == "Aluminum")
-                return WeaponWorldImpactFamily.Metal;
-            if (tag == "Wood" || tag == "Tree")
-                return WeaponWorldImpactFamily.Wood;
-
-            // Net for tags outside the vanilla table: modded interiors and moons author their own.
-            // Case-insensitive in place rather than through a lowered copy: this runs per hit (#475 L1).
-            if (TagContains(tag, "metal") || TagContains(tag, "steel") || TagContains(tag, "alumin")
-                || TagContains(tag, "catwalk") || TagContains(tag, "grate"))
-                return WeaponWorldImpactFamily.Metal;
-            if (TagContains(tag, "wood") || TagContains(tag, "plank") || TagContains(tag, "tree"))
-                return WeaponWorldImpactFamily.Wood;
-
-            return WeaponWorldImpactFamily.Default;
-        }
-
-        private static bool TagContains(string tag, string fragment)
-        {
-            return tag.IndexOf(fragment, System.StringComparison.OrdinalIgnoreCase) >= 0;
+            return WeaponWorldImpactFamilies.ForSurfaceTag(WeaponSurfaceClassifier.SurfaceTag(surfaceIndex));
         }
 
         private static string[] BurstFamilyFor(WeaponWorldImpactFamily family)
@@ -178,12 +136,17 @@ namespace Y4NGZUpgrades.Weapons
         /// has read that tag off a live turret, and an untagged one falls to concrete — rock dust off
         /// a steel casing. The override makes the answer not depend on an unverified tag (#121).
         ///
-        /// Checked only when the tag did not already say metal, so the common case pays nothing.
+        /// Checked only when the tag did not already say metal, so the common case pays nothing,
+        /// and cached per collider beside <see cref="IsImpactSurface"/>'s answer (#680 K): a
+        /// collider's parents do not change, and full-auto fire asks about the same wall 12.5 times
+        /// a second. The chainsaw's world contact (#531) resolves its family with its own precedence
+        /// (<see cref="ChainsawRules.ResolveWorldFamily"/>: a Wood tag beats the hazard override
+        /// there, and an untagged ship collider is Metal), so this stays the gun path's.
         /// </summary>
-        private static WeaponWorldImpactFamily WorldFamilyFor(WeaponHit hit)
+        internal static WeaponWorldImpactFamily WorldFamilyFor(int surfaceIndex, Collider collider)
         {
-            WeaponWorldImpactFamily family = FamilyKeyFor(hit.SurfaceIndex);
-            if (family != WeaponWorldImpactFamily.Metal && ImpactMaterialCatalog.IsMetalHazard(hit.Collider))
+            WeaponWorldImpactFamily family = FamilyKeyFor(surfaceIndex);
+            if (family != WeaponWorldImpactFamily.Metal && IsMetalHazardCached(collider))
                 return WeaponWorldImpactFamily.Metal;
 
             return family;
@@ -236,15 +199,114 @@ namespace Y4NGZUpgrades.Weapons
                 if (!IsImpactSurface(hit.Collider))
                     continue;
 
-                WeaponWorldImpactFamily family = WorldFamilyFor(hit);
-                SpawnBurst(hit, scale, BurstFamilyFor(family));
-                WeaponBulletHoleDecals.PlayWorldHit(hit, family);
-
-                // One authored-first material clip where the round landed (#118), with vanilla and
-                // General fallbacks owned inside WeaponImpactAudio. Its fixed voice pool is separate
-                // from the burst cap so a saturated dust pool cannot suppress audible hit feedback.
-                WeaponImpactAudio.PlaySurfaceHit(hit.SurfaceIndex, hit.Point);
+                PlayWorldSurface(
+                    hit,
+                    scale,
+                    WorldFamilyFor(hit.SurfaceIndex, hit.Collider),
+                    WeaponWorldContactKind.Shot,
+                    Vector3.zero,
+                    playSurfaceAudio: true);
             }
+        }
+
+        /// <summary>
+        /// A world impact already resolved to a surface (#531): the shovel's and the melee swings'
+        /// world contact, and the chainsaw's only on a client whose saw driver is not spawned
+        /// (<c>ChainsawNet</c>'s fallback); a presented saw event draws
+        /// <see cref="PlayChainsawWorldContact"/> instead (#765 W9-C).
+        /// <paramref name="surfaceIndex"/> and <paramref name="family"/> are what the host's collider
+        /// resolved to (<see cref="WeaponSurfaceClassifier.ResolveSurfaceIndex"/>,
+        /// <see cref="ChainsawRules.ResolveWorldFamily"/>), so this draws the burst, the surface clip
+        /// (when <paramref name="playSurfaceAudio"/>) and, only when <paramref name="kind"/> leaves
+        /// one, the bullet hole (<see cref="WeaponWorldImpactFamilies.LeavesBulletHole"/>) or the
+        /// melee mark (<see cref="WeaponWorldImpactFamilies.LeavesMark"/>, #722) a collider hit of
+        /// that family would, through the same caps and pools, without resolving either again.
+        /// <paramref name="collider"/> is what a bullet hole parents to; a mark finds its own static
+        /// anchor from <paramref name="point"/> and <paramref name="normal"/>; null is fine.
+        /// <paramref name="strikeDirection"/> is the world direction the weapon travelled, already
+        /// sanitised (<see cref="MeleeMarkRules.SanitizeStrike"/>); zero means none, and a mark then
+        /// takes a random roll.
+        /// </summary>
+        internal static void PlayResolvedWorldImpact(
+            Vector3 point, Vector3 normal, Collider collider, int surfaceIndex, WeaponWorldImpactFamily family,
+            WeaponWorldContactKind kind, float scale, Vector3 strikeDirection, bool playSurfaceAudio)
+        {
+            Cache.RetireExpired();
+            PlayWorldSurface(
+                new WeaponHit { Point = point, Normal = normal, Collider = collider, SurfaceIndex = surfaceIndex },
+                scale,
+                family,
+                kind,
+                strikeDirection,
+                playSurfaceAudio);
+        }
+
+        /// <summary>
+        /// A melee swing's world hit (#675), already resolved to a surface: the burst
+        /// <see cref="PlayResolvedWorldImpact"/> draws with <paramref name="kind"/>, through the same
+        /// caps and pools, plus the directional mark a shaped melee kind leaves (#722), never a
+        /// bullet hole. No surface clip: the melee driver plays its weapon's own one (#722 W7-S,
+        /// <see cref="WeaponImpactAudio.PlayMeleeWorldHit"/>). At the authored impact scale (1), as
+        /// <c>WeaponHostingApi.PlayWorldImpact</c> passes it. No melee kind leaves a bullet hole, so
+        /// nothing reads <paramref name="surfaceCollider"/>; null is fine.
+        /// </summary>
+        internal static void PlayMeleeWorldImpact(
+            Vector3 point, Vector3 normal, Collider surfaceCollider, int surfaceIndex, WeaponWorldImpactFamily family,
+            WeaponWorldContactKind kind, Vector3 strikeDirection)
+        {
+            PlayResolvedWorldImpact(
+                point,
+                normal,
+                surfaceCollider,
+                surfaceIndex,
+                family,
+                kind,
+                1f,
+                strikeDirection,
+                playSurfaceAudio: false);
+        }
+
+        /// <summary>
+        /// The chainsaw's world contact (#765 W9-C), on every peer from the presented event: only the
+        /// ragged-chop mark a flagged tick leaves (<see cref="WeaponWorldImpactFamilies.LeavesMark"/>,
+        /// #722), through the same mark cache as every melee mark. No burst and no surface clip: the
+        /// saw's own looping contact effect (<see cref="ChainsawContactVfx"/>) and cut loop replace the
+        /// firearm <c>Y4NGZ_HitImpact_*</c> burst and one-shot it used to draw per tick.
+        /// <paramref name="strikeDirection"/> as in <see cref="PlayResolvedWorldImpact"/>.
+        /// </summary>
+        internal static void PlayChainsawWorldContact(
+            Vector3 point, Vector3 normal, WeaponWorldImpactFamily family, WeaponWorldContactKind kind,
+            Vector3 strikeDirection)
+        {
+            if (WeaponWorldImpactFamilies.LeavesMark(kind))
+                WeaponMeleeMarkDecals.PlayWorldHit(point, normal, family, kind, strikeDirection);
+        }
+
+        /// <summary>
+        /// Everything a world hit draws, shared by the collider path (<see cref="PlayShotImpacts"/>)
+        /// and the resolved path (<see cref="PlayResolvedWorldImpact"/>, which the melee path goes
+        /// through): the burst, the bullet hole for a shot only
+        /// (<see cref="WeaponWorldImpactFamilies.LeavesBulletHole"/>, #680), the melee mark for a
+        /// shaped melee kind (<see cref="WeaponWorldImpactFamilies.LeavesMark"/>, #722), and the
+        /// surface clip unless <paramref name="playSurfaceAudio"/> is off: a melee swing weapon's
+        /// driver plays its weapon's own surface clip (#722 W7-S), and the vanilla shovel keeps
+        /// vanilla's.
+        /// </summary>
+        private static void PlayWorldSurface(
+            WeaponHit hit, float scale, WeaponWorldImpactFamily family, WeaponWorldContactKind kind,
+            Vector3 strikeDirection, bool playSurfaceAudio)
+        {
+            SpawnBurst(hit, scale, BurstFamilyFor(family));
+            if (WeaponWorldImpactFamilies.LeavesBulletHole(kind))
+                WeaponBulletHoleDecals.PlayWorldHit(hit, family);
+            else if (WeaponWorldImpactFamilies.LeavesMark(kind))
+                WeaponMeleeMarkDecals.PlayWorldHit(hit.Point, hit.Normal, family, kind, strikeDirection);
+
+            // One authored-first material clip where the round landed (#118), with vanilla and
+            // General fallbacks owned inside WeaponImpactAudio. Its fixed voice pool is separate
+            // from the burst cap so a saturated dust pool cannot suppress audible hit feedback.
+            if (playSurfaceAudio)
+                WeaponImpactAudio.PlaySurfaceHit(hit.SurfaceIndex, hit.Point);
         }
 
         /// <summary>
@@ -257,9 +319,10 @@ namespace Y4NGZUpgrades.Weapons
         /// The rule narrowed when #119 landed: a creature now DOES draw an effect, chosen from what
         /// it is made of (see <see cref="PlayCreatureImpact"/>). What is still forbidden — and what
         /// this guard exists for — is a creature drawing a *surface* burst, i.e. rock chips off a
-        /// Bracken because its hitbox happened to arrive down the world path.
+        /// Bracken because its hitbox happened to arrive down the world path. The chainsaw's world
+        /// contact filters its candidates through the same guard (#531).
         /// </summary>
-        private static bool IsImpactSurface(Collider collider)
+        internal static bool IsImpactSurface(Collider collider)
         {
             if (collider == null)
                 return false;
@@ -268,23 +331,87 @@ namespace Y4NGZUpgrades.Weapons
             // hits the SAME wall collider 12.5 times a second — three GetComponentInParent walks
             // per hit re-derived an answer that never changes (#180). Cached per collider; the cap
             // flush and the round-end clear in StopAll bound staleness and destroyed-collider keys.
-            if (SurfaceColliderCache.TryGetValue(collider, out bool isSurface))
-                return isSurface;
+            bool known = SurfaceColliderCache.TryGetValue(collider, out ColliderTraits traits);
+            if ((traits & ColliderTraits.SurfaceResolved) != 0)
+                return (traits & ColliderTraits.Surface) != 0;
 
-            isSurface = collider.GetComponentInParent<PlayerControllerB>() == null
+            bool isSurface = collider.GetComponentInParent<PlayerControllerB>() == null
                 && collider.GetComponentInParent<EnemyAICollisionDetect>() == null
                 && collider.GetComponentInParent<GrabbableObject>() == null;
 
-            if (SurfaceColliderCache.Count >= SurfaceColliderCacheCap)
-                SurfaceColliderCache.Clear();
-            SurfaceColliderCache[collider] = isSurface;
+            traits |= ColliderTraits.SurfaceResolved | (isSurface ? ColliderTraits.Surface : ColliderTraits.None);
+            StoreTraits(collider, traits, known);
             return isSurface;
         }
 
-        /// <summary>Per-collider result cache for <see cref="IsImpactSurface"/>. Keyed on the
-        /// collider reference; cleared wholesale at the cap and on round/disconnect teardown.</summary>
-        private static readonly Dictionary<Collider, bool> SurfaceColliderCache =
-            new Dictionary<Collider, bool>(64);
+        /// <summary><see cref="ImpactMaterialCatalog.IsMetalHazard"/> (two parent walks) through the
+        /// same per-collider cache as <see cref="IsImpactSurface"/> (#680 K).</summary>
+        private static bool IsMetalHazardCached(Collider collider)
+        {
+            if (collider == null)
+                return false;
+
+            bool known = SurfaceColliderCache.TryGetValue(collider, out ColliderTraits traits);
+            if ((traits & ColliderTraits.MetalHazardResolved) != 0)
+                return (traits & ColliderTraits.MetalHazard) != 0;
+
+            bool metalHazard = ImpactMaterialCatalog.IsMetalHazard(collider);
+            traits |= ColliderTraits.MetalHazardResolved | (metalHazard ? ColliderTraits.MetalHazard : ColliderTraits.None);
+            StoreTraits(collider, traits, known);
+            return metalHazard;
+        }
+
+        /// <summary>The cached "is this collider a static world anchor" answer for a melee mark
+        /// (#722), through the same per-collider cache as <see cref="IsImpactSurface"/>. False when
+        /// the collider has not been asked yet.</summary>
+        internal static bool TryGetCachedAnchor(Collider collider, out bool isStaticAnchor)
+        {
+            isStaticAnchor = false;
+            if (collider == null || !SurfaceColliderCache.TryGetValue(collider, out ColliderTraits traits)
+                || (traits & ColliderTraits.AnchorResolved) == 0)
+                return false;
+
+            isStaticAnchor = (traits & ColliderTraits.StaticAnchor) != 0;
+            return true;
+        }
+
+        /// <summary>Remember <see cref="TryGetCachedAnchor"/>'s answer for a collider.</summary>
+        internal static void StoreAnchor(Collider collider, bool isStaticAnchor)
+        {
+            if (collider == null)
+                return;
+
+            bool known = SurfaceColliderCache.TryGetValue(collider, out ColliderTraits traits);
+            traits |= ColliderTraits.AnchorResolved | (isStaticAnchor ? ColliderTraits.StaticAnchor : ColliderTraits.None);
+            StoreTraits(collider, traits, known);
+        }
+
+        private static void StoreTraits(Collider collider, ColliderTraits traits, bool known)
+        {
+            if (!known && SurfaceColliderCache.Count >= SurfaceColliderCacheCap)
+                SurfaceColliderCache.Clear();
+            SurfaceColliderCache[collider] = traits;
+        }
+
+        /// <summary>What the per-collider cache knows about one collider. Each answer has its own
+        /// "resolved" bit, so a collider asked only one question never reads as a "no" to the other.</summary>
+        [System.Flags]
+        private enum ColliderTraits : byte
+        {
+            None = 0,
+            SurfaceResolved = 1 << 0,
+            Surface = 1 << 1,
+            MetalHazardResolved = 1 << 2,
+            MetalHazard = 1 << 3,
+            AnchorResolved = 1 << 4,
+            StaticAnchor = 1 << 5,
+        }
+
+        /// <summary>Per-collider result cache for <see cref="IsImpactSurface"/> and the metal-hazard
+        /// override in <see cref="WorldFamilyFor"/>. Keyed on the collider reference; cleared
+        /// wholesale at the cap and on round/disconnect teardown.</summary>
+        private static readonly Dictionary<Collider, ColliderTraits> SurfaceColliderCache =
+            new Dictionary<Collider, ColliderTraits>(64);
 
         private const int SurfaceColliderCacheCap = 256;
 
@@ -386,11 +513,7 @@ namespace Y4NGZUpgrades.Weapons
             string prefabName = family[Random.Range(0, family.Length)];
             GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
             if (prefab == null)
-            {
-                if (WeaponVfxDiagnostics.Once("impact.noprefab"))
-                    WeaponVfxDiagnostics.Emit($"Impact burst aborted: prefab '{prefabName}' did not resolve.");
                 return;
-            }
 
             // Oldest same-prefab burst first — it lands in the pool and the rent below reuses it —
             // then the global cap across every shooter.
@@ -430,26 +553,6 @@ namespace Y4NGZUpgrades.Weapons
                 systems[i].Play(false);
             }
 
-            // Reports the effect existed, where, and what it was made of — once per session, so a
-            // missing burst is diagnosable from a log without a debugger. Creature bursts report
-            // under their own key: they draw the same prefab as a metal wall but through a different
-            // route, and one shared key would let whichever fired first hide the other entirely.
-            string diagnosticKey = hit.HitEnemy ? "impact.instance.creature" : "impact.instance";
-            if (WeaponVfxDiagnostics.Once(diagnosticKey))
-            {
-                WeaponVfxDiagnostics.Emit(
-                    $"Impact burst fired. prefab='{prefabName}' " +
-                    $"source={WeaponVfxRuntimeAssets.SourceFor(prefabName) ?? "<unknown>"} " +
-                    $"origin={origin.ToString("F3")} normal={normal.ToString("F3")} " +
-                    $"scale={scale:F2} resolvedScale={resolvedScale:F2} " +
-                    $"collider='{(hit.Collider != null ? hit.Collider.name : "<null>")}' " +
-                    $"surface={hit.SurfaceIndex}" +
-                    $"('{WeaponSurfaceClassifier.SurfaceTag(hit.SurfaceIndex)}') " +
-                    $"hitEnemy={hit.HitEnemy} " +
-                    WeaponVfxDiagnostics.DescribeInstance(instance, origin));
-                WeaponVfxDiagnostics.SampleAliveOverTime(instance, diagnosticKey);
-            }
-
             Cache.Track(burst, InstanceLifetime);
             WeaponVfxHousekeeping.EnsureDriver();
         }
@@ -463,8 +566,7 @@ namespace Y4NGZUpgrades.Weapons
             string prefabName,
             GameObject prefab,
             Vector3 origin,
-            Quaternion orientation,
-            Transform stagingParent = null)
+            Quaternion orientation)
         {
             if (Cache.TryRent(prefabName, out VfxInstanceCache.Entry burst))
             {
@@ -472,8 +574,19 @@ namespace Y4NGZUpgrades.Weapons
                 return burst;
             }
 
-            // The fire path never passes a parent, so its clone stays byte-identical; only the
-            // round-start prewarm stages the clone under an inactive root (#385).
+            return CreateBurst(prefabName, prefab, origin, orientation, stagingParent: null);
+        }
+
+        /// <summary>Clone one burst hierarchy and tame its collision. The fire path never passes a
+        /// parent, so its clone stays byte-identical; only the round-start prewarm stages the clone
+        /// under an inactive root (#385).</summary>
+        private static VfxInstanceCache.Entry CreateBurst(
+            string prefabName,
+            GameObject prefab,
+            Vector3 origin,
+            Quaternion orientation,
+            Transform stagingParent)
+        {
             GameObject instance = stagingParent != null
                 ? Object.Instantiate(prefab, origin, orientation, stagingParent)
                 : Object.Instantiate(prefab, origin, orientation);
@@ -493,44 +606,61 @@ namespace Y4NGZUpgrades.Weapons
             };
         }
 
-        /// <summary>
-        /// Bank one inactive instance of every burst prefab before the first shot (#385) — the
-        /// concrete, metal and wood families, which between them cover every world surface and the
-        /// creature route (a robot draws the metal burst). Clones are created under an inactive
-        /// <paramref name="stagingParent"/> and deactivated before the cache banks them, so nothing
-        /// plays, draws or runs a collision query. Idempotent: an already-banked prefab is rented
-        /// and re-banked. Returns how many prefabs were cycled through the pool.
-        /// </summary>
-        internal static int Prewarm(Transform stagingParent)
-        {
-            int warmed = 0;
-            warmed += PrewarmFamily(DefaultFamily, stagingParent);
-            warmed += PrewarmFamily(MetalFamily, stagingParent);
-            warmed += PrewarmFamily(WoodFamily, stagingParent);
+        /// <summary>Round-start banked copies of each concrete variant (#680 K): concrete is the
+        /// Default family, so it takes most hits.</summary>
+        private const int PrewarmPerDefaultVariant = 6;
 
-            // A zero lifetime expires immediately, and Release unparents and banks the instance.
-            Cache.RetireExpired();
-            return warmed;
+        /// <summary>Round-start banked copies of each metal and wood variant (#680 K).</summary>
+        private const int PrewarmPerOtherVariant = 3;
+
+        /// <summary>The burst cache's <see cref="VfxInstanceCache.Epoch"/>: moves on every
+        /// <see cref="StopAll"/>, which ends a prewarm that is still spreading over frames.</summary>
+        internal static int PrewarmEpoch => Cache.Epoch;
+
+        /// <summary>
+        /// Clone and bank ONE more burst toward the round-start working set (#385, #680 K), or
+        /// return false when the set is complete or the pool is full: the concrete, metal and wood
+        /// families, which between them cover every world surface and the creature route (a robot
+        /// draws the metal burst). <see cref="PrewarmPerDefaultVariant"/> of each concrete variant
+        /// and <see cref="PrewarmPerOtherVariant"/> of each metal and wood one: 2x6 + 3 + 2x3 = 21
+        /// under the pooled cap of <see cref="MaxPooledInstances"/>, which
+        /// <see cref="VfxInstanceCache.PoolHasRoom"/> enforces regardless. Clones are created under
+        /// the inactive <paramref name="stagingParent"/> and deactivated before the cache banks
+        /// them, so nothing plays, draws or runs a collision query. Already-banked instances count,
+        /// so a second run in one round only tops up. <see cref="WeaponVfxPrewarm"/> paces the calls
+        /// over frames.
+        /// </summary>
+        internal static bool PrewarmNext(Transform stagingParent)
+        {
+            if (!Cache.PoolHasRoom)
+                return false;
+
+            return PrewarmFamilyNext(DefaultFamily, PrewarmPerDefaultVariant, stagingParent)
+                || PrewarmFamilyNext(MetalFamily, PrewarmPerOtherVariant, stagingParent)
+                || PrewarmFamilyNext(WoodFamily, PrewarmPerOtherVariant, stagingParent);
         }
 
-        private static int PrewarmFamily(string[] family, Transform stagingParent)
+        private static bool PrewarmFamilyNext(string[] family, int perVariant, Transform stagingParent)
         {
-            int warmed = 0;
             for (int i = 0; i < family.Length; i++)
             {
                 string prefabName = family[i];
+                if (Cache.PooledCount(prefabName) >= perVariant)
+                    continue;
+
                 GameObject prefab = WeaponVfxRuntimeAssets.LoadPrefab(prefabName);
                 if (prefab == null)
                     continue;
 
                 VfxInstanceCache.Entry burst =
-                    RentBurst(prefabName, prefab, Vector3.zero, Quaternion.identity, stagingParent);
+                    CreateBurst(prefabName, prefab, Vector3.zero, Quaternion.identity, stagingParent);
+                // Inactive before the cache unparents it from the inactive staging root.
                 burst.Instance.SetActive(false);
-                Cache.Track(burst, 0f);
-                warmed++;
+                Cache.Bank(burst);
+                return true;
             }
 
-            return warmed;
+            return false;
         }
 
         /// <summary>

@@ -17,8 +17,7 @@ namespace Y4NGZUpgrades.Weapons
     /// <b>Match on the string, never on an index.</b> The tag strings and the array order are
     /// authored on the <c>StartOfRound</c> prefab and are absent from the decompiled C#, so an index
     /// this code hardcodes is an index nobody has verified. The only indices vanilla itself hardcodes
-    /// are 4/5 (terrain variants), 8 (water) and 12 (slippery). <see cref="LogSurfaceTable"/> dumps
-    /// the live table once per session so the real strings can be read off a run rather than guessed.
+    /// are 4/5 (terrain variants), 8 (water) and 12 (slippery).
     ///
     /// <b>No cache, deliberately.</b> A lookup is one tag read and at most ~13 string compares.
     /// Vanilla pays it per melee swing; the MX16A4's 12.5 hits/second is the same cost times twelve,
@@ -47,8 +46,6 @@ namespace Y4NGZUpgrades.Weapons
             if (round == null || round.footstepSurfaces == null)
                 return UnknownSurface;
 
-            LogSurfaceTable();
-
             GameObject go = collider.gameObject;
             if (go == null)
                 return UnknownSurface;
@@ -75,10 +72,8 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// The clip vanilla authored for "something struck this material", or null.
-        ///
-        /// Not every surface in the table carries one — <see cref="LogSurfaceTable"/> reports which
-        /// do, so a silent impact can be traced to an unauthored clip rather than to this code.
+        /// The clip vanilla authored for "something struck this material", or null: not every
+        /// surface in the table carries one.
         /// </summary>
         internal static AudioClip HitSurfaceClip(int surfaceIndex)
         {
@@ -98,50 +93,6 @@ namespace Y4NGZUpgrades.Weapons
             return surfaceIndex < round.footstepSurfaces.Length
                 ? round.footstepSurfaces[surfaceIndex]
                 : null;
-        }
-
-        /// <summary>
-        /// Dump the live table once per session: index, authored tag, and whether it carries a hit
-        /// clip.
-        ///
-        /// This is the whole reason the tag strings do not have to be guessed. They exist only on a
-        /// prefab, so the alternative to reading them off a run is hardcoding names nobody has
-        /// confirmed — and a surface family keyed to a wrong string fails silently, by quietly
-        /// drawing concrete forever.
-        /// </summary>
-        internal static void LogSurfaceTable()
-        {
-            if (!WeaponVfxDiagnostics.Once("impact.surfacetable"))
-                return;
-
-            StartOfRound round = StartOfRound.Instance;
-            if (round == null || round.footstepSurfaces == null)
-                return;
-
-            FootstepSurface[] surfaces = round.footstepSurfaces;
-            var sb = new System.Text.StringBuilder();
-            sb.Append($"Live footstepSurfaces table ({surfaces.Length} entries), #118 — ");
-            sb.Append("index:tag[hitSurfaceSFX] — ");
-
-            for (int i = 0; i < surfaces.Length; i++)
-            {
-                if (i > 0)
-                    sb.Append(", ");
-
-                FootstepSurface surface = surfaces[i];
-                if (surface == null)
-                {
-                    sb.Append($"{i}:<null>");
-                    continue;
-                }
-
-                sb.Append($"{i}:'{surface.surfaceTag}'");
-                sb.Append(surface.hitSurfaceSFX != null
-                    ? $"[{surface.hitSurfaceSFX.name}]"
-                    : "[NO CLIP]");
-            }
-
-            WeaponVfxDiagnostics.Emit(sb.ToString());
         }
     }
 }

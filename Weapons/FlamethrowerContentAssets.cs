@@ -1,12 +1,11 @@
 using System;
 using System.IO;
-using System.Linq;
 using System.Reflection;
 using UnityEngine;
 
 namespace Y4NGZUpgrades.Weapons
 {
-    /// <summary>Consumer-owned flamethrower prop bundle plus vanilla RadMech stream assets.</summary>
+    /// <summary>Consumer-owned flamethrower prop bundle plus vanilla RadMech stream particles.</summary>
     internal static class FlamethrowerContentAssets
     {
         internal const string BundleFileName = "y4ngz-interactions-flamethrower-iktargets.animationbundle";
@@ -21,10 +20,8 @@ namespace Y4NGZUpgrades.Weapons
         private static GameObject _propPrefab;
         private static Material _runtimeWeaponMaterial;
         private static GameObject _vanillaStreamPrefab;
-        private static AudioClip _vanillaLoopClip;
         private static float _nextVanillaAssetSearchTime;
         private static bool _missingParticleLogged;
-        private static bool _missingAudioLogged;
 
         internal static GameObject LoadPropPrefab()
         {
@@ -145,11 +142,6 @@ namespace Y4NGZUpgrades.Weapons
             return stream;
         }
 
-        internal static AudioClip LoadLoopClip()
-        {
-            ResolveVanillaAssets();
-            return _vanillaLoopClip;
-        }
 
         private static AssetBundle GetOrLoadBundle()
         {
@@ -182,7 +174,7 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void ResolveVanillaAssets()
         {
-            if (_vanillaStreamPrefab != null && _vanillaLoopClip != null)
+            if (_vanillaStreamPrefab != null)
                 return;
             if (Time.unscaledTime < _nextVanillaAssetSearchTime)
                 return;
@@ -213,19 +205,6 @@ namespace Y4NGZUpgrades.Weapons
                     _missingParticleLogged = true;
                     Plugin.Log?.LogWarning(
                         "[Flamethrower] vanilla RadMech FlamethrowerParticle is not loaded yet; using a blue fallback and retrying.");
-                }
-            }
-
-            if (_vanillaLoopClip == null)
-            {
-                _vanillaLoopClip = Resources.FindObjectsOfTypeAll<AudioClip>()
-                    .FirstOrDefault(clip => clip != null &&
-                        (string.Equals(clip.name, "Flamethrower", StringComparison.OrdinalIgnoreCase) ||
-                         clip.name.IndexOf("Flamethrower", StringComparison.OrdinalIgnoreCase) >= 0));
-                if (_vanillaLoopClip == null && !_missingAudioLogged)
-                {
-                    _missingAudioLogged = true;
-                    Plugin.Log?.LogWarning("[Flamethrower] vanilla Flamethrower.ogg is not loaded yet; retrying.");
                 }
             }
         }

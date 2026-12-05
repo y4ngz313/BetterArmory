@@ -3,6 +3,7 @@ using BetterArmory.Ui;
 using UnityEngine;
 using Y4NGZUpgrades.HUD;
 using Y4NGZUpgrades.Interactive.Feedback;
+using Y4NGZUpgrades.Weapons;
 using Y4NGZUpgrades.Weapons.Patches;
 
 namespace BetterArmory
@@ -11,10 +12,11 @@ namespace BetterArmory
     /// Better Armory's own coroutine host and per-frame janitor driver — the local equivalent of
     /// <c>Y4NGZUpgrades.Y4NGZPersistentRunner</c> (#211, moved here by #266).
     ///
-    /// It was built for the grenade throw, whose coroutine <c>finally</c> performs every
-    /// restoration step and which an abandoned coroutine never runs. That ability was unregistered
-    /// in #283, so its janitor no longer ticks here — but the host itself is still the only object
-    /// in the plugin guaranteed to keep ticking for a whole session, and anything with the same
+    /// The reason it exists: the grenade throw runs a coroutine whose <c>finally</c> performs every
+    /// restoration step, and an abandoned coroutine never runs that <c>finally</c>. A host that
+    /// survives scene loads and player teardown keeps the routine running, and its Update drives
+    /// the janitor that forces cleanup when the routine is gone anyway. It is also the only object
+    /// in the plugin guaranteed to keep ticking for a whole session, so anything with the same
     /// lifetime requirement belongs on it.
     ///
     /// It polls the Y4NGZUI-first gameplay visibility bridge (see <see cref="ArmoryUiStyle"/>) so
@@ -85,9 +87,8 @@ namespace BetterArmory
 
             private void Update()
             {
-                // GrenadeThrowPatches.TickLocalThrowJanitor() ran here until 2026-08-22 (#283).
-                // The throw ability is unregistered, so no throw can ever be open for the janitor
-                // to reap; the call returns with the ability.
+                GrenadeThrowPatches.TickLocalThrowJanitor();
+                MolotovFirePools.TickServer();
                 SampleGameplayUiVisibility();
             }
 

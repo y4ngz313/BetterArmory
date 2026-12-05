@@ -2,7 +2,6 @@ using System;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
-using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
 
@@ -69,16 +68,9 @@ namespace Y4NGZUpgrades.Weapons
                 NetworkManager nm = NetworkManager.Singleton;
                 foreach (WeaponConfig config in WeaponCatalog.All())
                 {
-                    // Same contract as the native generation: a disabled weapon is never built, so
-                    // nothing downstream (shop, scrap pool, LUCKY-8 pool) can reference it.
-                    if (!ArmoryContentConfig.IsWeaponEnabled(config.Id))
-                    {
-                        Plugin.Log?.LogInfo(
-                            $"[Y4NGZWeapons] {config.DisplayName} is disabled in config; not registering it.");
-                        continue;
-                    }
-
-                    BuildAndRegister(config, vanillaShotgun,
+                    // Fixed now, so a change to the mode, a toggle or the rarity applies at the next launch.
+                    int interiorWeight = ArmoryContentConfig.WeaponInteriorWeight(config);
+                    BuildAndRegister(config, vanillaShotgun, interiorWeight,
                         prefab => Prefabs[config.Id] = prefab, item => Items[config.Id] = item);
 
                     GameObject registered = PrefabFor(config.Id);
@@ -86,11 +78,13 @@ namespace Y4NGZUpgrades.Weapons
                         ? registered.GetComponent<NetworkObject>().GlobalObjectIdHash
                         : 0u;
                     Plugin.Log?.LogInfo($"[Y4NGZWeapons] Registered {config.DisplayName} clone (hash={hash}, " +
-                        $"NetworkManager.IsListening={nm?.IsListening}). If IsListening=True the host already " +
-                        "started — a runtime-registered network prefab may not replicate to clients.");
+                        $"NetworkManager.IsListening={nm?.IsListening}): interior weight {interiorWeight} " +
+                        $"(Acquisition Mode {ArmoryContentConfig.Acquisition}). If IsListening=True the host " +
+                        "already started — a runtime-registered network prefab may not replicate to clients.");
                 }
 
                 _registered = true;
+                ArmoryContentConfig.WeaponApplied += OnWeaponApplied;
                 WeaponSoundRegistry.TryApplyAll();
                 // Names which weapons' authored spread never reaches a bullet (#113). Emitted here
                 // because this is where the cloned generation — the whole of that list — comes
@@ -105,7 +99,7 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        private static void BuildAndRegister(WeaponConfig config, Item vanillaShotgun,
+        private static void BuildAndRegister(WeaponConfig config, Item vanillaShotgun, int interiorWeight,
             Action<GameObject> storePrefab, Action<Item> storeItem)
         {
             GameObject clone = CloneInactive(vanillaShotgun.spawnPrefab, "Y4NGZ_" + config.Id + "_Prefab");
@@ -126,15 +120,22 @@ namespace Y4NGZUpgrades.Weapons
                 item.itemIcon = icon;
             item.name = "Y4NGZ_" + config.Id + "_Item";
             item.itemName = config.DisplayName;
-            item.creditsWorth = config.CreditsWorth;
-            item.minValue = config.CreditsWorth;
-            item.maxValue = config.CreditsWorth;
+            NativeWeaponRegistry.CopyCatalogValues(config, item, null, CarriesOwnWeight(config));
+            // #660: Instantiate above copies the vanilla Shotgun's isScrap = true; clones are shop
+            // items like native weapons, so isScrap comes from config. Conductivity is forced false
+            // whatever the vanilla Shotgun asset carries. canBeGrabbedBeforeGameStart keeps the vanilla
+            // Shotgun's false, and CanBeGrabbedBeforeGameStart is unread for clones.
+            item.isScrap = config.IsScrap;
+            item.isConductiveMetal = false;
             item.spawnPrefab = clone;
             item.hideFlags = HideFlags.HideAndDontSave;
             UnityEngine.Object.DontDestroyOnLoad(item);
 
             if (shotgun != null)
+            {
                 shotgun.itemProperties = item;
+                shotgun.customGrabTooltip = "Pick up " + config.DisplayName;
+            }
 
             ConfigureScanMetadata(clone, config);
 
@@ -144,14 +145,7 @@ namespace Y4NGZUpgrades.Weapons
                 item.syncUseFunction = true;
                 item.syncInteractLRFunction = true;
                 item.saveItemVariable = true;
-                // Config-driven since #285. These three were a hardcoded true/true plus whatever
-                // weight the vanilla shotgun Item above happened to carry; the authored WeaponConfig
-                // values reproduce that exactly, and ApplyToCatalogs has already folded the player's
-                // config over them by the time registration runs.
-                item.weight = config.Weight;
-                item.twoHanded = config.TwoHanded;
-                item.twoHandedAnimation = config.TwoHandedAnimation;
-                item.toolTips = new[] { "Fire : [LMB]", WeaponReloadInput.Tooltip("Reload fuel") };
+                item.toolTips = new[] { "Fire : [{ActivateItem}]", "Reload fuel : [{ReloadWeapon}]" };
                 // This shell uses the Fuel reserve, never vanilla shotgun ammunition. Mods such
                 // as ScienceBirdTweaks identify shotguns by ammo id 211 and otherwise write a
                 // third (safety) tooltip into our two-entry fuel UI (BetterArmory #3).
@@ -160,31 +154,6 @@ namespace Y4NGZUpgrades.Weapons
                 shotgun.safetyOn = true;
                 shotgun.hasHitGroundWithSafetyOff = false;
                 shotgun.useCooldown = 0f;
-                shotgun.currentUseCooldown = 0f;
-            }
-            else if (config.Id == WeaponCatalog.GrenadeLauncherId)
-            {
-                item.holdButtonUse = false;
-                item.syncUseFunction = true;
-                item.syncInteractLRFunction = true;
-                item.saveItemVariable = true;
-                // Config-driven, exactly as the ContinuousStream branch above (#285/#288). These
-                // were a hardcoded true/true with no weight assignment at all, so the player's
-                // Weight / Two Handed / Two Handed Animation keys were inert for this weapon. The
-                // branch is unreachable while the launcher is unregistered pending rebalance, and
-                // that is precisely why it had to be fixed now rather than at re-enable.
-                item.weight = config.Weight;
-                item.twoHanded = config.TwoHanded;
-                item.twoHandedAnimation = config.TwoHandedAnimation;
-                item.toolTips = new[]
-                {
-                    "Fire grenade : [LMB]",
-                    WeaponReloadInput.Tooltip("Reload grenades"),
-                    "Turn safety off : [Q]",
-                };
-                shotgun.safetyOn = true;
-                shotgun.hasHitGroundWithSafetyOff = false;
-                shotgun.useCooldown = config.FireCooldownSeconds;
                 shotgun.currentUseCooldown = 0f;
             }
 
@@ -196,13 +165,35 @@ namespace Y4NGZUpgrades.Weapons
             DawnLibCompat.RegisterItem(
                 weaponId,
                 item,
-                shopEnabled: () => ArmoryContentConfig.IsWeaponPurchasable(weaponId),
-                shopPrice: () => ArmoryContentConfig.WeaponShopPrice(weaponId, config.CreditsWorth),
+                shopEnabled: () => ArmoryContentConfig.IsWeaponInShop(config),
+                shopPrice: () => ArmoryContentConfig.WeaponShopPrice(weaponId, config.ShopPrice),
                 shopDescription: config.ShopDescription,
-                interiorWeight: () => ArmoryContentConfig.WeaponInteriorWeight(weaponId));
+                interiorWeight: interiorWeight);
 
             storePrefab(clone);
             storeItem(item);
+        }
+
+        /// <summary>The flamethrower takes its carry weight and hands from its Weight and Two Handed
+        /// keys; any other clone keeps the vanilla shotgun's.</summary>
+        private static bool CarriesOwnWeight(WeaponConfig config) =>
+            config.FireMode == WeaponFireMode.ContinuousStream;
+
+        private static void OnWeaponApplied(WeaponConfig config)
+        {
+            Item item = ItemFor(config.Id);
+            if (item == null)
+                return;
+
+            try
+            {
+                NativeWeaponRegistry.FollowCatalog(config, item, null, CarriesOwnWeight(config));
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeapons] {config.DisplayName}'s Item could not follow the settings in use: {e.Message}");
+            }
         }
 
         private static void ConfigureScanMetadata(GameObject clone, WeaponConfig config)
@@ -215,8 +206,6 @@ namespace Y4NGZUpgrades.Weapons
                 node.headerText = config.DisplayName;
                 if (config.FireMode == WeaponFireMode.ContinuousStream)
                     node.subText = "Fuel tank weapon";
-                else if (config.Id == WeaponCatalog.GrenadeLauncherId)
-                    node.subText = "Six-shot explosive launcher";
             }
         }
 
@@ -290,175 +279,6 @@ namespace Y4NGZUpgrades.Weapons
             {
                 Plugin.Log?.LogWarning($"[Y4NGZWeapons] Failed to assign network hash for {id}: {e.Message}");
             }
-        }
-
-        // ---------------------------------------------------------------------
-        // Foreign name collisions: another installed mod also ships an item named e.g.
-        // "Heavy Shotgun". Two identically-named entries are indistinguishable in item lists
-        // and the wrong gun gets spawned/looted. "Disable" = rename with a clear tag (safe:
-        // itemName is display-only) + remove it from every moon's scrap pool. We deliberately
-        // do NOT touch allItemsList or Terminal.buyableItemsList — both are index-coupled
-        // (save data / terminal keywords) and removal corrupts other items.
-        // ---------------------------------------------------------------------
-
-        private const string DisabledNameTag = " [disabled by Y4NGZ]";
-
-        internal static void DisableConflictingItems()
-        {
-            if (Plugin.WeaponsDisableConflictingItems != null && !Plugin.WeaponsDisableConflictingItems.Value)
-                return;
-
-            StartOfRound round = StartOfRound.Instance;
-            if (round == null || round.allItemsList == null || round.allItemsList.itemsList == null)
-                return;
-
-            foreach (WeaponConfig config in WeaponCatalog.AllRegistered())
-            {
-                foreach (Item item in round.allItemsList.itemsList)
-                {
-                    if (item == null || string.IsNullOrEmpty(item.itemName))
-                        continue;
-                    if (item.itemName.EndsWith(DisabledNameTag, StringComparison.Ordinal))
-                        continue; // already handled on an earlier pass
-                    if (!string.Equals(item.itemName.Trim(), config.DisplayName, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                    if (item == WeaponRuntimeRegistry.ItemFor(config.Id))
-                        continue;
-                    if (item.spawnPrefab != null
-                        && (item.spawnPrefab.GetComponent<Y4NGZWeaponItem>() != null
-                            || item.spawnPrefab.GetComponent<Y4NGZWeaponBase>() != null))
-                        continue; // one of ours, from either generation
-
-                    DisableForeignItem(round, item, config);
-                }
-            }
-        }
-
-        private static void DisableForeignItem(StartOfRound round, Item item, WeaponConfig config)
-        {
-            int scrapPoolRemovals = 0;
-            if (round.levels != null)
-            {
-                foreach (SelectableLevel level in round.levels)
-                {
-                    if (level == null || level.spawnableScrap == null)
-                        continue;
-                    scrapPoolRemovals += level.spawnableScrap.RemoveAll(entry =>
-                        entry != null && entry.spawnableItem == item);
-                }
-            }
-
-            bool inShop = false;
-            Terminal terminal = UnityEngine.Object.FindObjectOfType<Terminal>();
-            if (terminal != null && terminal.buyableItemsList != null)
-            {
-                foreach (Item buyable in terminal.buyableItemsList)
-                {
-                    if (buyable == item)
-                    {
-                        inShop = true;
-                        break;
-                    }
-                }
-            }
-
-            string originalName = item.itemName;
-            item.itemName = originalName + DisabledNameTag;
-
-            Plugin.Log?.LogWarning(
-                $"[Y4NGZWeapons] Foreign item '{originalName}' (asset '{item.name}', prefab " +
-                $"'{(item.spawnPrefab != null ? item.spawnPrefab.name : "null")}') collides with our " +
-                $"{config.DisplayName} — renamed to '{item.itemName}', removed {scrapPoolRemovals} scrap-pool " +
-                $"entr{(scrapPoolRemovals == 1 ? "y" : "ies")}{(inShop ? "; NOTE: it is also a terminal shop item (left buyable — index-coupled)" : string.Empty)}.");
-        }
-
-        // ---------------------------------------------------------------------
-        // Dev-only spawn so the P1 slice is testable before loot distribution (P6) exists.
-        // Host-authoritative: only the server may spawn a network object.
-        // ---------------------------------------------------------------------
-        internal static void DebugSpawnHeavyShotgunAtLocalPlayer()
-        {
-            WeaponRuntimeRegistry.DebugSpawnAtLocalPlayer(WeaponCatalog.HeavyShotgun);
-        }
-
-        internal static void DebugSpawnWeaponAtLocalPlayer(WeaponConfig config)
-        {
-            if (config == null)
-                return;
-
-            // Compatibility for older internal callers that still enter through this generation's
-            // method after a specific weapon migrated.
-            if (config.Native)
-            {
-                NativeWeaponRegistry.DebugSpawnAtLocalPlayer(config);
-                return;
-            }
-
-            GameObject weaponPrefab = TryRegisterAll() ? PrefabFor(config.Id) : null;
-            if (weaponPrefab == null)
-            {
-                Plugin.Log?.LogWarning($"[Y4NGZWeapons] Debug spawn skipped: {config.DisplayName} not registered yet.");
-                return;
-            }
-
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null || !network.IsServer)
-            {
-                Plugin.Log?.LogWarning("[Y4NGZWeapons] Debug spawn requires being the host.");
-                return;
-            }
-
-            PlayerControllerB player = StartOfRound.Instance != null ? StartOfRound.Instance.localPlayerController : null;
-            Vector3 position = player != null
-                ? player.transform.position + player.transform.forward * 1.4f + Vector3.up * 0.6f
-                : Vector3.up;
-
-            GameObject instance = UnityEngine.Object.Instantiate(weaponPrefab, position, Quaternion.identity);
-            instance.SetActive(true);
-
-            NetworkObject networkObject = instance.GetComponent<NetworkObject>();
-            if (networkObject == null)
-            {
-                Plugin.Log?.LogError("[Y4NGZWeapons] Debug spawn failed: clone has no NetworkObject.");
-                UnityEngine.Object.Destroy(instance);
-                return;
-            }
-
-            Plugin.Log?.LogInfo($"[Y4NGZWeapons] Debug spawn: IsServer={network.IsServer} " +
-                $"IsListening={network.IsListening} hash={networkObject.GlobalObjectIdHash} at {position}");
-
-            try
-            {
-                networkObject.Spawn();
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogError("[Y4NGZWeapons] NetworkObject.Spawn() threw — the clone is likely " +
-                    $"not on the NetworkManager's registered prefab list (registration timing). {e}");
-                UnityEngine.Object.Destroy(instance);
-                return;
-            }
-
-            ShotgunItem shotgun = instance.GetComponent<ShotgunItem>();
-            if (shotgun != null)
-                shotgun.shellsLoaded = config.MagazineSize;
-
-            // Dev: top up an empty reserve so reload-from-reserve is testable (leaves a non-empty
-            // reserve alone so persistence-across-death stays demonstrable).
-            int grant = Plugin.WeaponsDevGrantShells != null ? Plugin.WeaponsDevGrantShells.Value : 0;
-            if (config.AmmoType == WeaponAmmoType.Fuel && grant > 0)
-                grant = Math.Max(grant, 200);
-            if (grant > 0 && AmmoReserve.Get(config.AmmoType) <= 0)
-            {
-                AmmoReserve.Set(config.AmmoType, grant);
-                Plugin.Log?.LogInfo($"[Y4NGZWeapons] Dev-granted {grant} rounds ({config.AmmoType}) to the reserve.");
-            }
-
-            // Live alignment tuning: re-read config from disk and re-apply to this instance's gun mesh.
-            Plugin.ReloadWeaponVisualConfig();
-            WeaponVisuals.RetuneInstance(instance);
-
-            Plugin.Log?.LogInfo($"[Y4NGZWeapons] Debug-spawned a {config.DisplayName} near the local player.");
         }
     }
 }

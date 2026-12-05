@@ -14,8 +14,13 @@ namespace Y4NGZUpgrades.Weapons
             "y4ngzupgrades-grenade-playeranimations";
         internal const string PropPrefabName = "Y4NGZ_Grenade_Prop";
 
+        /// <summary>The grenade at its real size (75 x 95 x 65 mm, fuze +Y, pivot at the body's
+        /// centre, no collider): the third-person hand prop (#675 W8-T).</summary>
+        internal const string WorldPrefabName = "BA_Grenade_World";
+
         private static AssetBundle _bundle;
         private static GameObject _propPrefab;
+        private static GameObject _worldPrefab;
         private static AudioClip _pinSound;
         private static AudioClip _throwSound;
 
@@ -28,6 +33,13 @@ namespace Y4NGZUpgrades.Weapons
                 return null;
             _propPrefab = bundle.LoadAsset<GameObject>(PropPrefabName);
             return _propPrefab;
+        }
+
+        internal static GameObject LoadWorldPrefab()
+        {
+            if (_worldPrefab == null)
+                _worldPrefab = GetOrLoadBundle()?.LoadAsset<GameObject>(WorldPrefabName);
+            return _worldPrefab;
         }
 
         internal static AudioClip LoadPinSound()
@@ -44,14 +56,21 @@ namespace Y4NGZUpgrades.Weapons
             return _throwSound;
         }
 
-        internal static GameObject CreateVisual(Transform parent)
+        internal static GameObject CreateVisual(Transform parent) =>
+            InstantiateVisual(LoadPropPrefab(), parent, "Y4NGZ_GrenadeVisual");
+
+        /// <summary>A world-size copy of <see cref="WorldPrefabName"/> under <paramref name="parent"/>,
+        /// stripped like <see cref="CreateVisual"/>.</summary>
+        internal static GameObject CreateWorldVisual(Transform parent) =>
+            InstantiateVisual(LoadWorldPrefab(), parent, "Y4NGZ_GrenadeWorldVisual");
+
+        private static GameObject InstantiateVisual(GameObject prefab, Transform parent, string name)
         {
-            GameObject prefab = LoadPropPrefab();
             if (prefab == null || parent == null)
                 return null;
 
             GameObject visual = UnityEngine.Object.Instantiate(prefab, parent, false);
-            visual.name = "Y4NGZ_GrenadeVisual";
+            visual.name = name;
             visual.SetActive(true);
             foreach (Collider collider in visual.GetComponentsInChildren<Collider>(true))
                 UnityEngine.Object.Destroy(collider);

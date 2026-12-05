@@ -7,9 +7,9 @@ namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
     /// Owns the lingering ground-fire patches the flamethrower leaves behind. The visual is a runtime
-    /// clone of the LingeringFire child inside the vanilla explosion prefab - nothing is bundled, and
-    /// nothing is network-spawned: the server decides where a patch belongs and broadcasts the spot,
-    /// then every client builds its own copy.
+    /// clone of the LingeringFire child inside the vanilla explosion prefab. Nothing is bundled or
+    /// network-spawned: the server decides where a patch belongs and broadcasts the spot, then every
+    /// client builds its own copy.
     /// </summary>
     internal static class FlamethrowerGroundFire
     {
@@ -19,8 +19,6 @@ namespace Y4NGZUpgrades.Weapons
         internal const int DefaultMaxPatches = 6;
 
         private const float SearchRetrySeconds = 2f;
-        private const int MinPatches = 1;
-        private const int MaxPatches = 24;
 
         private static readonly List<FlamethrowerGroundFirePatch> Patches =
             new List<FlamethrowerGroundFirePatch>();
@@ -47,15 +45,42 @@ namespace Y4NGZUpgrades.Weapons
             Prune();
             EnforceCap();
 
-            GameObject host = new GameObject("Y4NGZ_FlamethrowerGroundFire");
-            host.transform.SetParent(container, worldPositionStays: false);
+            FlamethrowerGroundFirePatch patch = Build(container, position, "Y4NGZ_FlamethrowerGroundFire");
+            Patches.Add(patch);
+            patch.Initialize(_template, GroundFireVisual.FlamethrowerVanilla, radius, duration, sourcePlayer);
+            return patch;
+        }
+
+        /// <summary>
+        /// The same patch for a caller that owns its lifetime (the molotov's fire pool, #543). It is
+        /// built even with the flamethrower's ground fire switched off, is never counted against or
+        /// evicted by the shared patch cap, and is invisible to <see cref="HasPatchNear"/>, because it
+        /// never enters the patch list; <see cref="Forget"/> on it is therefore a no-op, so its
+        /// Extinguish and OnDestroy stay safe. It still ends on its own timer, burns creatures on the
+        /// server through the patch's sweep, and puts its light on the shared fire-light budget.
+        /// Without a map props container (in orbit) it sits at the scene root; the caller tears it down.
+        /// Its only visual is the vanilla clone, sustained for <paramref name="duration"/>.
+        /// </summary>
+        internal static FlamethrowerGroundFirePatch SpawnStandalone(
+            Vector3 position, float radius, float duration, PlayerControllerB sourcePlayer)
+        {
+            ResolveAssets();
+            if (_template == null)
+                return null;
+
+            FlamethrowerGroundFirePatch patch = Build(ResolveContainer(), position, "Y4NGZ_MolotovFirePool");
+            patch.Initialize(_template, GroundFireVisual.MolotovSustainedVanilla, radius, duration, sourcePlayer);
+            return patch;
+        }
+
+        private static FlamethrowerGroundFirePatch Build(Transform container, Vector3 position, string name)
+        {
+            GameObject host = new GameObject(name);
+            if (container != null)
+                host.transform.SetParent(container, worldPositionStays: false);
             host.transform.position = position;
             host.transform.rotation = Quaternion.identity;
-
-            FlamethrowerGroundFirePatch patch = host.AddComponent<FlamethrowerGroundFirePatch>();
-            Patches.Add(patch);
-            patch.Initialize(_template, radius, duration, sourcePlayer);
-            return patch;
+            return host.AddComponent<FlamethrowerGroundFirePatch>();
         }
 
         /// <summary>Server-side spot test so a held stream tops up one patch instead of stacking them.</summary>
@@ -82,28 +107,10 @@ namespace Y4NGZUpgrades.Weapons
             Patches.Remove(patch);
         }
 
-        internal static float ResolveRadius()
-        {
-            return Plugin.GroundFireRadius != null
-                ? Mathf.Clamp(Plugin.GroundFireRadius.Value, 0.3f, 6f)
-                : DefaultRadius;
-        }
-
-        internal static float ResolveDuration()
-        {
-            return Plugin.GroundFireDurationSeconds != null
-                ? Mathf.Clamp(Plugin.GroundFireDurationSeconds.Value, 0.5f, 30f)
-                : DefaultDurationSeconds;
-        }
-
         private static void EnforceCap()
         {
-            int cap = Plugin.GroundFireMaxPatches != null
-                ? Mathf.Clamp(Plugin.GroundFireMaxPatches.Value, MinPatches, MaxPatches)
-                : DefaultMaxPatches;
-
             // Oldest first, and Extinguish removes it from the list itself.
-            while (Patches.Count >= cap)
+            while (Patches.Count >= DefaultMaxPatches)
             {
                 FlamethrowerGroundFirePatch oldest = Patches[0];
                 if (oldest == null)

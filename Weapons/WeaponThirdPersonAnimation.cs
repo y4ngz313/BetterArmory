@@ -25,17 +25,13 @@ namespace Y4NGZUpgrades.Weapons
     {
         private const float StartRetrySeconds = 0.5f;
 
-        // Y4NGZDebugTools' third-person orbit is deliberately confined to
-        // LateUpdate-through-rendering: its Update prefix (Priority.First) puts the camera back
-        // on vanilla's first-person pose so the head rig, arms rig, interact ray and look-sync
-        // RPCs all keep reading first person. Camera geometry sampled during Update therefore
-        // reads first person every single frame while the orbit is on, which is why the geometry
-        // probe alone could never see it. Read the toggle itself when the debug plugin is loaded.
-        private const string DebugToolsAssemblyName = "Y4NGZDebugTools";
-        private const string DebugToolsGuiTypeName = "Y4NGZDebugTools.DebugGUI";
-        private const string DebugToolsThirdPersonFieldName = "ThirdPersonCam";
+        /// <summary>The Hold->Rest blend every third-person controller uses (rest-pose spec §2). A
+        /// Fire trigger set while it plays waits for it to finish (no interruption source), so the
+        /// next trigger must wait that much longer or it could land inside the Fire state, stay
+        /// latched and cut a reload.</summary>
+        private const float HoldToRestBlendSeconds = 0.45f;
 
-        private sealed class TpWeaponProfile
+        internal sealed class TpWeaponProfile
         {
             public string ConfigId;
             public string PackId;
@@ -53,6 +49,20 @@ namespace Y4NGZUpgrades.Weapons
             /// does not carry it yet (#476) rejects the set, which leaves the weapon raised.</summary>
             public string LoweredBool = string.Empty;
 
+            /// <summary>Minimum seconds between Fire triggers on one session; 0 = every shot sets
+            /// the trigger. A profile whose fire rate outruns its Fire clip sets it so the
+            /// AnyState->Fire trigger is never left latched (a latched trigger would cut a reload
+            /// that starts mid-burst).</summary>
+            public float FireTriggerMinInterval;
+
+            /// <summary>Folder holding <see cref="ManifestFileName"/>. Null = Better Armory's own
+            /// folder; an external weapon registers its assembly's folder.</summary>
+            public string AssetRoot;
+
+            /// <summary>The local owner's shots and equip feed <see cref="SelfViewClock"/> so the
+            /// weapon's self view can replay the remote Hold/Rest/Fire blends (#543 P12).</summary>
+            public bool TracksLocalSelfViewClock;
+
             public bool PackRegistered;
             public bool ManifestMissingPermanent;
             public bool MissingManifestLogged;
@@ -60,6 +70,18 @@ namespace Y4NGZUpgrades.Weapons
             public bool PreloadFailureLogged;
             public bool RestPoseMissingLogged;
             public bool RestPoseAcceptedLogged;
+
+            /// <summary>A rejected reload trigger has been logged since this profile's last accepted
+            /// one (#531). A pack built before its reload trigger (the RPG-7's until its V1 bundle
+            /// ships) rejects every reload and so logs once; a working pack whose session was briefly
+            /// not live clears this on its next acceptance and reports its next rejection too.</summary>
+            public bool ReloadRejectedLogged;
+
+            /// <summary>Triggers rejected and logged (one debug line each) since the controller last
+            /// accepted them (#531): a pack that never carries a trigger logs it once, a working pack
+            /// logs each rejection episode. One set per profile, allocated with the profile at type
+            /// initialisation; an accepted trigger costs a Count check while the set is empty.</summary>
+            public readonly HashSet<string> RejectedTriggersLogged = new HashSet<string>(StringComparer.Ordinal);
         }
 
         private sealed class RemoteSession
@@ -71,11 +93,22 @@ namespace Y4NGZUpgrades.Weapons
             public WeaponThirdPersonVisualCarrier VisualCarrier;
             public bool ContinuousFiring;
             public bool Reloading;
+            public bool ArmsTriggerRejectionLogged;
+
+            /// <summary><c>Time.time</c> before which the Fire trigger is not set again
+            /// (<see cref="TpWeaponProfile.FireTriggerMinInterval"/>).</summary>
+            public float NextFireTriggerAt;
 
             /// <summary>Idle clock on <c>Time.time</c>, stamped at session start and on every shot,
             /// reload start and reload end. Every client stamps it from the edges it already
             /// receives.</summary>
             public ThirdPersonRestPose RestPose;
+
+            /// <summary>The chainsaw pose's animator parameters as last written to this session
+            /// (#765 W9-B/E, <see cref="WriteChainsawPoseParameters"/>): the lift fraction and the
+            /// contact bool. A new session starts from the controller's defaults, 0 and false.</summary>
+            public float ChainsawLiftParameter;
+            public bool ChainsawContactParameter;
         }
 
         private sealed class ReplicatedContinuousState
@@ -83,6 +116,90 @@ namespace Y4NGZUpgrades.Weapons
             public Component Weapon;
             public bool Firing;
             public bool Reloading;
+        }
+
+        /// <summary>
+        /// One player's chainsaw wall lift and contact pose (#765 W9-B/E), as this peer's chainsaw
+        /// presentation reports them (<see cref="OnNativeChainsawLift"/>,
+        /// <see cref="OnNativeChainsawContact"/>). Kept per player like
+        /// <see cref="ContinuousStates"/>, so a session that starts later (an equip, a late join, a
+        /// re-acquire) replays it, and stepped once a frame by that player's live session
+        /// (<see cref="TickChainsawPose"/>). Allocated on a player's first report and reused while
+        /// they hold the same saw.
+        /// </summary>
+        private sealed class ChainsawPoseState
+        {
+            public Component Weapon;
+            /// <summary>The lift the holder reports and the lift shown, eased toward it
+            /// (<see cref="ChainsawRules.StepWallLift"/>, Idle cap), both as fractions of
+            /// <see cref="ChainsawRules.WallLiftMaxDegrees"/>.</summary>
+            public float LiftTarget;
+            public float LiftCurrent;
+            /// <summary>The last contact's <c>Time.time</c> (-1 is none), the server's cut interval
+            /// that sizes its hold, the merged kind scale
+            /// (<see cref="ChainsawContactRules.ContactPoseMergeScale"/>) and the eased envelope
+            /// (<see cref="ChainsawContactRules.StepBiteEnvelope"/>).</summary>
+            public float ContactAt = -1f;
+            public float ContactInterval;
+            public float ContactScale;
+            public float ContactEnvelope;
+            /// <summary>Whether the contact pose was held at the last step.</summary>
+            public bool ContactHeld;
+            /// <summary>The frame of the last step: a session ticked twice in one frame eases once.</summary>
+            public int SteppedFrame = -1;
+
+            /// <summary>Forgets the pose, for a new saw in the same player's hands.</summary>
+            public void Reset(Component weapon)
+            {
+                Weapon = weapon;
+                LiftTarget = 0f;
+                LiftCurrent = 0f;
+                ContactAt = -1f;
+                ContactInterval = 0f;
+                ContactScale = 0f;
+                ContactEnvelope = 0f;
+                ContactHeld = false;
+                SteppedFrame = -1;
+            }
+        }
+
+        /// <summary>A lift that eases below this toward a target of 0 is 0 (#765 W9-B): the
+        /// exponential approach never lands on it, and the carrier poses only a non-zero pitch.</summary>
+        private const float ChainsawLiftSnapDegrees = 0.01f;
+        /// <summary>The lift parameter is re-written on a change larger than this, or on reaching 0
+        /// or 1 (#765 W9-B).</summary>
+        private const float ChainsawLiftParameterStep = 1f / 64f;
+
+        /// <summary>A player whose presentation yielded to a foreign body owner (#660), or whose
+        /// start was held back for one.</summary>
+        private sealed class ForeignYield
+        {
+            public string Reason;
+
+            /// <summary>Unscaled time the owner was first seen gone; negative while it holds the
+            /// body.</summary>
+            public float ClearSince = -1f;
+        }
+
+        /// <summary>
+        /// The local owner's self-view weapon clock for an external weapon's self view (#543 P12). The local player
+        /// holds the first-person session and never reaches a third-person one, so nothing else
+        /// records what the remote path counts as activity; the weapon's self view replays the
+        /// remote Hold/Rest/Fire blends from these timestamps (<c>Time.time</c>).
+        /// </summary>
+        private sealed class LocalSelfViewClock
+        {
+            /// <summary>The held self-view weapon the clock belongs to; null when none is held.</summary>
+            public GrabbableObject Weapon;
+            /// <summary>When that gun was equipped (the remote session start).</summary>
+            public float EquippedAt;
+            /// <summary>The activity before <see cref="LastActivity"/>; negative infinity when none
+            /// since the equip.</summary>
+            public float PreviousActivity;
+            /// <summary>The equip or the last shot.</summary>
+            public float LastActivity;
+            /// <summary>The last shot; negative infinity when none since the equip.</summary>
+            public float LastFire;
         }
 
         private static readonly TpWeaponProfile HeavyShotgunProfile = new TpWeaponProfile
@@ -132,7 +249,8 @@ namespace Y4NGZUpgrades.Weapons
         /// accepted first-person IK-target clips instead (pipeline §4.6.1).
         ///
         /// CARRIES NO <see cref="TpWeaponProfile.FireTrigger"/>, AND THAT IS THE WEAPON'S DEFINING
-        /// PROPERTY RATHER THAN AN OMISSION. This is the only continuous-fire weapon in the set. The
+        /// PROPERTY RATHER THAN AN OMISSION. It was the only continuous-fire weapon in the set until
+        /// the <see cref="ChainsawProfile"/> (#531). The
         /// stream is a replicated STATE, not an edge: <see cref="FlamethrowerReplicatedState_Postfix"/>
         /// reads <c>FlamethrowerStreamDriver.ApplyReplicatedState(firing, reloading, fuel)</c> on
         /// every observing client, folds it to <c>firing &amp;&amp; fuel &gt; 0 &amp;&amp; !reloading</c>, and drives
@@ -184,12 +302,13 @@ namespace Y4NGZUpgrades.Weapons
         };
 
         /// <summary>
-        /// MX16A4 (#177). Carries no <see cref="TpWeaponProfile.FireTrigger"/> on purpose: the
-        /// rifle's authored first-person suite has no character-space fire clip — the shipped
-        /// livebody manifest maps its FP Fire slot to the HOLD clip because the recoil is authored
-        /// in the PROP — so a third-person Fire state could only be a copy of Hold that interrupts a
-        /// reload. The world prop keeps its own fire animation, and <see cref="BeginAction"/> sets no
-        /// trigger for a profile without one; the shot still raises the rifle from its rest pose.
+        /// MX16A4 (#177). Its third-person pack ships a Fire state (#520). The first-person suite
+        /// still has no character-space fire clip (its recoil lives in the world prop), so the
+        /// third-person Fire clip is a short synthesized rigid-pair kick of both hands (about 0.2 s)
+        /// that returns to Hold. A reload in flight is not interrupted: shots never start during a
+        /// reload, and the Fire trigger is set at most once per 0.35 s (0.035 s blend + 0.20 s clip
+        /// + 0.07 s exit + margin), so at 750 RPM it is never still set when a reload starts. In
+        /// sustained fire the kick replays about three times a second.
         /// </summary>
         private static readonly TpWeaponProfile MX16A4Profile = new TpWeaponProfile
         {
@@ -200,8 +319,152 @@ namespace Y4NGZUpgrades.Weapons
             PackDisplayName = "Y4NGZ MX16A4 Remote Third Person",
             ActiveBool = "Y4NGZ_MX16A4TP_Active",
             LoweredBool = "Y4NGZ_MX16A4TP_Lowered",
+            FireTrigger = "Y4NGZ_MX16A4TP_Fire",
+            FireTriggerMinInterval = 0.35f,
             ReloadTrigger = "Y4NGZ_MX16A4TP_Reload",
             ReloadEmptyTrigger = "Y4NGZ_MX16A4TP_ReloadEmpty",
+        };
+
+        /// <summary>
+        /// RPG-7 (#531). The Fire and ReloadEmpty triggers come from the V1 third-person bundle;
+        /// until it ships, the pack's controller (<c>RPG7_TP</c>, layer <c>RPG7ThirdPerson</c>)
+        /// carries only the Active and Lowered bools and lacks them, so it rejects them and
+        /// <see cref="BeginAction"/> logs each rejection once. A shot or reload still counts as
+        /// activity and raises the weapon out of the rest pose. There is one authored reload take
+        /// (<c>RPG7_TP_ReloadEmpty</c>), so ReloadTrigger names it too: an observer whose stale
+        /// Magazine makes <c>wasEmpty</c> false still plays it.
+        /// </summary>
+        private static readonly TpWeaponProfile Rpg7Profile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.Rpg7Id,
+            PackId = "y4ngz.upgrades.rpg7.thirdperson",
+            InteractionId = "y4ngz.rpg7.thirdperson",
+            ManifestFileName = "ba-rpg7-tp.manifest.json",
+            PackDisplayName = "Y4NGZ RPG-7 Remote Third Person",
+            ActiveBool = "Y4NGZ_RPG7TP_Active",
+            LoweredBool = "Y4NGZ_RPG7TP_Lowered",
+            FireTrigger = "Y4NGZ_RPG7TP_Fire",
+            ReloadTrigger = "Y4NGZ_RPG7TP_ReloadEmpty",
+            ReloadEmptyTrigger = "Y4NGZ_RPG7TP_ReloadEmpty",
+        };
+
+        /// <summary>
+        /// Chainsaw (#531), the second continuous-state profile after the
+        /// <see cref="FlamethrowerProfile"/>. Revving is a STATE, driven by
+        /// <see cref="TpWeaponProfile.ContinuousFiringBool"/> through
+        /// <see cref="OnNativeContinuousState"/>. The starter-cord pull is a discrete edge: each
+        /// pull fires <c>Y4NGZ_ChainsawTP_Pull</c> through <see cref="OnNativeReloadStarted"/>.
+        /// A pack without that trigger rejects it (the presenter checks the parameter exists
+        /// first); the rejection goes through the shared once-per-episode latch
+        /// (<see cref="TpWeaponProfile.ReloadRejectedLogged"/>). A pull sent to no session logs
+        /// once per game session at Debug (<see cref="LogReloadTriggerMiss"/>). No Fire trigger:
+        /// the saw never fires.
+        /// </summary>
+        private static readonly TpWeaponProfile ChainsawProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.ChainsawId,
+            PackId = "y4ngz.upgrades.chainsaw.tp",
+            InteractionId = "y4ngz.chainsaw.thirdperson",
+            ManifestFileName = "ba-chainsaw-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Chainsaw Remote Third Person",
+            ActiveBool = "Y4NGZ_ChainsawTP_Active",
+            LoweredBool = "Y4NGZ_ChainsawTP_Lowered",
+            ContinuousFiringBool = "Y4NGZ_ChainsawTP_Revving",
+            FireTrigger = string.Empty,
+            ReloadTrigger = "Y4NGZ_ChainsawTP_Pull",
+            ReloadEmptyTrigger = string.Empty,
+        };
+
+        /// <summary>
+        /// Fire Axe (#675), the first melee swing profile. A swing is a discrete edge: the one-shot
+        /// <c>Y4NGZ_FireAxeTP_Swing</c> (AnyState to Swing to Hold, "A" or "B" appended on an
+        /// alternating weapon) fires through <see cref="PlayMeleeSwing"/>, unthrottled, because the
+        /// server's cadence already spaces swings. No reload and no continuous state.
+        /// </summary>
+        private static readonly TpWeaponProfile FireAxeProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.FireAxeId,
+            PackId = "y4ngz.upgrades.fireaxe.tp",
+            InteractionId = "y4ngz.fireaxe.thirdperson",
+            ManifestFileName = "ba-fireaxe-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Fire Axe Remote Third Person",
+            ActiveBool = "Y4NGZ_FireAxeTP_Active",
+            LoweredBool = "Y4NGZ_FireAxeTP_Lowered",
+            FireTrigger = "Y4NGZ_FireAxeTP_Swing",
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = string.Empty,
+        };
+
+        /// <summary>
+        /// Crowbar (#675), the second melee swing profile, on the Fire Axe's terms: the one-shot
+        /// <c>Y4NGZ_CrowbarTP_Swing</c> (AnyState to Swing, which may re-enter itself, to Hold)
+        /// fires through <see cref="PlayMeleeSwing"/>, unthrottled. The pack has no Rest or Lowered
+        /// state (M2 report A1), so <see cref="TpWeaponProfile.LoweredBool"/> stays empty and the
+        /// rest pose never lowers it. No reload and no continuous state.
+        /// </summary>
+        private static readonly TpWeaponProfile CrowbarProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.CrowbarId,
+            PackId = "y4ngz.upgrades.crowbar.tp",
+            InteractionId = "y4ngz.crowbar.thirdperson",
+            ManifestFileName = "ba-crowbar-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Crowbar Remote Third Person",
+            ActiveBool = "Y4NGZ_CrowbarTP_Active",
+            FireTrigger = "Y4NGZ_CrowbarTP_Swing",
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = string.Empty,
+        };
+
+        /// <summary>
+        /// Machete (#675), the third melee swing profile and the first alternating one, on the Fire
+        /// Axe's terms: the one-shot <c>Y4NGZ_MacheteTP_SwingA</c> / <c>Y4NGZ_MacheteTP_SwingB</c>
+        /// (AnyState to Swing, which may re-enter itself, to Hold) fires through
+        /// <see cref="PlayMeleeSwing"/>, unthrottled. <c>MeleeSwingRules.ResolveTrigger</c> appends
+        /// the A/B to <c>MeleeSwingProfile.TpSwingTrigger</c>, so <see cref="TpWeaponProfile.FireTrigger"/>
+        /// stays empty: the controller has no bare-stem <c>Y4NGZ_MacheteTP_Swing</c> parameter, and
+        /// a melee swing never reaches <c>OnNativeWeaponFired</c> or <c>BeginAction</c>'s fire
+        /// path, the only readers of that field (both skip an empty value). The pack has no Rest or
+        /// Lowered state, so <see cref="TpWeaponProfile.LoweredBool"/> stays empty and the rest
+        /// pose never lowers it. No reload and no continuous state.
+        /// </summary>
+        private static readonly TpWeaponProfile MacheteProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.MacheteId,
+            PackId = "y4ngz.upgrades.machete.tp",
+            InteractionId = "y4ngz.machete.thirdperson",
+            ManifestFileName = "ba-machete-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Machete Remote Third Person",
+            ActiveBool = "Y4NGZ_MacheteTP_Active",
+            FireTrigger = string.Empty,
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = string.Empty,
+        };
+
+        /// <summary>
+        /// Extinguisher (#675), the first <see cref="WeaponFireMode.ExtinguisherStream"/> weapon, on
+        /// the <see cref="FlamethrowerProfile"/>'s continuous shape: spraying is a replicated STATE,
+        /// driven by <see cref="TpWeaponProfile.ContinuousFiringBool"/> through
+        /// <see cref="OnNativeContinuousState"/>, and the controller's Spray state loops until the
+        /// bool clears. The weapon never fires and never reloads, so every trigger stays empty
+        /// (the presenter skips an empty value). The pack carries Active and Lowered, so the rest
+        /// pose lowers it.
+        /// </summary>
+        private static readonly TpWeaponProfile ExtinguisherProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.ExtinguisherId,
+            PackId = "y4ngz.upgrades.extinguisher.tp",
+            InteractionId = "y4ngz.extinguisher.thirdperson",
+            ManifestFileName = "ba-extinguisher-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Extinguisher Remote Third Person",
+            ActiveBool = "Y4NGZ_ExtinguisherTP_Active",
+            LoweredBool = "Y4NGZ_ExtinguisherTP_Lowered",
+            FireTrigger = string.Empty,
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = "Y4NGZ_ExtinguisherTP_Spraying",
         };
 
         private static readonly TpWeaponProfile[] Profiles =
@@ -212,7 +475,107 @@ namespace Y4NGZUpgrades.Weapons
             Kar98KProfile,
             X18Profile,
             MX16A4Profile,
+            Rpg7Profile,
+            ChainsawProfile,
+            FireAxeProfile,
+            CrowbarProfile,
+            MacheteProfile,
+            ExtinguisherProfile,
         };
+
+        /// <summary>
+        /// The hand grenade's third-person pack (#675 W8-T), Empty -> Hold -> Throw. Throwables are
+        /// not held items: they leave the reserve on the throw key while anything is held, so this
+        /// profile is never resolved from the held object (<see cref="ProfileFor"/> does not search
+        /// <see cref="ThrowableProfiles"/>). <see cref="ThrowableThirdPersonPresentation"/> drives it:
+        /// Active for the hold, <see cref="TpWeaponProfile.FireTrigger"/> = the Throw at the release.
+        /// </summary>
+        private static readonly TpWeaponProfile GrenadeThrowProfile = new TpWeaponProfile
+        {
+            ConfigId = AmmoPickupCatalog.GrenadeId,
+            PackId = "y4ngz.upgrades.grenade.tp",
+            InteractionId = "y4ngz.grenade.thirdperson",
+            ManifestFileName = "ba-grenade-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Grenade Remote Third Person",
+            ActiveBool = "Y4NGZ_GrenadeTP_Active",
+            FireTrigger = "Y4NGZ_GrenadeTP_Throw",
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = string.Empty,
+        };
+
+        /// <summary>The molotov's third-person pack (#675 W8-T), as <see cref="GrenadeThrowProfile"/>.</summary>
+        private static readonly TpWeaponProfile MolotovThrowProfile = new TpWeaponProfile
+        {
+            ConfigId = AmmoPickupCatalog.MolotovId,
+            PackId = "y4ngz.upgrades.molotov.tp",
+            InteractionId = "y4ngz.molotov.thirdperson",
+            ManifestFileName = "ba-molotov-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Molotov Remote Third Person",
+            ActiveBool = "Y4NGZ_MolotovTP_Active",
+            FireTrigger = "Y4NGZ_MolotovTP_Throw",
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = string.Empty,
+        };
+
+        /// <summary>The throwables' packs: preloaded and logged with <see cref="Profiles"/>, started only
+        /// through <see cref="TryStartThrowable"/>.</summary>
+        private static readonly TpWeaponProfile[] ThrowableProfiles =
+        {
+            GrenadeThrowProfile,
+            MolotovThrowProfile,
+        };
+
+        /// <summary>Profiles registered by external weapons (<see cref="ExternalWeapons"/>), searched after
+        /// the built-in ones. Registered once at plugin start, read on the main thread only.</summary>
+        private static readonly List<TpWeaponProfile> ExternalProfiles = new List<TpWeaponProfile>();
+
+        /// <summary>Registers an external weapon's third-person profile, replacing any earlier entry
+        /// with the same <see cref="TpWeaponProfile.ConfigId"/>.</summary>
+        internal static void AddExternalProfile(TpWeaponProfile profile)
+        {
+            if (profile == null || string.IsNullOrEmpty(profile.ConfigId))
+                return;
+
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+            {
+                if (string.Equals(ExternalProfiles[i].ConfigId, profile.ConfigId, StringComparison.Ordinal))
+                {
+                    ExternalProfiles[i] = profile;
+                    return;
+                }
+            }
+
+            ExternalProfiles.Add(profile);
+        }
+
+        private static bool IsExternalProfile(TpWeaponProfile profile)
+        {
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+            {
+                if (ExternalProfiles[i] == profile)
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool IsExternalConfigId(string configId)
+        {
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+            {
+                if (string.Equals(ExternalProfiles[i].ConfigId, configId, StringComparison.Ordinal))
+                    return true;
+            }
+
+            return false;
+        }
+
+        private static bool TracksLocalSelfViewClock(TpWeaponProfile profile)
+        {
+            return profile != null && profile.TracksLocalSelfViewClock;
+        }
 
         // PlayerControllerB is the identity, not playerClientId. Unassigned player slots can
         // temporarily share a default client id and must never stop another slot's session.
@@ -223,10 +586,21 @@ namespace Y4NGZUpgrades.Weapons
         private static readonly Dictionary<PlayerControllerB, ReplicatedContinuousState>
             ContinuousStates =
                 new Dictionary<PlayerControllerB, ReplicatedContinuousState>();
+        /// <summary>Each presented player's chainsaw pose (#765 W9-B/E). Removed when the player is
+        /// no longer eligible or holds another weapon, at a stow and at stop-all; kept through a
+        /// foreign-owner yield, as <see cref="ContinuousStates"/> is.</summary>
+        private static readonly Dictionary<PlayerControllerB, ChainsawPoseState> ChainsawPoses =
+            new Dictionary<PlayerControllerB, ChainsawPoseState>();
+        /// <summary>Foreign-owner yields (#660). An entry is allocated on the yield edge only and
+        /// removed on the re-acquire, when the player stops being eligible, and at stop-all.</summary>
+        private static readonly Dictionary<PlayerControllerB, ForeignYield> ForeignYields =
+            new Dictionary<PlayerControllerB, ForeignYield>();
         private static bool LocalThirdPersonModeKnown;
         private static bool LocalThirdPersonModeActive;
-        private static bool DebugToolsProbed;
-        private static FieldInfo DebugToolsThirdPersonField;
+        // A chainsaw pull (#531) sent to no third-person session logs one Debug line per game
+        // session instead of one message per pull (a saw pulls several times per start).
+        private static bool ChainsawPullMissLogged;
+        private static readonly LocalSelfViewClock SelfViewClock = new LocalSelfViewClock();
 
         [HarmonyPatch(typeof(StartOfRound), nameof(StartOfRound.Awake))]
         [HarmonyPostfix]
@@ -301,7 +675,7 @@ namespace Y4NGZUpgrades.Weapons
                 PlayerControllerB player = __instance != null ? __instance.playerHeldBy : null;
                 TpWeaponProfile profile = ProfileFor(weapon);
                 if (profile == null ||
-                    profile == FlamethrowerProfile ||
+                    HasContinuousState(profile) ||
                     !ShouldPresentPlayer(player, profile))
                 {
                     return;
@@ -329,19 +703,76 @@ namespace Y4NGZUpgrades.Weapons
             try
             {
                 TpWeaponProfile profile = ProfileFor(weapon);
+                // The local owner's shot never reaches a third-person session, so an external
+                // weapon's self view (#543 P12) records it here: the same activity and Fire edge a
+                // remote observer's session counts for this weapon.
+                if (TracksLocalSelfViewClock(profile) && IsLocalPlayer(player) &&
+                    !ShouldPresentPlayer(player, profile))
+                {
+                    MarkLocalSelfViewShot(weapon);
+                }
                 if (!IsNativeThirdPersonProfile(profile) ||
                     !ShouldPresentPlayer(player, profile))
                     return;
 
-                // A profile with no fire trigger (MX16A4) still gets here: its shot is activity and
-                // must raise the rifle out of the rest pose. BeginAction skips the unnamed trigger.
+                // Every shot is activity and raises the weapon out of the rest pose. The Fire
+                // trigger is throttled per session for a profile whose fire rate outruns its Fire
+                // clip, so a trigger is never left latched to cut a reload that starts mid-burst;
+                // a kick that raises the weapon from Rest also waits out the Hold->Rest blend.
                 if (TryGetActiveSession(player, weapon, out RemoteSession session))
-                    BeginAction(session, profile.FireTrigger);
+                {
+                    float now = UnityEngine.Time.time;
+                    if (profile.FireTriggerMinInterval > 0f && now < session.NextFireTriggerAt)
+                    {
+                        MarkActivity(session);
+                    }
+                    else
+                    {
+                        bool raisingFromRest = session.RestPose.Lowered;
+                        BeginAction(session, profile.FireTrigger);
+                        if (profile.FireTriggerMinInterval > 0f)
+                        {
+                            session.NextFireTriggerAt = now + profile.FireTriggerMinInterval +
+                                (raisingFromRest ? HoldToRestBlendSeconds : 0f);
+                        }
+                    }
+                }
             }
             catch (Exception exception)
             {
                 Plugin.Log?.LogWarning(
                     "[Y4NGZWeapons.TP] native fire gesture failed safely: " +
+                    exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// Melee swing edge (#675), from <c>MeleeSwingDriver</c>: the local holder's own swing (shown
+        /// only in the debug third-person view) and every swing the server accepts or relays for a
+        /// remote holder. The same gates as <see cref="OnNativeWeaponFired"/>, then the driver's
+        /// resolved <paramref name="trigger"/> without the
+        /// <see cref="TpWeaponProfile.FireTriggerMinInterval"/> throttle: the server's cadence
+        /// already spaces swings, and a dropped swing trigger would leave a hit with no swing.
+        /// </summary>
+        internal static void PlayMeleeSwing(
+            Y4NGZWeaponBase weapon,
+            PlayerControllerB holder,
+            string trigger)
+        {
+            try
+            {
+                TpWeaponProfile profile = ProfileFor(weapon);
+                if (!IsNativeThirdPersonProfile(profile) ||
+                    !ShouldPresentPlayer(holder, profile))
+                    return;
+
+                if (TryGetActiveSession(holder, weapon, out RemoteSession session))
+                    BeginAction(session, trigger);
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.TP] native melee swing gesture failed safely: " +
                     exception.Message);
             }
         }
@@ -389,21 +820,32 @@ namespace Y4NGZUpgrades.Weapons
                 // One line per presented reload, because the 2026-09-28 revolver verdict ("the
                 // third-person reload did not play") could not tell from the log whether the
                 // trigger was never sent, sent to no session, or accepted and the clip was the
-                // problem. Reloads are rare enough that this never becomes noise.
+                // problem. Reloads are rare enough that this never becomes noise. A rejection is the
+                // exception: a pack built before its reload trigger (the RPG-7's until its V1 bundle
+                // ships) rejects every reload, so a rejection is logged once and then not again
+                // until the profile's controller accepts a reload trigger. A chainsaw pull sent to
+                // no session logs once per game session (LogReloadTriggerMiss).
+                bool hasTrigger = !string.IsNullOrWhiteSpace(trigger);
                 if (!TryGetActiveSession(player, weapon, out RemoteSession session))
                 {
-                    Plugin.Log?.LogMessage(
-                        $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' not sent " +
-                        $"for player {player.playerClientId}: no active third-person session.");
+                    if (hasTrigger)
+                        LogReloadTriggerMiss(profile,
+                            $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' not sent " +
+                            $"for player {player.playerClientId}: no active third-person session.");
                     return 1f;
                 }
 
                 session.Reloading = true;
                 bool accepted = BeginAction(session, trigger);
-                Plugin.Log?.LogMessage(
-                    $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' " +
-                    $"{(accepted ? "accepted" : "rejected")} by the third-person controller for " +
-                    $"player {player.playerClientId} ({(IsLocalPlayer(player) ? "local" : "remote")}).");
+                if (hasTrigger && (accepted || !profile.ReloadRejectedLogged))
+                {
+                    profile.ReloadRejectedLogged = !accepted;
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZWeapons.TP] {profile.ConfigId} reload trigger '{trigger}' " +
+                        $"{(accepted ? "accepted" : "rejected")} by the third-person controller for " +
+                        $"player {player.playerClientId} ({(IsLocalPlayer(player) ? "local" : "remote")})" +
+                        (accepted ? "." : "; further rejections are not logged until one is accepted."));
+                }
                 if (playbackSpeed != 1f && InteractionPlaybackSpeed.TrySet(session.Handle, playbackSpeed))
                     return playbackSpeed;
             }
@@ -415,6 +857,24 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             return 1f;
+        }
+
+        /// <summary>A reload trigger that was not sent (no active session). Every profile logs it
+        /// as a message, except the chainsaw's pull (#531): a saw pulls several times per start,
+        /// so it logs once per game session at Debug. Rejections use the shared
+        /// <see cref="TpWeaponProfile.ReloadRejectedLogged"/> latch for every profile.</summary>
+        private static void LogReloadTriggerMiss(TpWeaponProfile profile, string message)
+        {
+            if (profile != ChainsawProfile)
+            {
+                Plugin.Log?.LogMessage(message);
+                return;
+            }
+
+            if (ChainsawPullMissLogged)
+                return;
+            ChainsawPullMissLogged = true;
+            Plugin.Log?.LogDebug(message + " Further chainsaw pull misses are not logged.");
         }
 
         /// <summary>Return a native weapon's body animation to its authored pace when its reload
@@ -446,6 +906,170 @@ namespace Y4NGZUpgrades.Weapons
                     "[Y4NGZWeapons.TP] native reload speed restore failed safely: " +
                     exception.Message);
             }
+        }
+
+        /// <summary>
+        /// Native continuous-state edge (#531): the chainsaw's revving, on every peer, from its
+        /// driver's replicated state. The flamethrower's postfix below is the model — the state is
+        /// recorded per player so a session that starts later (an equip, a late join, a camera
+        /// switch) replays it, and applied to the live session at once so the Revving bool follows
+        /// and <see cref="UpdateRestPose"/> never lowers a saw that is running. The chainsaw's pull
+        /// is a discrete edge through <see cref="OnNativeReloadStarted"/>, not part of this state,
+        /// so the recorded state is never reloading and the session's own reload flag is passed
+        /// through unchanged rather than cleared.
+        /// </summary>
+        internal static void OnNativeContinuousState(
+            Y4NGZWeaponBase weapon,
+            PlayerControllerB player,
+            bool firing)
+        {
+            try
+            {
+                if (weapon == null || player == null)
+                    return;
+
+                TpWeaponProfile profile = ProfileFor(weapon);
+                if (!HasContinuousState(profile) ||
+                    !IsNativeThirdPersonProfile(profile) ||
+                    !ShouldPresentPlayer(player, profile))
+                    return;
+
+                ContinuousStates[player] = new ReplicatedContinuousState
+                {
+                    Weapon = weapon,
+                    Firing = firing,
+                    Reloading = false,
+                };
+
+                if (TryGetActiveSession(player, weapon, out RemoteSession session))
+                    ApplyContinuousState(session, firing, session.Reloading);
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.TP] native continuous gesture failed safely: " +
+                    exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// The chainsaw holder's wall lift (#765 W9-B), on every peer, from the saw's presentation
+        /// on change and as a refresh: <paramref name="fraction"/> of
+        /// <see cref="ChainsawRules.WallLiftMaxDegrees"/>, the holder's own first-person lift as
+        /// replicated. Recorded per player so a session that starts later replays it; the live
+        /// session eases toward it (<see cref="TickChainsawPose"/>). A 0 for a saw this player's
+        /// record does not belong to changes nothing, so a pocketed saw's reset never clears the
+        /// lift of the saw now in hand. Same gates as <see cref="OnNativeContinuousState"/>; a new
+        /// record starts only for a player the tick would keep it for
+        /// (<see cref="IsChainsawPoseHolder"/>), so a refresh for anyone else allocates nothing.
+        /// </summary>
+        internal static void OnNativeChainsawLift(
+            Y4NGZWeaponBase weapon,
+            PlayerControllerB player,
+            float fraction)
+        {
+            try
+            {
+                if (weapon == null || player == null ||
+                    ProfileFor(weapon) != ChainsawProfile ||
+                    !ShouldPresentPlayer(player, ChainsawProfile))
+                    return;
+
+                float target = fraction > 0f ? Mathf.Min(fraction, 1f) : 0f;
+                if (!ChainsawPoses.TryGetValue(player, out ChainsawPoseState pose) || pose.Weapon != weapon)
+                {
+                    if (target <= 0f || !IsChainsawPoseHolder(player, weapon))
+                        return;
+                    pose = ChainsawPoseFor(player, weapon);
+                }
+
+                pose.LiftTarget = target;
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.TP] native chainsaw lift failed safely: " +
+                    exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// One creature, player or damageable contact of the chainsaw holder (#765 W9-E), on every
+        /// peer, from the host's contact event: <paramref name="kindScale"/> is the contact kind's
+        /// pose scale (<see cref="ChainsawContactRules.ContactPoseKindScale"/>), merged into a held
+        /// pose's (<see cref="ChainsawContactRules.ContactPoseMergeScale"/>), and
+        /// <paramref name="cutIntervalSeconds"/> the server's interval that sizes the hold
+        /// (<see cref="ChainsawContactRules.IsContactPoseHeld"/>). Recorded per player like the
+        /// lift; same gates as <see cref="OnNativeContinuousState"/>.
+        /// </summary>
+        internal static void OnNativeChainsawContact(
+            Y4NGZWeaponBase weapon,
+            PlayerControllerB player,
+            float kindScale,
+            float cutIntervalSeconds)
+        {
+            try
+            {
+                if (weapon == null || player == null || !(kindScale > 0f) ||
+                    ProfileFor(weapon) != ChainsawProfile ||
+                    !ShouldPresentPlayer(player, ChainsawProfile))
+                    return;
+
+                ChainsawPoseState pose = ChainsawPoseFor(player, weapon);
+                float now = UnityEngine.Time.time;
+                bool held = ChainsawContactRules.IsContactPoseHeld(now, pose.ContactAt, pose.ContactInterval);
+                pose.ContactScale = ChainsawContactRules.ContactPoseMergeScale(pose.ContactScale, held, kindScale);
+                pose.ContactAt = now;
+                pose.ContactInterval = cutIntervalSeconds;
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZWeapons.TP] native chainsaw contact failed safely: " +
+                    exception.Message);
+            }
+        }
+
+        /// <summary>
+        /// The chainsaw holder's contact ends without a last event (#765 W9-E): a round cancel, a
+        /// lost holder or a destroyed driver, on every peer, from the saw's presentation. The hold
+        /// ends now (<see cref="ChainsawPoseState.ContactAt"/> -1), so the envelope eases out as it
+        /// does after a last contact instead of staying pitched for the rest of the hold; the lift
+        /// is left alone. Only this player's record for this saw changes, and none is created.
+        /// </summary>
+        internal static void ReleaseChainsawContact(Component weapon, PlayerControllerB player)
+        {
+            if (weapon == null || player == null)
+                return;
+
+            if (ChainsawPoses.TryGetValue(player, out ChainsawPoseState pose) && pose.Weapon == weapon)
+                pose.ContactAt = -1f;
+        }
+
+        /// <summary>Whether <paramref name="player"/> holds <paramref name="weapon"/> the way
+        /// <see cref="TickThirdPersonPlayer"/> keeps a chainsaw pose record for it (#765 W9-B):
+        /// controlled, alive and with the saw as the held item, for a caller that already passed
+        /// <see cref="ShouldPresentPlayer"/>. A record started for anyone else is dropped on that
+        /// player's next tick.</summary>
+        private static bool IsChainsawPoseHolder(PlayerControllerB player, Y4NGZWeaponBase weapon) =>
+            player.isPlayerControlled && !player.isPlayerDead && player.currentlyHeldObjectServer == weapon;
+
+        /// <summary>This player's chainsaw pose record, created on first use and started over
+        /// for a different saw (#765 W9-B/E).</summary>
+        private static ChainsawPoseState ChainsawPoseFor(PlayerControllerB player, Component weapon)
+        {
+            if (!ChainsawPoses.TryGetValue(player, out ChainsawPoseState pose))
+            {
+                pose = new ChainsawPoseState();
+                ChainsawPoses[player] = pose;
+                pose.Reset(weapon);
+            }
+            else if (pose.Weapon != weapon)
+            {
+                pose.Reset(weapon);
+            }
+
+            return pose;
         }
 
         [HarmonyPatch(typeof(FlamethrowerStreamDriver), "ApplyReplicatedState")]
@@ -486,16 +1110,12 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
-        private static void EndOfGame_Postfix()
+        internal static void OnEndOfGame()
         {
             StopAll(InteractionAnimationStopReason.Requested);
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
-        private static void Disconnect_Postfix()
+        internal static void OnDisconnected()
         {
             StopAll(InteractionAnimationStopReason.Interrupted);
         }
@@ -512,30 +1132,44 @@ namespace Y4NGZUpgrades.Weapons
             // verdict round to tell apart. One line at Message level (the profile's disk log stops
             // at Message, so LogInfo would not survive) makes the question answerable from the log
             // Lawson already sends.
+            string[] knownIds = new string[Profiles.Length + ThrowableProfiles.Length + ExternalProfiles.Count];
+            for (int i = 0; i < Profiles.Length; i++)
+                knownIds[i] = Profiles[i].ConfigId;
+            for (int i = 0; i < ThrowableProfiles.Length; i++)
+                knownIds[Profiles.Length + i] = ThrowableProfiles[i].ConfigId;
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+                knownIds[Profiles.Length + ThrowableProfiles.Length + i] = ExternalProfiles[i].ConfigId;
             Plugin.Log?.LogMessage(
-                "[Y4NGZWeapons.TP] build knows " + Profiles.Length + " third-person profiles: " +
-                string.Join(", ", Array.ConvertAll(Profiles, p => p.ConfigId)) + ".");
+                "[Y4NGZWeapons.TP] build knows " + knownIds.Length + " third-person profiles: " +
+                string.Join(", ", knownIds) + ".");
 
             foreach (TpWeaponProfile profile in Profiles)
+                PreloadProfile(profile);
+            foreach (TpWeaponProfile profile in ThrowableProfiles)
+                PreloadProfile(profile);
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+                PreloadProfile(ExternalProfiles[i]);
+        }
+
+        private static void PreloadProfile(TpWeaponProfile profile)
+        {
+            if (!EnsurePackRegistered(profile))
+                return;
+
+            if (LCInteractionAnimationAPI.TryPreloadInteractionAssets(
+                    profile.PackId,
+                    profile.InteractionId,
+                    out string reason))
             {
-                if (!EnsurePackRegistered(profile))
-                    continue;
+                profile.PreloadFailureLogged = false;
+                return;
+            }
 
-                if (LCInteractionAnimationAPI.TryPreloadInteractionAssets(
-                        profile.PackId,
-                        profile.InteractionId,
-                        out string reason))
-                {
-                    profile.PreloadFailureLogged = false;
-                    continue;
-                }
-
-                if (!profile.PreloadFailureLogged)
-                {
-                    profile.PreloadFailureLogged = true;
-                    Plugin.Log?.LogWarning(
-                        $"[Y4NGZWeapons.TP] {profile.ConfigId} preload rejected: {reason}");
-                }
+            if (!profile.PreloadFailureLogged)
+            {
+                profile.PreloadFailureLogged = true;
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeapons.TP] {profile.ConfigId} preload rejected: {reason}");
             }
         }
 
@@ -545,6 +1179,13 @@ namespace Y4NGZUpgrades.Weapons
                 player,
                 out Component heldWeapon,
                 out TpWeaponProfile heldProfile);
+            // Before the local player's early return below: an external weapon's self view (#543
+            // P12) needs the equip edge a remote observer's session start would count.
+            if (IsLocalPlayer(player))
+            {
+                TrackLocalSelfViewEquip(
+                    TracksLocalSelfViewClock(heldProfile) ? heldWeapon as GrabbableObject : null);
+            }
             ReportLocalThirdPersonMode(player, heldProfile);
             bool eligible =
                 player.isPlayerControlled &&
@@ -552,39 +1193,78 @@ namespace Y4NGZUpgrades.Weapons
                 heldWeapon != null &&
                 heldProfile != null &&
                 ShouldPresentPlayer(player, heldProfile);
-            if (eligible && heldProfile != FlamethrowerProfile)
+            if (eligible && !HasContinuousState(heldProfile))
                 ContinuousStates.Remove(player);
+            // A chainsaw pose lives only while its player is presented holding that saw (#765 W9-B/E).
+            if (ChainsawPoses.Count > 0 &&
+                ChainsawPoses.TryGetValue(player, out ChainsawPoseState chainsawPose) &&
+                (!eligible || chainsawPose.Weapon != heldWeapon))
+                ChainsawPoses.Remove(player);
 
             if (Sessions.TryGetValue(player, out RemoteSession session))
             {
                 bool stillActive =
                     session.Handle.IsValid &&
                     LCInteractionAnimationAPI.IsInteractionActive(session.Handle);
+                bool isSuspended =
+                    session.Handle.IsValid &&
+                    LCInteractionAnimationAPI.TryGetInteractionInfo(session.Handle, out InteractionAnimationSessionInfo tpInfo) &&
+                    tpInfo.IsSuspended;
                 bool stillMatches =
                     eligible &&
                     session.Player == player &&
                     session.Weapon == heldWeapon &&
                     session.Profile == heldProfile;
 
-                if (stillActive && stillMatches)
+                if (stillMatches && isSuspended)
                 {
-                    UpdateRestPose(session);
                     return;
                 }
 
-                if (stillActive)
+                // A foreign owner took the body (#660): stop now, exactly as the stow does, and
+                // re-acquire after it leaves. An Interactions auto-stop (special interact, ladder)
+                // that beat this tick lands here as the inactive case.
+                if (stillMatches && ForeignBodyOwnership.TryGetOwner(player, out string ownerReason))
                 {
-                    if (!string.IsNullOrWhiteSpace(session.Profile.ContinuousFiringBool))
+                    StopForForeignOwner(player, ownerReason);
+                    ForeignBodyOwnership.LogYield(
+                        ForeignBodyOwnership.KindThirdPerson,
+                        ownerReason,
+                        stillActive ? "tick" : "interactions-autostop",
+                        player);
+                    return;
+                }
+
+                if (stillActive && stillMatches)
+                {
+                    UpdateRestPose(session);
+                    TickChainsawPose(session);
+                    return;
+                }
+
+                if (stillActive || isSuspended)
+                {
+                    if (stillActive)
                     {
+                        if (!string.IsNullOrWhiteSpace(session.Profile.ContinuousFiringBool))
+                        {
+                            LCInteractionAnimationAPI.TrySetInteractionBool(
+                                session.Handle,
+                                session.Profile.ContinuousFiringBool,
+                                false);
+                        }
+                        if (!string.IsNullOrWhiteSpace(session.Profile.LoweredBool))
+                        {
+                            LCInteractionAnimationAPI.TrySetInteractionBool(
+                                session.Handle,
+                                session.Profile.LoweredBool,
+                                false);
+                        }
                         LCInteractionAnimationAPI.TrySetInteractionBool(
                             session.Handle,
-                            session.Profile.ContinuousFiringBool,
+                            session.Profile.ActiveBool,
                             false);
                     }
-                    LCInteractionAnimationAPI.TrySetInteractionBool(
-                        session.Handle,
-                        session.Profile.ActiveBool,
-                        false);
                     LCInteractionAnimationAPI.TryStopInteraction(
                         session.Handle,
                         InteractionAnimationStopReason.Interrupted);
@@ -598,8 +1278,21 @@ namespace Y4NGZUpgrades.Weapons
             {
                 NextStartAttempt.Remove(player);
                 ContinuousStates.Remove(player);
+                // A yield's settle (#660) outlives a hold with no weapon in it, so a weapon brought
+                // back inside the owner's exit still waits for it. Dropped once settled, or for a
+                // player who died or stopped being controlled.
+                if (ForeignYields.ContainsKey(player) &&
+                    (player.isPlayerDead ||
+                     !player.isPlayerControlled ||
+                     ForeignOwnerAllowsStart(player)))
+                {
+                    ForeignYields.Remove(player);
+                }
                 return;
             }
+
+            if (!ForeignOwnerAllowsStart(player))
+                return;
 
             if (LCInteractionAnimationAPI.TryGetActiveInteraction(
                     player,
@@ -617,11 +1310,23 @@ namespace Y4NGZUpgrades.Weapons
             if (!EnsurePackRegistered(heldProfile))
                 return;
 
+            if (ForeignBodyOwnership.ExternalBodyClaimProbe == null)
+            {
+                ForeignBodyOwnership.ExternalBodyClaimProbe = static p =>
+                    LCInteractionAnimationAPI.IsPlayerBodyClaimed(p, out string owner)
+                        ? "interactions-claim:" + owner
+                        : null;
+            }
+
             var request = new InteractionAnimationRequest
             {
                 Player = player,
                 PackId = heldProfile.PackId,
                 InteractionId = heldProfile.InteractionId,
+                ConflictPolicy = InteractionAnimationConflictPolicy.PreemptByPriority,
+                Priority = InteractionAnimationPriority.HeldItem,
+                SuspendWhenPreempted = true,
+                ResumeSettleSeconds = 0.35f,
             };
             if (!LCInteractionAnimationAPI.TryStartInteraction(
                     request,
@@ -638,8 +1343,17 @@ namespace Y4NGZUpgrades.Weapons
                 handle,
                 heldProfile.ActiveBool,
                 true);
-            // An equip is activity: a fresh session starts raised (the controller's Lowered default
-            // is false) and idles from here.
+            if (!string.IsNullOrWhiteSpace(heldProfile.LoweredBool))
+            {
+                LCInteractionAnimationAPI.TrySetInteractionBool(
+                    handle,
+                    heldProfile.LoweredBool,
+                    false);
+            }
+            // An equip is activity: a fresh session starts raised and idles from here. Lowered is
+            // written false explicitly rather than trusting the controller's default, so a re-equip
+            // can never start lowered and the visual carrier never calibrates against the rest pose.
+            // A pack without the bool rejects the set silently.
             session = new RemoteSession
             {
                 Player = player,
@@ -695,12 +1409,28 @@ namespace Y4NGZUpgrades.Weapons
             // `WeaponLandmarks.Flamethrower` now declares palm-seat grips (the support seat
             // re-seated along the seat line so the accepted world size is reachable), hand.R as the
             // carrier, the 0.12 m long-gun separation UNCHANGED, and the authored world scale.
+            //
+            // The RPG-7 joins from its first build (#531) so its pack is never accepted against the
+            // ordinary held-item hierarchy; WeaponLandmarks.Rpg7 carries the grips, muzzle and
+            // bounds R1 measured on BA_RPG7_World. The Chainsaw joins on the same terms (#531);
+            // WeaponLandmarks.Chainsaw carries the palm seats C1 measured on BA_Chainsaw_World. An
+            // externally registered weapon joins from its first build (#543); the landmark row it
+            // registers carries its palm seats and true-size scale. The Fire Axe was missing (its
+            // remote model was never hand-seated) and the Crowbar rides hand.R through the one-hand
+            // seat (`OneHandedCarry`); the Machete rides hand.R the same way.
             if (heldProfile == Kar98KProfile ||
                 heldProfile == MX16A4Profile ||
                 heldProfile == X18Profile ||
+                heldProfile == Rpg7Profile ||
+                heldProfile == ChainsawProfile ||
                 heldProfile == HeavyShotgunProfile ||
                 heldProfile == RevolverProfile ||
-                heldProfile == FlamethrowerProfile)
+                heldProfile == FlamethrowerProfile ||
+                heldProfile == FireAxeProfile ||
+                heldProfile == CrowbarProfile ||
+                heldProfile == MacheteProfile ||
+                heldProfile == ExtinguisherProfile ||
+                IsExternalProfile(heldProfile))
             {
                 session.VisualCarrier = WeaponThirdPersonVisualCarrier.Attach(
                     player.currentlyHeldObjectServer,
@@ -709,8 +1439,16 @@ namespace Y4NGZUpgrades.Weapons
             }
             Sessions[player] = session;
             NextStartAttempt.Remove(player);
+            if (ForeignYields.TryGetValue(player, out ForeignYield foreignYield))
+            {
+                ForeignYields.Remove(player);
+                ForeignBodyOwnership.LogReacquire(
+                    ForeignBodyOwnership.KindThirdPerson,
+                    foreignYield.Reason,
+                    player);
+            }
 
-            if (heldProfile == FlamethrowerProfile &&
+            if (HasContinuousState(heldProfile) &&
                 ContinuousStates.TryGetValue(
                     player,
                     out ReplicatedContinuousState replicated) &&
@@ -718,6 +1456,86 @@ namespace Y4NGZUpgrades.Weapons
             {
                 ApplyContinuousState(session, replicated.Firing, replicated.Reloading);
             }
+
+            // A chainsaw pose recorded before this session (#765 W9-B/E): a late join, an equip,
+            // a re-acquire after a foreign owner. Its parameters and the carrier's pitch at once.
+            TickChainsawPose(session);
+        }
+
+        /// <summary>
+        /// Starts a throwable's pack (<see cref="ThrowableProfiles"/>) on the player's world body in
+        /// its Hold (#675 W8-T). The caller stowed the held item first, which freed the body lease.
+        /// False with the reason when no profile matches, the manifest is not shipped, registration
+        /// fails or the body is busy; the caller then plays vanilla PullGrenadePin.
+        /// </summary>
+        internal static bool TryStartThrowable(
+            PlayerControllerB player,
+            string throwableId,
+            out InteractionAnimationHandle handle,
+            out string reason)
+        {
+            handle = InteractionAnimationHandle.Empty;
+            TpWeaponProfile profile = ThrowableProfileFor(throwableId);
+            if (profile == null || player == null)
+            {
+                reason = profile == null ? "no third-person profile for '" + throwableId + "'" : "no player";
+                return false;
+            }
+            if (!EnsurePackRegistered(profile))
+            {
+                reason = profile.ManifestFileName + " is not registered";
+                return false;
+            }
+
+            var request = new InteractionAnimationRequest
+            {
+                Player = player,
+                PackId = profile.PackId,
+                InteractionId = profile.InteractionId,
+                ConflictPolicy = InteractionAnimationConflictPolicy.PreemptByPriority,
+                Priority = InteractionAnimationPriority.AbilityAction,
+            };
+            if (!LCInteractionAnimationAPI.TryStartInteraction(request, out handle, out reason))
+            {
+                handle = InteractionAnimationHandle.Empty;
+                return false;
+            }
+
+            LCInteractionAnimationAPI.TrySetInteractionBool(handle, profile.ActiveBool, true);
+            reason = null;
+            return true;
+        }
+
+        /// <summary>The release: the throwable pack's Throw trigger.</summary>
+        internal static bool FireThrowableRelease(InteractionAnimationHandle handle, string throwableId)
+        {
+            TpWeaponProfile profile = ThrowableProfileFor(throwableId);
+            return profile != null &&
+                LCInteractionAnimationAPI.TryFireInteractionTrigger(handle, profile.FireTrigger);
+        }
+
+        /// <summary>Ends a throwable pack session; the library ramps its layer out. A dead or empty
+        /// handle is a no-op.</summary>
+        internal static void StopThrowable(InteractionAnimationHandle handle, string throwableId, bool natural)
+        {
+            if (!LCInteractionAnimationAPI.IsInteractionActive(handle))
+                return;
+            TpWeaponProfile profile = ThrowableProfileFor(throwableId);
+            if (profile != null)
+                LCInteractionAnimationAPI.TrySetInteractionBool(handle, profile.ActiveBool, false);
+            LCInteractionAnimationAPI.TryStopInteraction(
+                handle,
+                natural ? InteractionAnimationStopReason.NaturalEnd : InteractionAnimationStopReason.Interrupted);
+        }
+
+        private static TpWeaponProfile ThrowableProfileFor(string throwableId)
+        {
+            foreach (TpWeaponProfile profile in ThrowableProfiles)
+            {
+                if (string.Equals(profile.ConfigId, throwableId, StringComparison.Ordinal))
+                    return profile;
+            }
+            return null;
         }
 
         /// <summary>
@@ -729,8 +1547,34 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static void StopForHeldItemStow(PlayerControllerB player)
         {
-            if (player == null || !Sessions.TryGetValue(player, out RemoteSession session))
+            if (!TryStopSessionNow(player))
                 return;
+
+            ContinuousStates.Remove(player);
+            ChainsawPoses.Remove(player);
+        }
+
+        /// <summary>
+        /// Ends this player's third-person session at once because a foreign owner
+        /// (<see cref="ForeignBodyOwnership"/>, #660) is taking the body, and marks the player for
+        /// re-acquire. Same immediate stop as the stow, for the same reason: the owner writes the
+        /// body animator in the same frame. The replicated continuous state is kept, because the
+        /// weapon is still in the hand and the re-acquired session replays it. Returns false when
+        /// the player had no session.
+        /// </summary>
+        internal static bool StopForForeignOwner(PlayerControllerB player, string reason)
+        {
+            if (!TryStopSessionNow(player))
+                return false;
+
+            MarkForeignYield(player, reason);
+            return true;
+        }
+
+        private static bool TryStopSessionNow(PlayerControllerB player)
+        {
+            if (player == null || !Sessions.TryGetValue(player, out RemoteSession session))
+                return false;
 
             if (session.Handle.IsValid)
             {
@@ -742,7 +1586,148 @@ namespace Y4NGZUpgrades.Weapons
             session.VisualCarrier?.Release();
             Sessions.Remove(player);
             NextStartAttempt.Remove(player);
-            ContinuousStates.Remove(player);
+            return true;
+        }
+
+        /// <summary>A yield is not a failed start: it disarms the retry throttle rather than
+        /// arming it, so the re-acquire waits only for the settle.</summary>
+        private static void MarkForeignYield(PlayerControllerB player, string reason)
+        {
+            if (!ForeignYields.TryGetValue(player, out ForeignYield foreignYield))
+            {
+                foreignYield = new ForeignYield();
+                ForeignYields[player] = foreignYield;
+            }
+
+            foreignYield.Reason = reason;
+            foreignYield.ClearSince = -1f;
+            NextStartAttempt.Remove(player);
+        }
+
+        /// <summary>
+        /// The start gate for a foreign body owner (#660). While one holds the body nothing starts,
+        /// and the refusal returns before the 0.5 s retry throttle is armed, so it never counts as
+        /// a failed start. After a yield the owner must stay gone for
+        /// <see cref="ForeignBodyOwnership.ForeignOwnerSettleSeconds"/> and the body's base layer
+        /// must be out of transition before the normal start path runs.
+        /// </summary>
+        private static bool ForeignOwnerAllowsStart(PlayerControllerB player)
+        {
+            ForeignYields.TryGetValue(player, out ForeignYield foreignYield);
+            if (ForeignBodyOwnership.TryGetOwner(player, out string reason))
+            {
+                if (foreignYield == null)
+                {
+                    MarkForeignYield(player, reason);
+                    ForeignBodyOwnership.LogYield(
+                        ForeignBodyOwnership.KindThirdPerson, reason, "start", player);
+                }
+                else
+                {
+                    foreignYield.ClearSince = -1f;
+                }
+
+                return false;
+            }
+
+            if (foreignYield == null)
+                return true;
+
+            float now = UnityEngine.Time.unscaledTime;
+            if (foreignYield.ClearSince < 0f)
+            {
+                foreignYield.ClearSince = now;
+                return false;
+            }
+
+            if (now - foreignYield.ClearSince < ForeignBodyOwnership.ForeignOwnerSettleSeconds)
+                return false;
+
+            Animator body = player.playerBodyAnimator;
+            return body == null || !body.IsInTransition(0);
+        }
+
+        /// <summary>
+        /// The chainsaw pose on one live session (#765 W9-B/E), every frame from the tick and once
+        /// as the session starts: the player's record stepped (<see cref="StepChainsawPose"/>), the
+        /// optional animator parameters written on change (<see cref="WriteChainsawPoseParameters"/>),
+        /// and the carrier handed the lift and the contact pitch in degrees
+        /// (<see cref="WeaponThirdPersonVisualCarrier.SetPitchPose"/>), which poses the world saw
+        /// and the left arm in its own LateUpdate. No record for this saw is the zero pose. Any
+        /// other profile returns at once.
+        /// </summary>
+        private static void TickChainsawPose(RemoteSession session)
+        {
+            if (session.Profile != ChainsawProfile)
+                return;
+
+            float liftDegrees = 0f;
+            float contactPitchDegrees = 0f;
+            bool contactHeld = false;
+            if (ChainsawPoses.TryGetValue(session.Player, out ChainsawPoseState pose) &&
+                pose.Weapon == session.Weapon)
+            {
+                StepChainsawPose(pose);
+                liftDegrees = pose.LiftCurrent * ChainsawRules.WallLiftMaxDegrees;
+                contactHeld = pose.ContactHeld;
+                contactPitchDegrees =
+                    ChainsawContactRules.ContactPosePitchDegrees * pose.ContactScale * pose.ContactEnvelope;
+            }
+
+            WriteChainsawPoseParameters(session, ChainsawRules.WallLiftFraction(liftDegrees), contactHeld);
+            session.VisualCarrier?.SetPitchPose(liftDegrees, contactPitchDegrees);
+        }
+
+        /// <summary>
+        /// One frame of a chainsaw pose record (#765 W9-B/E), at most once per frame: the lift eased
+        /// toward its target as the first person's Idle lift is
+        /// (<see cref="ChainsawRules.StepWallLift"/>, revving false), landing on 0 once it falls
+        /// under <see cref="ChainsawLiftSnapDegrees"/> toward 0; the contact held while the next
+        /// expected contact may still arrive (<see cref="ChainsawContactRules.IsContactPoseHeld"/>)
+        /// and its envelope stepped on that (<see cref="ChainsawContactRules.StepBiteEnvelope"/>).
+        /// </summary>
+        private static void StepChainsawPose(ChainsawPoseState pose)
+        {
+            int frame = UnityEngine.Time.frameCount;
+            if (pose.SteppedFrame == frame)
+                return;
+            pose.SteppedFrame = frame;
+
+            float deltaTime = UnityEngine.Time.deltaTime;
+            float maxDegrees = ChainsawRules.WallLiftMaxDegrees;
+            float liftDegrees = ChainsawRules.StepWallLift(
+                pose.LiftCurrent * maxDegrees, pose.LiftTarget * maxDegrees, deltaTime, revving: false);
+            if (pose.LiftTarget <= 0f && liftDegrees < ChainsawLiftSnapDegrees)
+                liftDegrees = 0f;
+            pose.LiftCurrent = liftDegrees / maxDegrees;
+
+            pose.ContactHeld = ChainsawContactRules.IsContactPoseHeld(
+                UnityEngine.Time.time, pose.ContactAt, pose.ContactInterval);
+            pose.ContactEnvelope = ChainsawContactRules.StepBiteEnvelope(pose.ContactEnvelope, deltaTime, pose.ContactHeld);
+        }
+
+        /// <summary>
+        /// The chainsaw pose's optional animator parameters (#765 W9-B/E,
+        /// <see cref="ChainsawRules.TpLiftFloat"/>, <see cref="ChainsawRules.TpContactBool"/>):
+        /// the lift on a change over <see cref="ChainsawLiftParameterStep"/> or on reaching 0 or 1,
+        /// the contact on change. A controller without them rejects the set, which is recorded as
+        /// written all the same, so today's Chainsaw_TP costs nothing per frame.
+        /// </summary>
+        private static void WriteChainsawPoseParameters(RemoteSession session, float liftFraction, bool contactHeld)
+        {
+            float written = session.ChainsawLiftParameter;
+            bool endpoint = liftFraction != written && (liftFraction <= 0f || liftFraction >= 1f);
+            if (endpoint || Mathf.Abs(liftFraction - written) > ChainsawLiftParameterStep)
+            {
+                LCInteractionAnimationAPI.TrySetInteractionFloat(session.Handle, ChainsawRules.TpLiftFloat, liftFraction);
+                session.ChainsawLiftParameter = liftFraction;
+            }
+
+            if (contactHeld != session.ChainsawContactParameter)
+            {
+                LCInteractionAnimationAPI.TrySetInteractionBool(session.Handle, ChainsawRules.TpContactBool, contactHeld);
+                session.ChainsawContactParameter = contactHeld;
+            }
         }
 
         private static void ApplyContinuousState(
@@ -751,7 +1736,7 @@ namespace Y4NGZUpgrades.Weapons
             bool reloading)
         {
             if (session == null ||
-                session.Profile != FlamethrowerProfile ||
+                !HasContinuousState(session.Profile) ||
                 !session.Handle.IsValid ||
                 !LCInteractionAnimationAPI.IsInteractionActive(session.Handle))
             {
@@ -778,11 +1763,35 @@ namespace Y4NGZUpgrades.Weapons
 
             if (reloading && !session.Reloading)
             {
-                LCInteractionAnimationAPI.TryFireInteractionTrigger(
-                    session.Handle,
-                    session.Profile.ReloadTrigger);
+                FireArmsTrigger(session, session.Profile.ReloadTrigger, "reload");
             }
             session.Reloading = reloading;
+        }
+
+        private static void FireArmsTrigger(RemoteSession session, string triggerName, string action)
+        {
+            if (LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, triggerName))
+                return;
+
+            if (session.ArmsTriggerRejectionLogged)
+                return;
+            session.ArmsTriggerRejectionLogged = true;
+
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZWeapons.TP] arms trigger rejected: {session.Profile.ConfigId} {triggerName} " +
+                $"({action}); session inactive or trigger missing");
+        }
+
+        /// <summary>
+        /// True for a profile whose fire is a replicated STATE rather than an edge: the flame
+        /// thrower's stream and the chainsaw's revving (#531). Exactly the profiles that name a
+        /// <see cref="TpWeaponProfile.ContinuousFiringBool"/>, so the per-player state table, its
+        /// replay on session start and <see cref="ApplyContinuousState"/> serve both without a
+        /// second list to keep in step.
+        /// </summary>
+        private static bool HasContinuousState(TpWeaponProfile profile)
+        {
+            return profile != null && !string.IsNullOrWhiteSpace(profile.ContinuousFiringBool);
         }
 
         /// <summary>
@@ -795,12 +1804,30 @@ namespace Y4NGZUpgrades.Weapons
         {
             MarkActivity(session);
 
-            // A profile may legitimately carry no trigger for this action — the MX16A4 authors its
-            // recoil in the world prop, not in the arms — and firing an unnamed trigger would be a
-            // silent no-op at best. The shot above still counted as activity.
+            // A profile may still carry no trigger for an action (the Flamethrower drives its fire
+            // with a Firing bool, not a Fire trigger), and firing an unnamed trigger would be a
+            // silent no-op at best. The action above still counted as activity.
             if (string.IsNullOrWhiteSpace(trigger))
                 return false;
-            return LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, trigger);
+            TpWeaponProfile profile = session.Profile;
+            if (LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, trigger))
+            {
+                // An acceptance ends a rejection episode, so a working pack whose session was not
+                // live yet reports its next rejection too. Guarded on Count: no hashing while empty.
+                if (profile != null && profile.RejectedTriggersLogged.Count > 0)
+                    profile.RejectedTriggersLogged.Remove(trigger);
+                return true;
+            }
+
+            // A pack built before this trigger existed (the RPG-7's until its V1 bundle ships,
+            // #531) rejects it on every action: one debug line per profile and trigger, then quiet
+            // until the controller accepts that trigger.
+            if (profile != null && profile.RejectedTriggersLogged.Add(trigger))
+                Plugin.Log?.LogDebug(
+                    $"[Y4NGZWeapons.TP] {profile.ConfigId} third-person controller rejected trigger " +
+                    $"'{trigger}' (its pack lacks it, or the session is not live); further rejections " +
+                    "are not logged until it is accepted.");
+            return false;
         }
 
         /// <summary>Restart the idle clock and raise the weapon if it was lowered.</summary>
@@ -815,6 +1842,70 @@ namespace Y4NGZUpgrades.Weapons
                 false);
         }
 
+        /// <summary>The idle time before a third-person weapon lowers to its rest pose (#474). An
+        /// external weapon's self view (#543 P12) uses it too.</summary>
+        internal static float RestDelaySeconds() => ThirdPersonRestPose.DefaultDelaySeconds;
+
+        /// <summary>
+        /// Read the local owner's self-view weapon clock (#543 P12) for <paramref name="weapon"/>: the
+        /// activity before the last, the last activity (the equip or the last shot) and the last
+        /// shot, on <c>Time.time</c>; negative infinity where there was none since the equip.
+        /// </summary>
+        /// <returns>False when the clock does not belong to <paramref name="weapon"/> (not the
+        /// local player's held self-view weapon, or its equip has not been seen yet).</returns>
+        internal static bool TryReadLocalSelfViewClock(
+            GrabbableObject weapon,
+            out float previousActivity,
+            out float lastActivity,
+            out float lastFire)
+        {
+            if (weapon == null || SelfViewClock.Weapon != weapon)
+            {
+                previousActivity = float.NegativeInfinity;
+                lastActivity = float.NegativeInfinity;
+                lastFire = float.NegativeInfinity;
+                return false;
+            }
+
+            previousActivity = SelfViewClock.PreviousActivity;
+            lastActivity = SelfViewClock.LastActivity;
+            lastFire = SelfViewClock.LastFire;
+            return true;
+        }
+
+        /// <summary>Restart the self-view clock when the local player equips a different
+        /// self-view weapon (the remote session start); forget it when they hold none.</summary>
+        private static void TrackLocalSelfViewEquip(GrabbableObject selfViewWeapon)
+        {
+            if (selfViewWeapon == null)
+            {
+                SelfViewClock.Weapon = null;
+                return;
+            }
+            if (SelfViewClock.Weapon == selfViewWeapon)
+                return;
+
+            float now = UnityEngine.Time.time;
+            SelfViewClock.Weapon = selfViewWeapon;
+            SelfViewClock.EquippedAt = now;
+            SelfViewClock.LastActivity = now;
+            SelfViewClock.PreviousActivity = float.NegativeInfinity;
+            SelfViewClock.LastFire = float.NegativeInfinity;
+        }
+
+        /// <summary>A local shot of a self-view weapon: activity and a Fire edge on the self-view clock, as a
+        /// remote session's <see cref="MarkActivity"/> and Fire trigger count it.</summary>
+        private static void MarkLocalSelfViewShot(GrabbableObject weapon)
+        {
+            if (weapon == null || SelfViewClock.Weapon != weapon)
+                return;
+
+            float now = UnityEngine.Time.time;
+            SelfViewClock.PreviousActivity = SelfViewClock.LastActivity;
+            SelfViewClock.LastActivity = now;
+            SelfViewClock.LastFire = now;
+        }
+
         /// <summary>
         /// Lower the weapon once the holder has been idle for the configured delay (#474). Third
         /// person only: this runs for sessions this bridge owns, and the first-person arms are a
@@ -827,9 +1918,7 @@ namespace Y4NGZUpgrades.Weapons
             if (string.IsNullOrWhiteSpace(profile.LoweredBool))
                 return;
 
-            float delay = Plugin.WeaponsThirdPersonRestDelaySeconds != null
-                ? Plugin.WeaponsThirdPersonRestDelaySeconds.Value
-                : ThirdPersonRestPose.DefaultDelaySeconds;
+            float delay = RestDelaySeconds();
             if (session.RestPose.Lowered)
             {
                 // Turning the rest pose off mid-game raises a weapon it had already lowered.
@@ -939,6 +2028,11 @@ namespace Y4NGZUpgrades.Weapons
                 if (string.Equals(profile.ConfigId, configId, StringComparison.Ordinal))
                     return profile;
             }
+            for (int i = 0; i < ExternalProfiles.Count; i++)
+            {
+                if (string.Equals(ExternalProfiles[i].ConfigId, configId, StringComparison.Ordinal))
+                    return ExternalProfiles[i];
+            }
             return null;
         }
 
@@ -971,13 +2065,13 @@ namespace Y4NGZUpgrades.Weapons
         /// user is actually looking at. Native weapons use this to hand one API body owner cleanly
         /// from FP to TP.
         ///
-        /// Y4NGZDebugTools' own toggle is the only signal used, because measuring the camera
-        /// cannot work: its orbit exists only from the LateUpdate postfix through rendering, and
-        /// its Update prefix restores vanilla's first-person pose for game logic, so a camera
-        /// sample taken during Update always reads first person. Sampling at end of frame
-        /// instead is not an option either — an extra LateUpdate postfix perturbs the Harmony
-        /// ordering that the debug tool depends on to write the orbit last, which breaks its
-        /// middle-mouse rotation (observed 2026-07-31).
+        /// Y4NGZDebugTools' own toggle (<see cref="ArmVisibilityOwner.IsDebugThirdPersonActive"/>) is
+        /// the only signal used, because measuring the camera cannot work: its orbit exists only from
+        /// the LateUpdate postfix through rendering, and its Update prefix restores vanilla's
+        /// first-person pose for game logic, so a camera sample taken during Update always reads
+        /// first person. Sampling at end of frame instead is not an option either — an extra
+        /// LateUpdate postfix perturbs the Harmony ordering that the debug tool depends on to write
+        /// the orbit last, which breaks its middle-mouse rotation (observed 2026-07-31).
         /// </summary>
         internal static bool ShouldUseLocalThirdPerson(
             PlayerControllerB player,
@@ -987,11 +2081,11 @@ namespace Y4NGZUpgrades.Weapons
             // CONFIG IDS, AND THE DUPLICATION HAS NOW COST A LIVE VERDICT (2026-08-07, #68/#69).
             //
             // Adding the Revolver and the Flamethrower to that method alone was not enough: this
-            // filter still refused them, and because it returns BEFORE
-            // TryReadDebugToolsThirdPerson, it also stopped the debug-tools probe from ever
-            // running. The symptom was diagnostic poison — Lawson's 14:55 log had NO
-            // `debug-tools third-person toggle resolved` line at all, which reads like the toggle
-            // itself broke, when in fact no held weapon had ever got far enough to look for it.
+            // filter still refused them, and because it returned BEFORE the debug-tools probe ran,
+            // it also stopped that probe from ever running. The symptom was diagnostic poison —
+            // Lawson's 14:55 log had NO `debug-tools third-person toggle resolved` line at all,
+            // which reads like the toggle itself broke, when in fact no held weapon had ever got
+            // far enough to look for it.
             //
             // The two lists must name the same weapons. `test-weapon-thirdperson-static-
             // regressions.ps1` now asserts that they do, per weapon, so this cannot silently
@@ -1002,9 +2096,16 @@ namespace Y4NGZUpgrades.Weapons
                 string.Equals(configId, WeaponCatalog.HeavyShotgunId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.Kar98KId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.X18Id, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.Rpg7Id, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.ChainsawId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.FireAxeId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.CrowbarId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.MacheteId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.ExtinguisherId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.MX16A4Id, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.RevolverId, StringComparison.Ordinal) ||
-                string.Equals(configId, WeaponCatalog.FlameThrowerId, StringComparison.Ordinal);
+                string.Equals(configId, WeaponCatalog.FlameThrowerId, StringComparison.Ordinal) ||
+                IsExternalConfigId(configId);
             if (!supportedNativeWeapon ||
                 !IsLocalPlayer(player) ||
                 player.isPlayerDead)
@@ -1012,69 +2113,7 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
             }
 
-            return TryReadDebugToolsThirdPerson(out bool debugToolsThirdPerson) &&
-                debugToolsThirdPerson;
-        }
-
-        /// <summary>
-        /// Reads Y4NGZDebugTools' third-person toggle. Returns false when the debug plugin is
-        /// absent — it is a local-only development plugin, so a release install falls through to
-        /// the geometry fallback and remote observers are unaffected either way.
-        /// </summary>
-        private static bool TryReadDebugToolsThirdPerson(out bool active)
-        {
-            active = false;
-            if (!DebugToolsProbed)
-            {
-                DebugToolsProbed = true;
-                try
-                {
-                    foreach (Assembly assembly in AppDomain.CurrentDomain.GetAssemblies())
-                    {
-                        if (!string.Equals(
-                                assembly.GetName().Name,
-                                DebugToolsAssemblyName,
-                                StringComparison.Ordinal))
-                        {
-                            continue;
-                        }
-
-                        Type guiType = assembly.GetType(DebugToolsGuiTypeName, false);
-                        DebugToolsThirdPersonField = guiType?.GetField(
-                            DebugToolsThirdPersonFieldName,
-                            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-                        break;
-                    }
-                }
-                catch (Exception exception)
-                {
-                    Plugin.Log?.LogWarning(
-                        "[Y4NGZWeapons.TP] debug-tools third-person probe failed safely: " +
-                        exception.Message);
-                }
-
-                // LogMessage, not LogInfo: the profile's [Logging.Disk] LogLevels stop at
-                // Message, so Info-level handoff telemetry never reaches LogOutput.log.
-                Plugin.Log?.LogMessage(
-                    "[Y4NGZWeapons.TP] debug-tools third-person toggle " +
-                    (DebugToolsThirdPersonField != null
-                        ? "resolved; it is authoritative for local third person."
-                        : "not present; local third-person presentation stays disabled."));
-            }
-
-            if (DebugToolsThirdPersonField == null)
-                return false;
-
-            try
-            {
-                active = DebugToolsThirdPersonField.GetValue(null) is bool value && value;
-                return true;
-            }
-            catch
-            {
-                DebugToolsThirdPersonField = null;
-                return false;
-            }
+            return ArmVisibilityOwner.IsDebugThirdPersonActive();
         }
 
         private static bool ShouldPresentPlayer(
@@ -1123,9 +2162,16 @@ namespace Y4NGZUpgrades.Weapons
             return profile == HeavyShotgunProfile ||
                    profile == Kar98KProfile ||
                    profile == X18Profile ||
+                   profile == Rpg7Profile ||
+                   profile == ChainsawProfile ||
+                   profile == FireAxeProfile ||
+                   profile == CrowbarProfile ||
+                   profile == MacheteProfile ||
+                   profile == ExtinguisherProfile ||
                    profile == MX16A4Profile ||
                    profile == RevolverProfile ||
-                   profile == FlamethrowerProfile;
+                   profile == FlamethrowerProfile ||
+                   IsExternalProfile(profile);
         }
 
         private static void ReportLocalThirdPersonMode(
@@ -1173,6 +2219,9 @@ namespace Y4NGZUpgrades.Weapons
             Sessions.Clear();
             NextStartAttempt.Clear();
             ContinuousStates.Clear();
+            ChainsawPoses.Clear();
+            ForeignYields.Clear();
+            ForeignBodyOwnership.ClearAll();
             LocalThirdPersonModeKnown = false;
             LocalThirdPersonModeActive = false;
         }
@@ -1187,6 +2236,7 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
 
             string assetRootPath =
+                profile.AssetRoot ??
                 Path.GetDirectoryName(typeof(Plugin).Assembly.Location) ?? string.Empty;
             string manifestPath = Path.Combine(assetRootPath, profile.ManifestFileName);
             if (!File.Exists(manifestPath))

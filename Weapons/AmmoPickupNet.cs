@@ -7,40 +7,51 @@ using UnityEngine;
 namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
-    /// Collects an ammo pickup straight into the picker's reserve (#472). The box never enters a
-    /// hotbar slot, so holding a weapon (two-handed or not), a full hotbar and empty hands all take
-    /// the same path, and the held item and current slot are never touched.
+    /// Banks ammo pickups into the picker's reserve, host-arbitrated, two ways in.
     ///
-    /// <b>Flow.</b> The picker's client sends <see cref="CollectMessage"/> with the pickup's
-    /// NetworkObjectId. The host maps the sender to a player by <c>actualClientId</c>, checks the
-    /// box is free and in reach, claims it (<c>heldByPlayerOnServer</c>), despawns it for everyone,
-    /// answers the picker with <see cref="CollectedMessage"/> and sends <see cref="SoundMessage"/> to
-    /// every other client so the grab is heard. The picker banks the rounds only on an Accepted
-    /// answer. A host picker takes the same path without the network hop.
+    /// <b>Collect</b> (left click on a box on the ground, or the grab key on a vanilla shotgun
+    /// shell). The box never enters a hotbar slot, so holding a weapon (two-handed or not), a full
+    /// hotbar and empty hands all take the same path, and the held item and current slot are never
+    /// touched. The picker's client sends <see cref="CollectMessage"/>
+    /// with the pickup's NetworkObjectId. The host maps the sender to a player by
+    /// <c>actualClientId</c>, checks the box is free and in reach, claims it
+    /// (<c>heldByPlayerOnServer</c>), despawns it for everyone, answers the picker with
+    /// <see cref="CollectedMessage"/> and sends <see cref="SoundMessage"/> to every other client so
+    /// the grab is heard. The picker banks the rounds only on an Accepted answer. A host picker
+    /// takes the same path without the network hop. A matching vanilla shotgun shell takes the same
+    /// flow and the same messages; the host answers it with
+    /// <see cref="VanillaShellRules.VanillaShellConfigId"/> instead of a catalog id.
+    ///
+    /// <b>Load</b> (left click with a box in hand). See AmmoPickupNet.Load.cs: the
+    /// holder sends <see cref="LoadMessage"/>, the host checks the box sits in the sender's own
+    /// slots and claims it, answers with <see cref="LoadedMessage"/>, and the holder removes the box
+    /// through vanilla before it banks.
     ///
     /// <b>Named messages</b> for the reason in <see cref="Y4NGZWeaponNet"/>: an RPC on a plugin
     /// type is never weaved. The reserve itself stays client-local; the host decides only who gets
     /// the box.
     /// </summary>
-    internal static class AmmoPickupNet
+    internal static partial class AmmoPickupNet
     {
         // Versioned names: a payload change bumps the suffix so an older build resolves no handler
         // instead of misreading bytes.
         private const string CollectMessage = "Y4NGZ_Ammo_Collect_v1";
         private const string CollectedMessage = "Y4NGZ_Ammo_Collected_v1";
         private const string SoundMessage = "Y4NGZ_Ammo_Sound_v1";
+        private const string LoadMessage = "Y4NGZ_Ammo_Load_v1";
+        private const string LoadedMessage = "Y4NGZ_Ammo_Loaded_v1";
 
+        /// <summary>One request in flight across collect and load.</summary>
         private static readonly AmmoCollectRequestGate Gate = new AmmoCollectRequestGate();
 
-        // Bound per CustomMessagingManager, as the flamethrower does: a new session builds a new
-        // manager and the handlers must follow it.
-        private static CustomMessagingManager _registeredMessaging;
+        // Registration latch: see NamedMessageLatch (#536).
+        private static readonly NamedMessageLatch Latch = new NamedMessageLatch();
 
         internal static void RegisterHandlers()
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
-            if (messaging == null || messaging == _registeredMessaging)
+            if (messaging == null || !Latch.TryArm(messaging, manager.ShutdownInProgress))
                 return;
 
             try
@@ -48,20 +59,26 @@ namespace Y4NGZUpgrades.Weapons
                 messaging.RegisterNamedMessageHandler(CollectMessage, OnCollectMessage);
                 messaging.RegisterNamedMessageHandler(CollectedMessage, OnCollectedMessage);
                 messaging.RegisterNamedMessageHandler(SoundMessage, OnSoundMessage);
-                _registeredMessaging = messaging;
-                Plugin.Log?.LogInfo("[Y4NGZAmmo] Ammo collect named-message handlers registered.");
+                messaging.RegisterNamedMessageHandler(LoadMessage, OnLoadMessage);
+                messaging.RegisterNamedMessageHandler(LoadedMessage, OnLoadedMessage);
+                Plugin.Log?.LogInfo("[Y4NGZAmmo] Ammo collect and load named-message handlers registered.");
             }
             catch (Exception e)
             {
+                Latch.Disarm();
                 Plugin.Log?.LogWarning($"[Y4NGZAmmo] Ammo collect handler registration failed: {e.Message}");
             }
         }
 
-        /// <summary>Called on disconnect: forget the bound manager and any in-flight request.</summary>
+        /// <summary>Called on disconnect: disarm the latch, forget any in-flight request, a load
+        /// deferred by a grab and the host's claimed boxes.</summary>
         internal static void Reset()
         {
-            _registeredMessaging = null;
+            Latch.Disarm();
             Gate.Clear();
+            _hasDeferredLoad = false;
+            _deferredLoadConfigId = null;
+            ClaimedBoxes.Clear();
         }
 
         // -----------------------------------------------------------------------------------------
@@ -82,16 +99,8 @@ namespace Y4NGZUpgrades.Weapons
 
             RegisterHandlers();
             ulong pickupId = grabbable.NetworkObjectId;
-            AmmoCollectBegin begin = Gate.TryBegin(pickupId, Time.unscaledTime, out ulong? expired);
-            if (begin != AmmoCollectBegin.Started)
+            if (!TryBeginRequest(pickupId))
                 return;
-
-            if (expired.HasValue)
-            {
-                Plugin.Log?.LogWarning(
-                    $"[Y4NGZAmmo] The host never answered the collect request for pickup {expired.Value}; " +
-                    "a host without this Better Armory version cannot hand out ammo pickups.");
-            }
 
             if (manager.IsServer)
             {
@@ -99,16 +108,36 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            SendRequest(messaging, CollectMessage, pickupId);
+        }
+
+        private static bool TryBeginRequest(ulong pickupId)
+        {
+            AmmoCollectBegin begin = Gate.TryBegin(pickupId, Time.unscaledTime, out ulong? expired);
+            if (begin != AmmoCollectBegin.Started)
+                return false;
+
+            if (expired.HasValue)
+            {
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZAmmo] The host never answered the request for pickup {expired.Value}; " +
+                    "a host without this Better Armory version cannot hand out ammo pickups.");
+            }
+            return true;
+        }
+
+        private static void SendRequest(CustomMessagingManager messaging, string message, ulong pickupId)
+        {
             var writer = new FastBufferWriter(sizeof(ulong), Allocator.Temp);
             try
             {
                 writer.WriteValueSafe(pickupId);
-                messaging.SendNamedMessage(CollectMessage, NetworkManager.ServerClientId, writer);
+                messaging.SendNamedMessage(message, NetworkManager.ServerClientId, writer);
             }
             catch (Exception e)
             {
                 Gate.Complete(pickupId);
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Collect request failed to send: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] {message} request failed to send: {e.Message}");
             }
             finally
             {
@@ -120,21 +149,36 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
-                // Only the host answers, and it answers itself without a message. Anything else
-                // would let a client bank rounds into another machine's reserve.
-                NetworkManager manager = NetworkManager.Singleton;
-                if (manager == null || manager.IsServer || senderClientId != NetworkManager.ServerClientId)
-                    return;
-
-                reader.ReadValueSafe(out ulong pickupId);
-                reader.ReadValueSafe(out byte verdict);
-                reader.ReadValueSafe(out string configId);
-                ApplyAnswer(pickupId, (AmmoCollectVerdict)verdict, configId);
+                if (TryReadAnswer(senderClientId, reader, out ulong pickupId, out AmmoCollectVerdict verdict, out string configId))
+                    ApplyAnswer(pickupId, verdict, configId);
             }
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning($"[Y4NGZAmmo] Malformed collect answer from {senderClientId}: {e.Message}");
             }
+        }
+
+        /// <summary>
+        /// Reads a host answer (pickup id, verdict, config id). False for anything but a message from
+        /// the host: only the host answers, and it answers itself without a message. Anything else
+        /// would let a client bank rounds into another machine's reserve.
+        /// </summary>
+        private static bool TryReadAnswer(ulong senderClientId, FastBufferReader reader,
+            out ulong pickupId, out AmmoCollectVerdict verdict, out string configId)
+        {
+            pickupId = 0;
+            verdict = AmmoCollectVerdict.PickupMissing;
+            configId = string.Empty;
+
+            NetworkManager manager = NetworkManager.Singleton;
+            if (manager == null || manager.IsServer || senderClientId != NetworkManager.ServerClientId)
+                return false;
+
+            reader.ReadValueSafe(out pickupId);
+            reader.ReadValueSafe(out byte rawVerdict);
+            reader.ReadValueSafe(out configId);
+            verdict = (AmmoCollectVerdict)rawVerdict;
+            return true;
         }
 
         /// <summary>
@@ -151,12 +195,37 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            AmmoPickupConfig config = AmmoPickupCatalog.ById(configId);
-            int rounds = AmmoPickupCollectModel.RoundsToBank(
-                config.RoundsGranted, BetterArmory.UpgradesBridge.GetAmmoMultiplier());
+            // A vanilla shell is not a catalog row: ById would fall back to the shells box and bank
+            // its rounds instead of the per-shell grant (#680).
+            if (string.Equals(configId, VanillaShellRules.VanillaShellConfigId, StringComparison.Ordinal))
+            {
+                BankVanillaShell();
+                PlayGrabSound(LocalPlayer(), configId);
+                return;
+            }
+
+            BankBox(AmmoPickupCatalog.ById(configId), "Collected");
+            PlayGrabSound(LocalPlayer(), configId);
+        }
+
+        /// <summary>What one full box of <paramref name="config"/> banks for this player: the hover
+        /// prompt's number and the grant both banks start from.</summary>
+        internal static int GrantFor(AmmoPickupConfig config) =>
+            AmmoPickupCollectModel.BoxGrant(
+                config.RoundsGranted,
+                AmmoPickupCollectModel.ScalesWithUpgrade(config.IsThrowable, config.AmmoType == WeaponAmmoType.Rockets),
+                BetterArmory.UpgradesBridge.GetAmmoMultiplier());
+
+        /// <summary>
+        /// Banks one accepted box, collected or loaded: what fits of <see cref="GrantFor"/>. The box
+        /// is used up whatever fits.
+        /// </summary>
+        private static void BankBox(AmmoPickupConfig config, string action)
+        {
+            int rounds = AmmoPickupCollectModel.RoundsThatFit(GrantFor(config), AmmoReserve.RoomFor(config.AmmoType));
             if (AmmoReserve.TryAdd(config.AmmoType, rounds, out int added))
             {
-                Plugin.Log?.LogInfo($"[Y4NGZAmmo] Collected {config.DisplayName}: +{added} {config.AmmoType}.");
+                Plugin.Log?.LogInfo($"[Y4NGZAmmo] {action} {config.DisplayName}: +{added} {config.AmmoType}.");
             }
             else
             {
@@ -164,11 +233,37 @@ namespace Y4NGZUpgrades.Weapons
                 // equip grant, or a late Accepted landing after a timed-out request's successor
                 // already banked. The pre-check refuses a full reserve before sending.
                 Plugin.Log?.LogWarning(
-                    $"[Y4NGZAmmo] Collected {config.DisplayName} but the {config.AmmoType} reserve filled " +
+                    $"[Y4NGZAmmo] {action} {config.DisplayName} but the {config.AmmoType} reserve filled " +
                     "while the request was in flight; nothing banked.");
             }
+        }
 
-            PlayGrabSound(LocalPlayer(), configId);
+        /// <summary>What one vanilla shotgun shell banks for this player: the configured rounds per
+        /// shell, scaled by the same ammo-multiplier upgrade a box gets (#680).</summary>
+        internal static int VanillaShellGrant() =>
+            AmmoPickupCollectModel.RoundsToBank(
+                ArmoryContentConfig.RoundsPerVanillaShell, BetterArmory.UpgradesBridge.GetAmmoMultiplier());
+
+        /// <summary>
+        /// Banks one vanilla shotgun shell into the ShotgunShells reserve (<see cref="VanillaShellGrant"/>).
+        /// The one bank for both ways a shell reaches the reserve, a host-accepted world pickup
+        /// (<see cref="ApplyAnswer"/>) and a held-shell conversion (<see cref="VanillaShellConversion"/>).
+        /// Returns the rounds actually added.
+        /// </summary>
+        internal static int BankVanillaShell()
+        {
+            if (AmmoReserve.TryAdd(WeaponAmmoType.ShotgunShells, VanillaShellGrant(), out int added))
+            {
+                Plugin.Log?.LogInfo($"[Y4NGZAmmo] Banked a vanilla shotgun shell: +{added} ShotgunShells.");
+            }
+            else
+            {
+                // Same window as a box: the reserve filled between the pre-check and this bank.
+                Plugin.Log?.LogWarning(
+                    "[Y4NGZAmmo] Collected a vanilla shotgun shell but the ShotgunShells reserve was full; " +
+                    "nothing banked.");
+            }
+            return added;
         }
 
         // -----------------------------------------------------------------------------------------
@@ -212,7 +307,7 @@ namespace Y4NGZUpgrades.Weapons
             if (senderClientId == manager.LocalClientId)
                 ApplyAnswer(pickupId, verdict, configId);
             else
-                SendAnswer(manager, senderClientId, pickupId, verdict, configId);
+                SendAnswer(manager, CollectedMessage, senderClientId, pickupId, verdict, configId);
         }
 
         private static AmmoCollectVerdict TryClaimAndDespawn(
@@ -233,9 +328,16 @@ namespace Y4NGZUpgrades.Weapons
                 pickup = networkObject.GetComponent<AmmoPickupItem>();
             }
 
+            // A matching vanilla shotgun shell carries no marker (#680). The host accepts it whatever
+            // its own config says: each player's config decides only that player's own pickups. A
+            // shell vanilla itself would not let anyone grab (not grabbable, or deactivated) is
+            // refused as missing; a marked box keeps its own checks.
             var facts = new AmmoCollectFacts
             {
-                PickupFound = grabbable != null && pickup != null && networkObject.IsSpawned,
+                PickupFound = grabbable != null
+                    && VanillaShellRules.HostAcceptsTarget(pickup != null, VanillaShotgunShells.IsMatchingShell(grabbable))
+                    && (pickup != null || (grabbable.grabbable && !grabbable.deactivated))
+                    && networkObject.IsSpawned,
                 SenderFound = picker != null,
                 SenderAlive = picker != null && !picker.isPlayerDead,
                 SenderControlled = picker != null && picker.isPlayerControlled,
@@ -243,7 +345,9 @@ namespace Y4NGZUpgrades.Weapons
             if (facts.PickupFound)
             {
                 facts.Held = grabbable.isHeld || grabbable.isPocketed;
-                facts.ClaimedOnServer = grabbable.heldByPlayerOnServer || pickup.ConsumptionStarted;
+                // A vanilla shell has no ConsumptionStarted; the claim flag and the synchronous
+                // despawn below arbitrate it alone.
+                facts.ClaimedOnServer = grabbable.heldByPlayerOnServer || (pickup != null && pickup.ConsumptionStarted);
             }
             if (facts.PickupFound && picker != null)
             {
@@ -261,12 +365,24 @@ namespace Y4NGZUpgrades.Weapons
                 return verdict;
             }
 
-            // Claim before despawning, with the same flag vanilla's GrabObjectServerRpc tests, so a
-            // vanilla grab racing this collect is invalidated rather than handed a dying object.
+            // Claim before despawning, with the same flag vanilla's GrabObjectServerRpc tests
+            // (PlayerControllerB.cs:2522-2542), so a vanilla grab reaching the host after this collect
+            // is refused. Its grabber still sees the object destroyed under its grab coroutine;
+            // VanillaShellGrabRacePatch holds that coroutine until this refusal lands, then ends it as
+            // vanilla ends an invalidated grab.
             grabbable.heldByPlayerOnServer = true;
-            pickup.ConsumptionStarted = true;
-            configId = pickup.ConfigId ?? string.Empty;
-            string displayName = pickup.Config.DisplayName;
+            string displayName;
+            if (pickup != null)
+            {
+                pickup.ConsumptionStarted = true;
+                configId = pickup.ConfigId ?? string.Empty;
+                displayName = pickup.Config.DisplayName;
+            }
+            else
+            {
+                configId = VanillaShellRules.VanillaShellConfigId;
+                displayName = "vanilla shotgun shell";
+            }
             networkObject.Despawn(true);
             Plugin.Log?.LogInfo(
                 $"[Y4NGZAmmo] Host despawned {displayName} (pickup {pickupId}) for client {senderClientId}.");
@@ -292,8 +408,11 @@ namespace Y4NGZUpgrades.Weapons
             return null;
         }
 
+        /// <summary>The host's answer to a collect (<see cref="CollectedMessage"/>) or a load
+        /// (<see cref="LoadedMessage"/>): pickup id, verdict byte, config id.</summary>
         private static void SendAnswer(
-            NetworkManager manager, ulong clientId, ulong pickupId, AmmoCollectVerdict verdict, string configId)
+            NetworkManager manager, string message, ulong clientId, ulong pickupId,
+            AmmoCollectVerdict verdict, string configId)
         {
             CustomMessagingManager messaging = manager.CustomMessagingManager;
             if (messaging == null)
@@ -307,11 +426,11 @@ namespace Y4NGZUpgrades.Weapons
                 writer.WriteValueSafe(pickupId);
                 writer.WriteValueSafe((byte)verdict);
                 writer.WriteValueSafe(configId);
-                messaging.SendNamedMessage(CollectedMessage, clientId, writer);
+                messaging.SendNamedMessage(message, clientId, writer);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Collect answer to client {clientId} failed: {e.Message}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] {message} answer to client {clientId} failed: {e.Message}");
             }
             finally
             {
@@ -399,7 +518,12 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void PlayGrabSound(PlayerControllerB player, string configId)
         {
-            Item item = AmmoPickupRegistry.ItemFor(configId);
+            // A vanilla shell has no registered pickup item; it sounds like the shells box it banks
+            // as, on the picker, the host and every peer the sound message reaches (#680).
+            string soundId = string.Equals(configId, VanillaShellRules.VanillaShellConfigId, StringComparison.Ordinal)
+                ? AmmoPickupCatalog.ShotgunShellsBoxId
+                : configId;
+            Item item = AmmoPickupRegistry.ItemFor(soundId);
             AudioClip clip = item != null ? item.grabSFX : null;
             if (player == null || player.itemAudio == null || clip == null)
                 return;

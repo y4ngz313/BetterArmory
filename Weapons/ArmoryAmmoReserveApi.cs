@@ -22,17 +22,21 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Display order for the AMMUNITION panel. This list is authored rather than read off
-        /// <see cref="AmmoPickupCatalog"/>, so a family that leaves the shipped set has to leave
-        /// here too or the panel keeps drawing a row for a reserve nothing can fill: the GRENADES
-        /// row went on 2026-08-22 with the grenade pickup and the hand-throw ability (#283). The
-        /// labels are user-visible and live here with the families they name.
+        /// <see cref="AmmoPickupCatalog"/>, so it has to follow the shipped set by hand: a family
+        /// that leaves it leaves here too, or the panel keeps drawing a row for a reserve nothing
+        /// can fill. GRENADES left with the hand-throw ability on 2026-08-22 (#283) and came back
+        /// with it in #543, which also added MOLOTOVS beside it so the two throwables sit together.
+        /// The labels are user-visible and live here with the families they name.
         /// </summary>
         private static readonly (WeaponAmmoType Type, string Label)[] Families =
         {
             (WeaponAmmoType.ShotgunShells, "SHOTGUN SHELLS"),
-            (WeaponAmmoType.Fuel, "FLAMETHROWER PROPELLANT"),
+            (WeaponAmmoType.Fuel, "FUEL"),
+            (WeaponAmmoType.Grenades, "GRENADES"), // #543, the hand grenade's throwable reserve
+            (WeaponAmmoType.Molotovs, "MOLOTOVS"), // #543, the molotov's throwable reserve
             (WeaponAmmoType.SmallCaliberRounds, "SMALL CALIBER ROUNDS"),
             (WeaponAmmoType.HeavyCaliberRounds, "RIFLE ROUNDS"),
+            (WeaponAmmoType.Rockets, "ROCKETS"), // #531, the RPG-7's family
         };
 
         private static readonly string[] NoIds = new string[0];
@@ -80,10 +84,9 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// The per-family cap the reserve clamps to. Every shipped family is now effectively
-        /// unbounded by default — the one family that carried a cap the player met in practice
-        /// left the set in #283 — but the cap is configurable per family, so this is still read
-        /// rather than assumed.
+        /// The per-family cap on what pickups, purchase deliveries and the starting reserve add
+        /// (<c>int.MaxValue</c> when unlimited). It is configurable per family, so it is read rather
+        /// than assumed. A reserve can sit above it: the cap limits only what is added.
         /// </summary>
         public static int GetAmmoFamilyCapacity(string familyId)
         {

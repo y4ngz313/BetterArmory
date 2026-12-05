@@ -9,16 +9,22 @@ namespace Y4NGZUpgrades.Weapons
     internal static class WeaponImpactAudioRuntimeAssets
     {
         /// <summary>
-        /// <c>.armorybundle</c>, deliberately not <c>.lethalbundle</c> (#292 — do not rename back).
+        /// <c>.armorybundle</c>, deliberately not <c>.lethalbundle</c>.
         /// LethalLevelLoader async-loads every <c>*.lethalbundle</c> under <c>plugins/</c> at
         /// chainloader time whether or not it holds LLL content; this bundle holds none, and the
         /// double load against our own synchronous load produced duplicate-AssetBundle errors plus,
-        /// with DiFFoZ Faster Load, a second-boot main-menu softlock (Y4NGZCompany-public #2).
+        /// with DiFFoZ Faster Load, a second-boot main-menu softlock.
         /// </summary>
         internal const string BundleName = "y4ngz-upgrades-impactaudio.armorybundle";
         internal const int RequiredClipCount = 47;
 
         private static readonly Dictionary<WeaponImpactSoundFamily, AudioClip[]> FamilyCache =
+            new Dictionary<WeaponImpactSoundFamily, AudioClip[]>();
+        /// <summary>Each family's clips by 0-based variant, null where the bundle lacks one.
+        /// <see cref="FamilyCache"/> drops those misses to keep TrySelectClip's pool dense, so its
+        /// index is not the variant; a caller that names one clip (<see cref="ClipFor"/>) reads
+        /// this instead.</summary>
+        private static readonly Dictionary<WeaponImpactSoundFamily, AudioClip[]> VariantCache =
             new Dictionary<WeaponImpactSoundFamily, AudioClip[]>();
         private static readonly Dictionary<WeaponImpactSoundFamily, int> LastVariant =
             new Dictionary<WeaponImpactSoundFamily, int>();
@@ -68,6 +74,22 @@ namespace Y4NGZUpgrades.Weapons
             return clip != null;
         }
 
+        /// <summary>
+        /// The clip whose address is exactly <c>WeaponImpactAudioModel.AddressFor(family,
+        /// zeroBasedVariant)</c>, for a melee hit whose variant every peer already
+        /// picked from the swing; null when the variant is out of range or the bundle lacks that
+        /// clip, which the caller answers with its declared fallback. Keyed by family and variant,
+        /// never by a formatted address, so a hit builds no string.
+        /// </summary>
+        internal static AudioClip ClipFor(WeaponImpactSoundFamily family, int zeroBasedVariant)
+        {
+            if (zeroBasedVariant < 0 || zeroBasedVariant >= WeaponImpactAudioModel.VariantCount(family))
+                return null;
+
+            AudioClip[] variants = VariantsFor(family);
+            return variants != null ? variants[zeroBasedVariant] : null;
+        }
+
         internal static void ResetSelections()
         {
             LastVariant.Clear();
@@ -78,11 +100,34 @@ namespace Y4NGZUpgrades.Weapons
             if (FamilyCache.TryGetValue(family, out AudioClip[] cached))
                 return cached;
 
-            if (!EnsureBundleLoaded())
+            AudioClip[] variants = VariantsFor(family);
+            if (variants == null)
                 return System.Array.Empty<AudioClip>();
 
+            var clips = new List<AudioClip>(variants.Length);
+            for (int i = 0; i < variants.Length; i++)
+            {
+                if (variants[i] != null)
+                    clips.Add(variants[i]);
+            }
+
+            AudioClip[] pool = clips.ToArray();
+            FamilyCache[family] = pool;
+            return pool;
+        }
+
+        /// <summary>The family's clips by 0-based variant, loaded once; null when the bundle is
+        /// unavailable. A missing clip is warned about once and leaves its slot null.</summary>
+        private static AudioClip[] VariantsFor(WeaponImpactSoundFamily family)
+        {
+            if (VariantCache.TryGetValue(family, out AudioClip[] cached))
+                return cached;
+
+            if (!EnsureBundleLoaded())
+                return null;
+
             int expected = WeaponImpactAudioModel.VariantCount(family);
-            var clips = new List<AudioClip>(expected);
+            var clips = new AudioClip[expected];
             for (int i = 0; i < expected; i++)
             {
                 string address = WeaponImpactAudioModel.AddressFor(family, i);
@@ -97,12 +142,11 @@ namespace Y4NGZUpgrades.Weapons
                 // Import settings already request preload + DecompressOnLoad. Touch every clip at
                 // StartGame as well so the first trigger pull cannot inherit deferred bundle work.
                 loaded.LoadAudioData();
-                clips.Add(loaded);
+                clips[i] = loaded;
             }
 
-            AudioClip[] pool = clips.ToArray();
-            FamilyCache[family] = pool;
-            return pool;
+            VariantCache[family] = clips;
+            return clips;
         }
 
         private static bool EnsureBundleLoaded()
@@ -113,13 +157,13 @@ namespace Y4NGZUpgrades.Weapons
             _loadAttempted = true;
             string sentinel = WeaponImpactAudioModel.AddressFor(WeaponImpactSoundFamily.Concrete, 0);
 
-            // Since the #292 rename to .armorybundle nothing else opens this file, so the loose
-            // LoadFromFile below is the normal route. The already-loaded probe is kept because it is
-            // cheap and because it makes a re-entrant load a no-op rather than a duplicate.
+            // Nothing else opens the .armorybundle file, so the loose LoadFromFile below is the
+            // normal route. The already-loaded probe is kept because it is cheap and because it
+            // makes a re-entrant load a no-op rather than a duplicate.
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
-                // LoadAsset on a streamed scene bundle throws (BetterArmory-public #1), and after a
-                // lobby cycle LethalLevelLoader keeps moon scene bundles in this list.
+                // LoadAsset on a streamed scene bundle throws, and after a lobby cycle
+                // LethalLevelLoader keeps moon scene bundles in this list.
                 if (loaded == null || loaded.isStreamedSceneAssetBundle)
                     continue;
 
@@ -130,7 +174,8 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 catch (System.Exception)
                 {
-                    // Foreign bundle in an unknown state — a probe miss, not an error.
+                    // Foreign bundle in an unknown state: its LoadAsset threw, which is no failure of
+                    // this bundle's own load (warned about below).
                     continue;
                 }
 

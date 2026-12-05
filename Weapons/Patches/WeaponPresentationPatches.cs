@@ -30,9 +30,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
         internal static void SetSpecialGrabAnimationBool_Prefix(
             PlayerControllerB __instance, bool setTrue, GrabbableObject currentItem)
         {
-            if (!setTrue && currentItem != null && __instance != null &&
-                currentItem == __instance.currentlyHeldObjectServer)
+            if (!setTrue && __instance != null &&
+                (currentItem == __instance.currentlyHeldObjectServer || currentItem == null))
+            {
                 PrepareHandoff(__instance);
+            }
         }
 
         private static void PrepareHandoff(PlayerControllerB player)

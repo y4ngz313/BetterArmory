@@ -32,9 +32,7 @@ namespace Y4NGZUpgrades.Weapons
         /// decision look like an omission to the next reader. Ethereal means intangible, which the
         /// Barber's clay visibly is not. This member draws the same thing both of those do today
         /// (nothing — see <c>WeaponImpactEffects.PlayCreatureImpact</c>), so it buys no visual
-        /// difference; it buys the ability to tell an answered question from an unasked one, in
-        /// code and in the log, where Inert reports <c>matchedOn=typeName</c> against Neutral's
-        /// <c>matchedOn=default</c>.
+        /// difference; it buys the ability to tell an answered question from an unasked one in code.
         /// </summary>
         Inert,
     }
@@ -66,9 +64,7 @@ namespace Y4NGZUpgrades.Weapons
     /// this repo has dumped them, so no vanilla creature is keyed on one — they all resolve by class
     /// name, which IS known. Guessing a vanilla display name buys nothing (the class-name lookup
     /// already catches it) and risks matching the wrong creature, which is the one failure mode this
-    /// table's whole design is trying to avoid. <see cref="LogClassification"/> reports what each
-    /// creature actually resolved as, so the real strings can be read off a run the way
-    /// <see cref="WeaponSurfaceClassifier.LogSurfaceTable"/> settled the surface tags.
+    /// table's whole design is trying to avoid.
     ///
     /// <b>No cache, for the same reason the surface classifier has none.</b> A lookup is two
     /// dictionary probes off a component reference the hit already carries.
@@ -90,8 +86,7 @@ namespace Y4NGZUpgrades.Weapons
         /// collide meaningfully, and a single table keeps every classification visible in one place
         /// rather than split across two that could disagree.
         ///
-        /// Ordinal, not ignore-case: these are authored identifiers, and an exact table that misses
-        /// reports the miss through <see cref="LogClassification"/>, where a forgiving one would
+        /// Ordinal, not ignore-case: these are authored identifiers, and a forgiving match would
         /// quietly absorb a typo.
         /// </summary>
         private static readonly Dictionary<string, ImpactMaterial> Table =
@@ -209,20 +204,11 @@ namespace Y4NGZUpgrades.Weapons
 
             string enemyName = enemy.enemyType != null ? enemy.enemyType.enemyName : null;
             if (!string.IsNullOrEmpty(enemyName) && Table.TryGetValue(enemyName, out ImpactMaterial byName))
-            {
-                LogClassification(enemyName, enemy, byName, "enemyName");
                 return byName;
-            }
 
-            string typeName = enemy.GetType().Name;
-            if (Table.TryGetValue(typeName, out ImpactMaterial byType))
-            {
-                LogClassification(enemyName, enemy, byType, "typeName");
-                return byType;
-            }
-
-            LogClassification(enemyName, enemy, ImpactMaterial.Neutral, "default");
-            return ImpactMaterial.Neutral;
+            return Table.TryGetValue(enemy.GetType().Name, out ImpactMaterial byType)
+                ? byType
+                : ImpactMaterial.Neutral;
         }
 
         /// <summary>
@@ -281,13 +267,13 @@ namespace Y4NGZUpgrades.Weapons
                 || collider.GetComponentInParent<Landmine>() != null;
         }
 
-        /// <summary>The insect green, before config. Authored, not measured: no arthropod in the
-        /// game bleeds on screen today, so this is a starting position for a live verdict rather
-        /// than a value derived from anything.</summary>
+        /// <summary>The insect green. Authored, not measured: no arthropod in the game bleeds on
+        /// screen today, so this is a starting position for a live verdict rather than a value
+        /// derived from anything.</summary>
         internal static readonly Color DefaultInsectTint = new Color(0.32f, 0.44f, 0.06f, 1f);
 
         /// <summary>
-        /// Per-material blood colours, overridable from config (bound in <c>Plugin.Awake</c>).
+        /// Per-material blood colours.
         ///
         /// <b>Flesh defaults to <see cref="Color.clear"/> and that is not "no blood".</b> Clear is
         /// the blood system's "draw the authored asset colour" sentinel. Human blood is already red
@@ -298,8 +284,7 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static Color FleshTint = Color.clear;
 
-        /// <summary>See <see cref="FleshTint"/>. Config-overridable; an empty config value keeps
-        /// <see cref="DefaultInsectTint"/>.</summary>
+        /// <summary>See <see cref="FleshTint"/>. Holds <see cref="DefaultInsectTint"/>.</summary>
         internal static Color InsectTint = DefaultInsectTint;
 
         /// <summary>
@@ -315,6 +300,11 @@ namespace Y4NGZUpgrades.Weapons
         {
             return material == ImpactMaterial.Flesh || material == ImpactMaterial.Insect;
         }
+
+        /// <summary>A material as a contact event carries it (#765): a byte this build does not
+        /// know (a newer host's material) reads as <see cref="ImpactMaterial.Neutral"/>, unjudged.</summary>
+        internal static ImpactMaterial FromWire(byte value) =>
+            value <= (byte)ImpactMaterial.Inert ? (ImpactMaterial)value : ImpactMaterial.Neutral;
 
         /// <summary>
         /// The colour a material bleeds (#120), or <see cref="Color.clear"/> for the bundle's
@@ -335,30 +325,6 @@ namespace Y4NGZUpgrades.Weapons
                 default:
                     return Color.clear;
             }
-        }
-
-        /// <summary>
-        /// Report how one creature classified, once per creature per session.
-        ///
-        /// Same job as <see cref="WeaponSurfaceClassifier.LogSurfaceTable"/>, and filed under the
-        /// same lesson: the surface families spent a session drawing the wrong material because the
-        /// authored tag strings had never been read off a running game. This table has the same
-        /// exposure — a creature whose <c>enemyName</c> and class name are both absent resolves to
-        /// Neutral and draws nothing, which is indistinguishable from the effect being broken. The
-        /// log line separates those two, and it names the exact string to add to the table.
-        ///
-        /// Keyed per creature rather than once overall, so one landing enumerates everything shot.
-        /// </summary>
-        private static void LogClassification(
-            string enemyName, EnemyAI enemy, ImpactMaterial material, string matchedOn)
-        {
-            string typeName = enemy.GetType().Name;
-            if (!WeaponVfxDiagnostics.Once("impact.creature." + typeName))
-                return;
-
-            WeaponVfxDiagnostics.Emit(
-                $"Creature impact material (#119). enemyName='{enemyName ?? "<null>"}' " +
-                $"type='{typeName}' material={material} matchedOn={matchedOn}.");
         }
     }
 }

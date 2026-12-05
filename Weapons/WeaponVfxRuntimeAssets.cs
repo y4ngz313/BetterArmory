@@ -10,26 +10,29 @@ namespace Y4NGZUpgrades.Weapons
     /// MuzzleFlashesImpacts pack in the HDRP authoring project.
     ///
     /// The bundle's materials are NOT the pack's originals. Those sit on URP Shader Graphs and render
-    /// magenta under Lethal Company's HDRP. The build script regenerates every one onto
+    /// magenta under Lethal Company's HDRP, so the build script regenerates every one onto a shader
+    /// HDRP renders. The additive glow and spark materials are on
     /// <c>Y4NGZ/WeaponVFX/ParticleUnlit</c>, a hand-authored shader whose HDRP compatibility was
     /// measured — compiled, rendered through a real HDRP camera, and confirmed to track its material
-    /// tint rather than being silently replaced by the error shader.
+    /// tint rather than being silently replaced by the error shader. The alpha-blended bullet-hole
+    /// decals, impact dust and muzzle smoke are on the lit transparent HDRP Shader Graph
+    /// <c>Y4NGZ/WeaponVFX/ParticleLit</c> so they receive scene light; debris chips are on
+    /// <c>HDRP/Lit</c>.
     ///
     /// RVFX's own MonoBehaviours are stripped at build time. Their assembly is not shipped, so a
     /// bundled prefab referencing them would deserialize with missing scripts; anything they did that
     /// matters is reimplemented here instead.
     ///
-    /// Follows the repo's loose-bundle runtime-asset loading pattern (previously established by the
-    /// retired Force Field runtime assets).
+    /// Follows the repo's loose-bundle runtime-asset loading pattern.
     /// </summary>
     internal static class WeaponVfxRuntimeAssets
     {
         /// <summary>
-        /// The extension is <c>.armorybundle</c>, not <c>.lethalbundle</c>, and must stay that way
-        /// (#292). LethalLevelLoader async-loads every <c>*.lethalbundle</c> under <c>plugins/</c> at
+        /// The extension is <c>.armorybundle</c>, not <c>.lethalbundle</c>, and must stay that way.
+        /// LethalLevelLoader async-loads every <c>*.lethalbundle</c> under <c>plugins/</c> at
         /// chainloader time regardless of whether the bundle carries LLL content — this one does not —
         /// which collided with our own synchronous load of the same file (duplicate-AssetBundle errors,
-        /// and with DiFFoZ Faster Load a main-menu softlock on second boot, Y4NGZCompany-public #2).
+        /// and with DiFFoZ Faster Load a main-menu softlock on second boot).
         /// </summary>
         internal const string BundleName = "y4ngz-upgrades-weaponvfx.armorybundle";
 
@@ -37,22 +40,30 @@ namespace Y4NGZUpgrades.Weapons
         internal const string MuzzleFlash02 = "Y4NGZ_MuzzleFlash_02";
         internal const string MuzzleFlash03 = "Y4NGZ_MuzzleFlash_03";
 
-        /// <summary>The "Default" surface family (issue #86) — concrete, and what every surface the
+        /// <summary>Pool key of the vanilla shotgun flare overlay. Not a bundle asset: the
+        /// overlay rents clones of <see cref="LoadVanillaFlareTemplate"/>.</summary>
+        internal const string VanillaShotgunFlare = "Vanilla_ShotgunFlare";
+
+        /// <summary>Child of vanilla <c>ShotgunItem.gunShootParticle</c> (<c>BulletParticle</c>,
+        /// render mode None, pellet trails) that carries the flame flipbook and, as its Lights
+        /// module template, the inactive <c>FlareLight</c>.</summary>
+        private const string VanillaFlareChildName = "BulletParticleFlare";
+
+        /// <summary>The "Default" surface family: concrete, and what every surface the
         /// classifier cannot name still draws.</summary>
         internal const string HitImpactConcrete01 = "Y4NGZ_HitImpact_Concrete_01";
         internal const string HitImpactConcrete02 = "Y4NGZ_HitImpact_Concrete_02";
 
-        /// <summary>Metal and wood (issue #140). Bundled once #118 gave the mod a real surface rule:
-        /// vanilla's own <c>footstepSurfaces</c> table names the material of the collider that was
-        /// hit, which is what vanilla melee has always classified against. Routing lives in
-        /// <see cref="WeaponImpactEffects.PlayShotImpacts"/>.</summary>
+        /// <summary>Metal and wood. Vanilla's own <c>footstepSurfaces</c> table names the material
+        /// of the collider that was hit, which is what vanilla melee has always classified against.
+        /// Routing lives in <see cref="WeaponImpactEffects.PlayShotImpacts"/>.</summary>
         internal const string HitImpactMetal01 = "Y4NGZ_HitImpact_Metal_01";
         internal const string HitImpactWood01 = "Y4NGZ_HitImpact_Wood_01";
         internal const string HitImpactWood02 = "Y4NGZ_HitImpact_Wood_02";
 
-        // RVFX Simple mesh-quad bullet holes (issue #85). Their URP materials are rebuilt onto
-        // the same HDRP-proven alpha-blended unlit shader as the particle effects; the texture
-        // carries the mark while MaterialPropertyBlock controls per-instance fade at runtime.
+        // RVFX Simple mesh-quad bullet holes. Their URP materials are rebuilt onto
+        // the lit transparent HDRP Shader Graph Y4NGZ/WeaponVFX/ParticleLit; the texture
+        // carries the mark while a MaterialPropertyBlock on _BaseColor fades each instance at runtime.
         internal const string BulletHoleDefault01 = "Y4NGZ_BulletHole_Default_01";
         internal const string BulletHoleDefault02 = "Y4NGZ_BulletHole_Default_02";
         internal const string BulletHoleDefault03 = "Y4NGZ_BulletHole_Default_03";
@@ -71,12 +82,14 @@ namespace Y4NGZUpgrades.Weapons
         internal const string BulletHoleWood05 = "Y4NGZ_BulletHole_Wood_05";
 
         /// <summary>
-        /// Every prefab the fire path can ask for on a first shot (#385): the three muzzle flashes
+        /// Every prefab the fire path can ask for on a first shot: the three muzzle flashes
         /// weapon configs choose between, the world-impact burst families in
         /// <see cref="WeaponImpactEffects"/> (the creature route reuses the metal burst), and the
-        /// bullet-hole families in <see cref="WeaponBulletHoleDecals"/>. <see cref="Prewarm"/> walks
+        /// bullet-hole families in <see cref="WeaponBulletHoleDecals"/>; and the chainsaw's three
+        /// looping contact effects (<see cref="ChainsawContactVfxRules"/>), which its first
+        /// world contact instantiates. <see cref="Prewarm"/> walks
         /// this list at round start so the bundle open and each prefab's deserialization land in the
-        /// load phase instead of on the first rendered gameplay frame that fires a gun.
+        /// load phase instead of on the first rendered gameplay frame that fires a gun or cuts a wall.
         /// </summary>
         internal static readonly string[] PrewarmAssetNames =
         {
@@ -102,9 +115,12 @@ namespace Y4NGZUpgrades.Weapons
             BulletHoleWood03,
             BulletHoleWood04,
             BulletHoleWood05,
+            ChainsawContactVfxRules.MetalPrefab,
+            ChainsawContactVfxRules.ConcretePrefab,
+            ChainsawContactVfxRules.WoodPrefab,
         };
 
-        /// <summary>A load slower than this is reported (#385). The first shot's hitch was about
+        /// <summary>A load slower than this is reported. The first shot's hitch was about
         /// half a second, so anything under a frame of budget is noise not worth a log line.</summary>
         private const double SlowLoadThresholdMs = 5d;
 
@@ -113,15 +129,10 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>Which bundle each prefab actually came from, recorded at resolve time.
         ///
-        /// This is not bookkeeping for its own sake. Before #292 the bundle was a
-        /// <c>.lethalbundle</c> and LethalLevelLoader auto-loaded it in the plugins folder before our
-        /// code ran, so <see cref="LoadFromAnyBundle"/> normally found the prefab in a bundle we never
-        /// opened — which worked by accident rather than by design, and eventually did not work at
-        /// all. Now that the file is a <c>.armorybundle</c> only our own <c>LoadFromFile</c> opens it,
-        /// so that is probed first and the already-loaded search is the fallback (#385: probing every
-        /// foreign bundle before our own put a try/catch <c>LoadAsset</c> per loaded bundle on the
-        /// first shot). Naming the source keeps which route actually ran observable rather than
-        /// assumed.</summary>
+        /// Only our own <c>LoadFromFile</c> opens the <c>.armorybundle</c>, so that is probed first and
+        /// the already-loaded search is the fallback (probing every foreign bundle before our own put a
+        /// try/catch <c>LoadAsset</c> per loaded bundle on the first shot). Naming the source keeps
+        /// which route actually ran observable rather than assumed.</summary>
         private static readonly Dictionary<string, string> SourceByAsset =
             new Dictionary<string, string>();
 
@@ -129,6 +140,24 @@ namespace Y4NGZUpgrades.Weapons
         private static bool _loadAttempted;
         private static bool _loadSucceeded;
         private static float _nextMissingLogAt;
+
+        private static GameObject _vanillaFlareTemplate;
+        private static bool _vanillaFlareLookupAttempted;
+        private static bool _vanillaFlareWarningLogged;
+
+        /// <summary>Renderer cap on one flare particle, as a fraction of the viewport. Vanilla's
+        /// 0.5 is far too large for a camera tens of centimetres behind the muzzle; see
+        /// <see cref="BuildVanillaFlareTemplate"/>.</summary>
+        private const float VanillaFlareMaxParticleSize = 0.12f;
+
+        /// <summary>The flare's largest authored start size, captured when the template is built
+        /// (1 until then, which also covers a template that never resolved).</summary>
+        internal static float VanillaFlareStartSizeMax { get; private set; } = 1f;
+
+        /// <summary>The flare's Lights module intensity multiplier as vanilla authored it, captured
+        /// once so every shot's flare light starts from vanilla's own brightness, never a previous
+        /// shot's value.</summary>
+        internal static float VanillaFlareBaseLightIntensity { get; private set; } = 1f;
 
         /// <summary>Name of the bundle a prefab resolved from, or null if it never resolved.</summary>
         internal static string SourceFor(string assetName)
@@ -140,7 +169,7 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Open the bundle and resolve every prefab in <see cref="PrewarmAssetNames"/> off the fire
-        /// path (#385). Idempotent: a second call is cache hits only. Never throws for a missing or
+        /// path. Idempotent: a second call is cache hits only. Never throws for a missing or
         /// unreadable bundle — the per-asset warning in <see cref="LoadPrefab"/> already covers
         /// that, rate-limited — and returns how many prefabs resolved so the caller can decide
         /// whether instance warm-up is worth attempting.
@@ -169,7 +198,156 @@ namespace Y4NGZUpgrades.Weapons
                     $"in {elapsedMs:F1} ms; the first shot will retry the missing ones.");
             }
 
+            // Same moment, and the one retry point for a vanilla flare lookup that failed.
+            _vanillaFlareLookupAttempted = false;
+            LoadVanillaFlareTemplate();
+
             return loaded;
+        }
+
+        /// <summary>
+        /// The private, inactive template the vanilla flare overlay rents clones of, or null
+        /// when vanilla's flare could not be found. Built once from the vanilla shotgun prefab's
+        /// <c>gunShootParticle</c> child <see cref="VanillaFlareChildName"/> (the flare and its
+        /// <c>FlareLight</c>, never the pellet root). The vanilla prefab is only read, never changed.
+        /// A failed lookup is tried once and then latched until the next <see cref="Prewarm"/>, so
+        /// the fire path never repeats a <c>Resources.FindObjectsOfTypeAll</c> scan per shot. The
+        /// template lives for the process, like the bundle prefabs in <see cref="PrefabCache"/>,
+        /// which nothing clears either.
+        /// </summary>
+        internal static GameObject LoadVanillaFlareTemplate()
+        {
+            if (_vanillaFlareTemplate != null)
+                return _vanillaFlareTemplate;
+
+            if (_vanillaFlareLookupAttempted)
+                return null;
+
+            _vanillaFlareLookupAttempted = true;
+            try
+            {
+                _vanillaFlareTemplate = BuildVanillaFlareTemplate();
+            }
+            catch (System.Exception e)
+            {
+                _vanillaFlareTemplate = null;
+                WarnVanillaFlareOnce("building its template threw: " + e.Message);
+            }
+
+            return _vanillaFlareTemplate;
+        }
+
+        private static GameObject BuildVanillaFlareTemplate()
+        {
+            ShotgunItem shotgun = NativeWeaponRegistry.FindVanillaShotgunPrefab();
+            ParticleSystem pelletRoot = shotgun != null ? shotgun.gunShootParticle : null;
+            if (pelletRoot == null)
+            {
+                WarnVanillaFlareOnce(shotgun == null
+                    ? "no vanilla shotgun prefab resolved"
+                    : "the vanilla shotgun has no gunShootParticle");
+                return null;
+            }
+
+            ParticleSystem flare = FindVanillaFlare(pelletRoot);
+            if (flare == null)
+            {
+                WarnVanillaFlareOnce($"'{pelletRoot.name}' has no child particle system that renders");
+                return null;
+            }
+
+            // A private clone: per-shot instances copy this, so nothing ever touches the prefab.
+            GameObject template = Object.Instantiate(flare.gameObject);
+            // An unparented Instantiate of a prefab child can bake the parent chain's world scale;
+            // the flare's Local scaling mode reads only its own localScale, so restore that.
+            template.transform.localPosition = Vector3.zero;
+            template.transform.localRotation = Quaternion.identity;
+            template.transform.localScale = flare.transform.localScale;
+
+            // Capture the two numbers placement and the light dial need, ONCE, from the vanilla
+            // flare itself: the per-shot path never reads a MinMaxCurve or a module struct for them.
+            VanillaFlareStartSizeMax = ReadStartSizeMax(flare);
+            VanillaFlareBaseLightIntensity = flare.lights.intensityMultiplier;
+
+            // Vanilla lets one particle grow to half the viewport (renderer maxParticleSize 0.5) —
+            // right for a shotgun seen from across a room, but from the FP camera, tens of
+            // centimetres behind the muzzle, a single billboard then fills the screen and hides the
+            // gun and hand (an orange unlit blob over the whole pistol for
+            // ~130 ms). Clamp the template's renderer; the size over life curve still shapes the
+            // flame, it just cannot exceed this fraction of the viewport. The prefab is untouched.
+            ParticleSystemRenderer flareRenderer = template.GetComponent<ParticleSystemRenderer>();
+            if (flareRenderer != null)
+                flareRenderer.maxParticleSize = VanillaFlareMaxParticleSize;
+
+            template.SetActive(false);
+            template.name = "Y4NGZ_VanillaShotgunFlare_Template";
+            Object.DontDestroyOnLoad(template);
+            template.hideFlags = HideFlags.HideAndDontSave;
+
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZWeaponVfx] Vanilla shotgun flare template built from '{flare.name}' " +
+                $"(child of '{pelletRoot.name}').");
+            return template;
+        }
+
+        /// <summary>The flare's largest authored start size (metres at unit transform scale), the
+        /// number placement multiplies by the transform scale to find how far a billboard reaches.
+        /// Constant and two-constant curves read their max; a curve mode reads its multiplier.</summary>
+        private static float ReadStartSizeMax(ParticleSystem flare)
+        {
+            ParticleSystem.MinMaxCurve startSize = flare.main.startSize;
+            float max;
+            switch (startSize.mode)
+            {
+                case ParticleSystemCurveMode.Constant:
+                    max = startSize.constant;
+                    break;
+                case ParticleSystemCurveMode.TwoConstants:
+                    max = startSize.constantMax;
+                    break;
+                default:
+                    max = startSize.curveMultiplier;
+                    break;
+            }
+
+            return max > 0f ? max : 1f;
+        }
+
+        /// <summary>The flare by name; failing that, the first child system that actually draws
+        /// (the pellet root's render mode is None).</summary>
+        private static ParticleSystem FindVanillaFlare(ParticleSystem pelletRoot)
+        {
+            ParticleSystem[] systems = pelletRoot.GetComponentsInChildren<ParticleSystem>(true);
+            ParticleSystem fallback = null;
+            for (int i = 0; i < systems.Length; i++)
+            {
+                ParticleSystem candidate = systems[i];
+                if (candidate == null || candidate == pelletRoot)
+                    continue;
+
+                if (candidate.name == VanillaFlareChildName)
+                    return candidate;
+
+                if (fallback == null)
+                {
+                    ParticleSystemRenderer renderer = candidate.GetComponent<ParticleSystemRenderer>();
+                    if (renderer != null && renderer.renderMode != ParticleSystemRenderMode.None)
+                        fallback = candidate;
+                }
+            }
+
+            return fallback;
+        }
+
+        private static void WarnVanillaFlareOnce(string reason)
+        {
+            if (_vanillaFlareWarningLogged)
+                return;
+
+            _vanillaFlareWarningLogged = true;
+            Plugin.Log?.LogWarning(
+                $"[Y4NGZWeaponVfx] Vanilla muzzle flare unavailable: {reason}. Better Armory firearms " +
+                "show only their own muzzle flash; the lookup retries at the next round start. Logged once.");
         }
 
         internal static GameObject LoadPrefab(string assetName)
@@ -210,24 +388,43 @@ namespace Y4NGZUpgrades.Weapons
             return null;
         }
 
+        /// <summary>
+        /// <see cref="LoadPrefab"/> without the missing-asset warning, for a prefab that is allowed
+        /// not to exist yet: the melee-mark art ships in a later bundle, and the decal runtime
+        /// probes for it once per shape and family before falling back to bullet-hole art. Only
+        /// Better Armory's own bundle is probed: the mark art can only ship there, and a miss must
+        /// not cost a walk of every loaded bundle in a large modpack. A hit is cached and sourced
+        /// as <see cref="LoadPrefab"/> would.
+        /// </summary>
+        internal static GameObject TryLoadPrefabQuiet(string assetName)
+        {
+            if (string.IsNullOrWhiteSpace(assetName))
+                return null;
+
+            if (PrefabCache.TryGetValue(assetName, out GameObject cached) && cached != null)
+                return cached;
+
+            GameObject prefab = LoadFromOwnBundle(assetName);
+            if (prefab != null)
+                PrefabCache[assetName] = prefab;
+
+            return prefab;
+        }
+
         private static GameObject LoadFromAnyBundle(string assetName)
         {
-            // Our own bundle first. It is where every prefab actually lives since #292, so the
-            // foreign-bundle walk below only runs when it genuinely missed (#385).
-            EnsureBundleLoaded();
-            GameObject own = _bundle != null ? _bundle.LoadAsset<GameObject>(assetName) : null;
+            // Our own bundle first. It is where every prefab actually lives, so the
+            // foreign-bundle walk below only runs when it genuinely missed.
+            GameObject own = LoadFromOwnBundle(assetName);
             if (own != null)
-            {
-                SourceByAsset[assetName] = "LoadFromFile:" + _bundle.name;
                 return own;
-            }
 
             foreach (AssetBundle loaded in AssetBundle.GetAllLoadedAssetBundles())
             {
                 // LoadAsset on a streamed scene bundle throws InvalidOperationException, and after
                 // a lobby cycle LethalLevelLoader keeps moon scene bundles in this list — which
                 // aborted the whole resolve and, unhandled, cancelled the shot's ballistics
-                // (BetterArmory-public #1: animation and sound but no pellets after rejoining).
+                // (animation and sound but no pellets after rejoining).
                 if (loaded == null || loaded.isStreamedSceneAssetBundle || loaded == _bundle)
                     continue;
 
@@ -238,7 +435,8 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 catch (System.Exception)
                 {
-                    // Foreign bundle — another mod's, in an unknown state. A probe miss, not an error.
+                    // Foreign bundle — another mod's, in an unknown state. A probe miss, not an error:
+                    // an own-bundle failure surfaces as LoadPrefab's missing-asset warning.
                     continue;
                 }
 
@@ -250,6 +448,17 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             return null;
+        }
+
+        /// <summary>Better Armory's own VFX bundle only; records the source on a hit.</summary>
+        private static GameObject LoadFromOwnBundle(string assetName)
+        {
+            EnsureBundleLoaded();
+            GameObject own = _bundle != null ? _bundle.LoadAsset<GameObject>(assetName) : null;
+            if (own != null)
+                SourceByAsset[assetName] = "LoadFromFile:" + _bundle.name;
+
+            return own;
         }
 
         private static double ElapsedMs(long startedTimestamp)

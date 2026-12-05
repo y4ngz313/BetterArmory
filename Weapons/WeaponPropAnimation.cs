@@ -17,8 +17,8 @@ namespace Y4NGZUpgrades.Weapons
     /// <b>Everything structural is decided at build time.</b> <c>BuildY4NGZM1911Bundle</c> places the
     /// <see cref="Animator"/> on the node the clip paths are relative to, proves every curve binds to
     /// a real transform, and proves the slide travels 4 cm by sampling it. So this class does not
-    /// search, guess or repair: it looks for the Animator the bundle promised, and reports it once if
-    /// it is not there. A weapon whose model fell back to the placeholder box has no Animator at all,
+    /// search, guess or repair: it looks for the Animator the bundle promised, and attaches nothing
+    /// without one. A weapon whose model fell back to the placeholder box has no Animator at all,
     /// which is not an error — the box has no moving parts.
     ///
     /// <b>Cosmetic, therefore local.</b> Driven from <c>ApplyShot</c>, which already runs on every
@@ -27,8 +27,6 @@ namespace Y4NGZUpgrades.Weapons
     /// </summary>
     internal sealed class WeaponPropAnimation : MonoBehaviour
     {
-        private const string LogPrefix = "[Y4NGZPropAnim]";
-
         // Mirrors the state names BuildY4NGZM1911Bundle authors into the controller. Renaming one
         // side silently stops the prop moving, so HasState is checked at attach time rather than
         // trusting the pair to stay in step.
@@ -50,11 +48,58 @@ namespace Y4NGZUpgrades.Weapons
             Animator.StringToHash("Reload4"),
         };
 
+        // Trigger parameters authored by opted-in world-prop controllers instead of direct state
+        // playback. FireOut keeps priority for launcher controllers (BA_RPG7_World, #531);
+        // other trigger controllers may use Fire. Weapons that do not opt in keep the state path.
+        private const string FireOutTrigger = "FireOut";
+        private const string FireTrigger = "Fire";
+        private const string ReloadTrigger = "Reload";
+        private static readonly int FireOutTriggerHash = Animator.StringToHash(FireOutTrigger);
+        private static readonly int FireTriggerHash = Animator.StringToHash(FireTrigger);
+        private static readonly int ReloadTriggerHash = Animator.StringToHash(ReloadTrigger);
+
+        /// <summary>Descendant whose renderers show the rocket seated in the tube (#531).</summary>
+        internal const string RocketSeatName = "RocketSeat";
+        /// <summary>While the seat's renderers are unresolved, <see cref="SetRocketSeatVisible"/>
+        /// searches for them no sooner than this (unscaled time) after the last miss.</summary>
+        private const float RocketSeatRetrySeconds = 0.5f;
+
+        // Layer-0 states of a launcher world prop (BA_RPG7_Prop, #531). Only FireOut parks the
+        // rocket out of the tube; Hold and Reload keep it on the seat. Checked with HasState on
+        // first use (EnsureLauncherRocketSeated) rather than trusted.
+        private const string LauncherHoldState = "Hold";
+        private const string LauncherReloadState = "Reload";
+        private const string LauncherFireOutState = "FireOut";
+        private static readonly int LauncherHoldHash = Animator.StringToHash(LauncherHoldState);
+        private static readonly int LauncherReloadHash = Animator.StringToHash(LauncherReloadState);
+        private static readonly int LauncherFireOutHash = Animator.StringToHash(LauncherFireOutState);
+
         private Animator _animator;
         private float _fireLength = 0.05f;
         private bool _hasLocked;
         private bool _hasReloadEmpty;
+        private bool _hasRest;
+        private bool _hasFireOutTrigger;
+        private bool _hasReloadTrigger;
+        /// <summary>The fire dispatch selected once from the asset opt-in and Trigger parameters.</summary>
+        private WeaponPropFireMode _fireMode;
         private readonly bool[] _hasReloadRounds = new bool[5];
+        private Renderer[] _rocketSeatRenderers;
+        /// <summary>The <c>Time.unscaledTime</c> before which a missing seat is not searched for again.</summary>
+        private float _rocketSeatRetryAt;
+        /// <summary>The seat state <see cref="SetRocketSeatVisible"/> last wrote in full, valid once
+        /// the seat's renderers are resolved.</summary>
+        private bool _rocketSeatWantedVisible;
+        /// <summary>The <c>RocketSeat</c> transform, resolved only for <see cref="DescribeRocketSeat"/>.</summary>
+        private Transform _rocketSeatTransform;
+        private bool _launcherStatesResolved;
+        /// <summary>The controller has the <c>Hold</c>, <c>Reload</c> and <c>FireOut</c> states.</summary>
+        private bool _hasLauncherStates;
+        /// <summary>Length of the controller's <c>*_Reload</c> clip in seconds; 0 when it has none.</summary>
+        private float _launcherReloadClipLength;
+        /// <summary><see cref="EnsureLauncherRocketSeated"/> has corrected the current <c>FireOut</c>
+        /// entry; cleared once layer 0 is in any other state, and by each new <c>FireOut</c> trigger.</summary>
+        private bool _launcherSeatCorrected;
         private Coroutine _lockRoutine;
         /// <summary>The reload state <see cref="PlayReload"/> started when it is the take for exactly
         /// the transaction being reloaded, else 0. The clock <see cref="TryGetReloadClipSeconds"/>
@@ -65,6 +110,14 @@ namespace Y4NGZUpgrades.Weapons
         /// frame, it still reports the state it was in before, which after a back-to-back reload can
         /// be the same take far into its playhead.</summary>
         private int _reloadClockFrame = -1;
+        /// <summary>Bool parameters <see cref="SetBool"/> has looked up, by name: the parameter's
+        /// hash, or <see cref="MissingParameter"/> when the controller has no Bool of that name
+        /// (#531 chainsaw <c>Revving</c>).</summary>
+        private System.Collections.Generic.Dictionary<string, int> _boolParameters;
+        /// <summary>Trigger parameters <see cref="SetTrigger"/> has looked up, the same way
+        /// (#531 chainsaw <c>Pull</c>).</summary>
+        private System.Collections.Generic.Dictionary<string, int> _triggerParameters;
+        private const int MissingParameter = 0;
 
         /// <summary>
         /// Attach to a live weapon, or return null when this weapon has no animated prop. Null is a
@@ -78,13 +131,7 @@ namespace Y4NGZUpgrades.Weapons
 
             Animator animator = weapon.GetComponentInChildren<Animator>(true);
             if (animator == null)
-            {
-                if (WeaponVfxDiagnostics.Once("propanim.none." + weapon.ConfigId))
-                    WeaponVfxDiagnostics.Emit(
-                        $"{LogPrefix} '{weapon.ConfigId}' mounted no Animator. Expected when the model " +
-                        "bundle is missing and the placeholder box is showing; a bug otherwise.");
                 return null;
-            }
 
             var prop = weapon.gameObject.AddComponent<WeaponPropAnimation>();
             prop._animator = animator;
@@ -106,22 +153,239 @@ namespace Y4NGZUpgrades.Weapons
                 }
             }
 
+            prop._hasRest = animator.HasState(0, RestHash);
             prop._hasLocked = animator.HasState(0, LockedHash);
             prop._hasReloadEmpty = animator.HasState(0, ReloadEmptyHash);
             for (int rounds = 1; rounds <= 4; rounds++)
                 prop._hasReloadRounds[rounds] = animator.HasState(0, ReloadRoundHashes[rounds]);
 
-            if (WeaponVfxDiagnostics.Once("propanim.attach." + weapon.ConfigId))
-                WeaponVfxDiagnostics.Emit(
-                    $"{LogPrefix} '{weapon.ConfigId}' animator on '{animator.gameObject.name}' " +
-                    $"controller='{(controller != null ? controller.name : "NULL")}' " +
-                    $"clips={(controller != null ? controller.animationClips.Length : 0)} " +
-                    $"hasRest={animator.HasState(0, RestHash)} hasFire={animator.HasState(0, FireHash)} " +
-                    $"hasLocked={prop._hasLocked} hasReloadEmpty={prop._hasReloadEmpty} " +
-                    $"reloadRounds={prop.CountReloadRoundStates()}/4 " +
-                    $"fireLength={prop._fireLength:F3}s.");
+            // Opt-in: a controller that merely happens to have a trigger of the same name never
+            // leaves the state-name path.
+            WeaponModelAssetSet assets = WeaponModelRuntimeAssets.ById(weapon.ConfigId);
+            bool worldPropUsesTriggers = assets != null && assets.WorldPropUsesTriggers;
+            bool hasFireTrigger = false;
+            if (worldPropUsesTriggers)
+            {
+                foreach (AnimatorControllerParameter parameter in animator.parameters)
+                {
+                    if (parameter.type != AnimatorControllerParameterType.Trigger)
+                        continue;
+                    if (parameter.nameHash == FireOutTriggerHash)
+                        prop._hasFireOutTrigger = true;
+                    else if (parameter.nameHash == ReloadTriggerHash)
+                        prop._hasReloadTrigger = true;
+                    else if (parameter.nameHash == FireTriggerHash)
+                        hasFireTrigger = true;
+                }
+            }
+            prop._fireMode = WeaponPropFireModeRules.Choose(
+                worldPropUsesTriggers, prop._hasFireOutTrigger, hasFireTrigger);
 
             return prop;
+        }
+
+        /// <summary>
+        /// Show or hide the rocket seated in the tube: every renderer under the descendant named
+        /// exactly <c>RocketSeat</c> (#531). Uses <see cref="Renderer.forceRenderingOff"/>, not
+        /// <c>enabled</c>, so it composes with vanilla's pocketing and the first-person hide of
+        /// the held model, which both write <c>enabled</c> and restore it later. The full state is
+        /// written only when <paramref name="visible"/> flips or the renderers were just resolved.
+        /// On any other frame only the hide direction is repaired: while hidden, a renderer some
+        /// other writer turned back on is forced off again. Showing is never re-applied, because
+        /// Y4NGZUpgrades' Camo Shell cloak hides a cloaked holder's item renderers through the same
+        /// flag on observers and must win. While the seat is not found (the model can mount after
+        /// this component) it is searched for again at most every
+        /// <see cref="RocketSeatRetrySeconds"/>; a model without a <c>RocketSeat</c> therefore
+        /// costs one hierarchy walk per interval and is otherwise ignored.
+        /// </summary>
+        internal void SetRocketSeatVisible(bool visible)
+        {
+            bool resolved = false;
+            if (_rocketSeatRenderers == null)
+            {
+                float now = Time.unscaledTime;
+                if (now < _rocketSeatRetryAt)
+                    return;
+                _rocketSeatRenderers = FindRocketSeatRenderers(transform);
+                if (_rocketSeatRenderers == null)
+                {
+                    _rocketSeatRetryAt = now + RocketSeatRetrySeconds;
+                    return;
+                }
+                resolved = true;
+            }
+
+            if (resolved || visible != _rocketSeatWantedVisible)
+            {
+                _rocketSeatWantedVisible = visible;
+                ApplyRocketSeatVisible(_rocketSeatRenderers, visible);
+            }
+            else if (!visible)
+            {
+                ApplyRocketSeatVisible(_rocketSeatRenderers, false);
+            }
+        }
+
+        /// <summary>Renderers under the first descendant of <paramref name="root"/> named exactly
+        /// <see cref="RocketSeatName"/>, or null when there is no such descendant or it carries no
+        /// renderer. Shared with the first-person prop.</summary>
+        internal static Renderer[] FindRocketSeatRenderers(Transform root)
+        {
+            Transform seat = FindDescendantByExactName(root, RocketSeatName);
+            if (seat == null)
+                return null;
+
+            Renderer[] renderers = seat.GetComponentsInChildren<Renderer>(true);
+            return renderers.Length > 0 ? renderers : null;
+        }
+
+        /// <summary>Sets <see cref="Renderer.forceRenderingOff"/> to <c>!visible</c> on every live
+        /// renderer whose flag differs. Shared with the first-person prop.</summary>
+        internal static void ApplyRocketSeatVisible(Renderer[] renderers, bool visible)
+        {
+            bool forcedOff = !visible;
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                Renderer renderer = renderers[i];
+                if (renderer != null && renderer.forceRenderingOff != forcedOff)
+                    renderer.forceRenderingOff = forcedOff;
+            }
+        }
+
+        /// <summary>
+        /// Launcher world props only (both the <c>FireOut</c> and <c>Reload</c> triggers, and the
+        /// <c>Hold</c>, <c>Reload</c> and <c>FireOut</c> states on layer 0): when the seat shows
+        /// (<paramref name="seatVisible"/>) but the prop still rests in <c>FireOut</c>, the only take
+        /// that parks the rocket out of the tube, because its <c>Reload</c> trigger was lost, jump it
+        /// back onto a seated pose. While <paramref name="reloading"/> that is the reload take at
+        /// <paramref name="reloadClipSeconds"/> of clip time, else <c>Hold</c>; see
+        /// <see cref="RocketRules.ResolveSeatPoseCorrection"/>. A latched <c>Reload</c> trigger is
+        /// cleared first so it cannot replay the take afterwards. At most once per <c>FireOut</c>
+        /// entry: the correction latches until layer 0 is seen in another state or
+        /// <see cref="PlayFire"/> sets a new <c>FireOut</c> trigger, so something else holding the
+        /// prop in <c>FireOut</c> costs one <c>Play</c> and one receipt, not one per frame. True when
+        /// the prop was corrected. Cosmetic and local, like everything else here.
+        /// </summary>
+        internal bool EnsureLauncherRocketSeated(bool seatVisible, bool reloading, float reloadClipSeconds)
+        {
+            if (!_hasFireOutTrigger || !_hasReloadTrigger || _animator == null
+                || !_animator.isActiveAndEnabled || !_animator.isInitialized || !ResolveLauncherStates())
+            {
+                _launcherSeatCorrected = false;
+                return false;
+            }
+
+            // Read even while the seat is hidden, so the latch clears on the first frame the prop
+            // is out of FireOut, whatever the seat shows then.
+            bool rocketOut = _animator.GetCurrentAnimatorStateInfo(0).shortNameHash == LauncherFireOutHash;
+            if (!rocketOut)
+                _launcherSeatCorrected = false;
+            if (_launcherSeatCorrected)
+                return false;
+
+            switch (RocketRules.ResolveSeatPoseCorrection(seatVisible, rocketOut, _animator.IsInTransition(0), reloading))
+            {
+                case RocketSeatPoseCorrection.Reload:
+                    _animator.ResetTrigger(ReloadTriggerHash);
+                    _animator.Play(
+                        LauncherReloadHash, 0,
+                        RocketRules.ReloadPoseNormalizedTime(reloadClipSeconds, _launcherReloadClipLength));
+                    _launcherSeatCorrected = true;
+                    return true;
+
+                case RocketSeatPoseCorrection.Hold:
+                    _animator.ResetTrigger(ReloadTriggerHash);
+                    _animator.Play(LauncherHoldHash, 0, 0f);
+                    _launcherSeatCorrected = true;
+                    return true;
+
+                default:
+                    return false;
+            }
+        }
+
+        /// <summary>Whether the controller has the three launcher states, and the length of its
+        /// <c>*_Reload</c> clip, both looked up once on an initialised Animator and cached.</summary>
+        private bool ResolveLauncherStates()
+        {
+            if (_launcherStatesResolved)
+                return _hasLauncherStates;
+
+            _launcherStatesResolved = true;
+            _hasLauncherStates = _animator.HasState(0, LauncherHoldHash)
+                && _animator.HasState(0, LauncherReloadHash)
+                && _animator.HasState(0, LauncherFireOutHash);
+            _launcherReloadClipLength = 0f;
+            RuntimeAnimatorController controller = _animator.runtimeAnimatorController;
+            if (controller != null)
+            {
+                foreach (AnimationClip clip in controller.animationClips)
+                {
+                    if (clip != null && clip.name.EndsWith("_Reload", System.StringComparison.Ordinal))
+                    {
+                        _launcherReloadClipLength = clip.length;
+                        break;
+                    }
+                }
+            }
+
+            return _hasLauncherStates;
+        }
+
+        /// <summary>
+        /// One line describing the world seat for the RPG-7's seat receipt: the prop's layer-0
+        /// state, the seat's first renderer's flags, and the local position of the seat's parent
+        /// (the <c>Rocket</c> bone the takes move). Allocates; call only when something changed.
+        /// </summary>
+        internal string DescribeRocketSeat()
+        {
+            string state = "other";
+            bool inTransition = false;
+            if (_animator != null && _animator.isActiveAndEnabled && _animator.isInitialized)
+            {
+                int hash = _animator.GetCurrentAnimatorStateInfo(0).shortNameHash;
+                if (hash == LauncherHoldHash)
+                    state = LauncherHoldState;
+                else if (hash == LauncherReloadHash)
+                    state = LauncherReloadState;
+                else if (hash == LauncherFireOutHash)
+                    state = LauncherFireOutState;
+                inTransition = _animator.IsInTransition(0);
+            }
+
+            Renderer first = _rocketSeatRenderers != null ? _rocketSeatRenderers[0] : null;
+            string renderers = _rocketSeatRenderers != null ? _rocketSeatRenderers.Length.ToString() : "none";
+            string forcedOff = first != null ? first.forceRenderingOff.ToString() : "-";
+            string enabled = first != null ? first.enabled.ToString() : "-";
+
+            if (_rocketSeatTransform == null)
+                _rocketSeatTransform = FindDescendantByExactName(transform, RocketSeatName);
+            Transform rocket = _rocketSeatTransform != null ? _rocketSeatTransform.parent : null;
+            string rocketLocal = rocket != null ? rocket.localPosition.ToString("F3") : "none";
+
+            return $"state={state} inTransition={inTransition} renderers={renderers} " +
+                $"forcedOff={forcedOff} enabled={enabled} rocketLocal={rocketLocal}";
+        }
+
+        /// <summary>First descendant of <paramref name="root"/> named exactly <paramref name="name"/>
+        /// (ordinal, depth-first), or null. Shared with <see cref="Y4NGZWeaponBase"/>'s rocket anchors.</summary>
+        internal static Transform FindDescendantByExactName(Transform root, string name)
+        {
+            if (root == null)
+                return null;
+
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform child = root.GetChild(i);
+                if (string.Equals(child.name, name, System.StringComparison.Ordinal))
+                    return child;
+
+                Transform found = FindDescendantByExactName(child, name);
+                if (found != null)
+                    return found;
+            }
+
+            return null;
         }
 
         /// <summary>
@@ -141,6 +405,24 @@ namespace Y4NGZUpgrades.Weapons
             CancelPendingLock();
             _reloadClockState = 0;
             _animator.speed = 1f;
+            if (_fireMode == WeaponPropFireMode.FireOutTrigger)
+            {
+                // Launcher controllers: the FireOut trigger owns the whole shot. A stale reload
+                // trigger left latched would otherwise replay the reload after the launch. Each
+                // new FireOut entry re-arms the seat guard (EnsureLauncherRocketSeated), even one
+                // the Animator takes in the same update as the last correction.
+                if (_hasReloadTrigger)
+                    _animator.ResetTrigger(ReloadTriggerHash);
+                _animator.SetTrigger(FireOutTriggerHash);
+                _launcherSeatCorrected = false;
+                return;
+            }
+            if (_fireMode == WeaponPropFireMode.FireTrigger)
+            {
+                _animator.SetTrigger(FireTriggerHash);
+                return;
+            }
+
             _animator.Play(FireHash, 0, 0f);
 
             if (lockSlideBack && _hasLocked)
@@ -166,6 +448,16 @@ namespace Y4NGZUpgrades.Weapons
             _reloadPlaybackSpeed = playbackSpeed;
             _reloadClockFrame = Time.frameCount;
             _animator.speed = playbackSpeed;
+            if (_hasReloadTrigger)
+            {
+                // One authored reload for both cases. No state is tracked as the reload clock, so
+                // TryGetReloadClipSeconds reports false and the caller keeps its own timer.
+                if (_hasFireOutTrigger)
+                    _animator.ResetTrigger(FireOutTriggerHash);
+                _animator.SetTrigger(ReloadTriggerHash);
+                return;
+            }
+
             if (wasEmpty && _hasReloadEmpty)
             {
                 _animator.Play(ReloadEmptyHash, 0, 0f);
@@ -220,7 +512,80 @@ namespace Y4NGZUpgrades.Weapons
             CancelPendingLock();
             _reloadClockState = 0;
             _animator.speed = 1f;
+            // A trigger-driven controller returns to its idle state on its own; it may have no
+            // Rest state, and playing a missing state only logs an Animator warning.
+            if (_hasReloadTrigger && !_hasRest)
+                return;
             _animator.Play(RestHash, 0, 0f);
+        }
+
+        /// <summary>
+        /// Set an authored Animator bool, such as the chainsaw's <c>Revving</c> (#531). Only a
+        /// controller that declares a Bool parameter of exactly that name is touched: setting an
+        /// undeclared parameter makes the Animator log a warning every call, and the caller drives
+        /// this every time its state changes. The parameter scan is done once per name, the same
+        /// way <see cref="Attach"/> detects the launcher triggers; a controller that is not
+        /// initialised yet (its parameters read empty) is scanned again on the next call rather
+        /// than cached as missing. Returns true only when the value was written, so a caller that
+        /// skips repeats can retry until the controller is ready.
+        /// </summary>
+        internal bool SetBool(string name, bool value)
+        {
+            if (!TryResolveParameter(ref _boolParameters, name, AnimatorControllerParameterType.Bool, out int hash))
+                return false;
+
+            _animator.SetBool(hash, value);
+            return true;
+        }
+
+        /// <summary>
+        /// Fire an authored Animator trigger, such as the chainsaw world prop's <c>Pull</c> (#531),
+        /// under the same rules as <see cref="SetBool"/>: only a controller that declares a Trigger
+        /// parameter of exactly that name is touched, the lookup is done once per name and cached
+        /// (present or missing), and false means nothing was set.
+        /// </summary>
+        internal bool SetTrigger(string name)
+        {
+            if (!TryResolveParameter(ref _triggerParameters, name, AnimatorControllerParameterType.Trigger, out int hash))
+                return false;
+
+            _animator.SetTrigger(hash);
+            return true;
+        }
+
+        /// <summary>The hash of the <paramref name="type"/> parameter named
+        /// <paramref name="name"/>, scanned once and cached in <paramref name="cache"/>; a
+        /// controller that is not initialised yet is scanned again on the next call.</summary>
+        private bool TryResolveParameter(
+            ref System.Collections.Generic.Dictionary<string, int> cache,
+            string name,
+            AnimatorControllerParameterType type,
+            out int hash)
+        {
+            hash = MissingParameter;
+            if (_animator == null || string.IsNullOrEmpty(name))
+                return false;
+
+            cache ??= new System.Collections.Generic.Dictionary<string, int>(System.StringComparer.Ordinal);
+            if (!cache.TryGetValue(name, out hash))
+            {
+                if (!_animator.isInitialized)
+                    return false;
+
+                hash = MissingParameter;
+                int wanted = Animator.StringToHash(name);
+                foreach (AnimatorControllerParameter parameter in _animator.parameters)
+                {
+                    if (parameter.type == type && parameter.nameHash == wanted)
+                    {
+                        hash = wanted;
+                        break;
+                    }
+                }
+                cache[name] = hash;
+            }
+
+            return hash != MissingParameter;
         }
 
         private IEnumerator LockAfterFire()
@@ -237,17 +602,6 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             StopCoroutine(_lockRoutine);
             _lockRoutine = null;
-        }
-
-        private int CountReloadRoundStates()
-        {
-            int count = 0;
-            for (int rounds = 1; rounds <= 4; rounds++)
-            {
-                if (_hasReloadRounds[rounds])
-                    count++;
-            }
-            return count;
         }
     }
 }

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using UnityEngine;
 
 namespace Y4NGZUpgrades.Weapons
@@ -115,6 +116,30 @@ namespace Y4NGZUpgrades.Weapons
         /// to fetch the magazine, and anchoring to the support hand would send the weapon on the
         /// magazine trip. Default false preserves the Kar98K's behaviour exactly.</summary>
         public bool DominantHandCarries;
+
+        /// <summary>Seat the third-person world visual on the dominant hand alone (#675).
+        ///
+        /// The two-hand solve in <see cref="WeaponThirdPersonVisualCarrier"/> lays the model's grip
+        /// line on the palm-to-palm line, so it needs the support palm on the weapon. A one-handed
+        /// weapon whose left hand hangs empty (the crowbar) has no such line. With this set the
+        /// carrier takes the rotation from hand.R itself, <c>hand.R.rotation *
+        /// OneHandAnchorRotation</c>, and puts <see cref="DominantGripPosition"/> (the right palm
+        /// seat, as on every row) on hand.R's palm seat at <see cref="FixedVisualScale"/>: there is
+        /// no span to solve a scale from, so a row that sets this also sets
+        /// <see cref="UsesFixedVisualScale"/>. <see cref="ThirdPersonOffsetPosition"/> and
+        /// <see cref="ThirdPersonOffsetEuler"/> are not applied on this path. Default false keeps
+        /// every two-hand row's solve exactly as it was.</summary>
+        public bool OneHandedCarry;
+        /// <summary>The weapon's rotation in hand.R's frame in a one-hand carry, calibrated by the
+        /// weapon's third-person contact probe on its Hold.</summary>
+        public Quaternion OneHandAnchorRotation = Quaternion.identity;
+
+        /// <summary>True when the carrier can seat the world visual: both palms on the weapon, or a
+        /// one-hand carry at a fixed visual scale (it has no span to size the model from), and a
+        /// named visual root to move.</summary>
+        internal bool CanSeatThirdPersonCarrier =>
+            (HasSupportGrip || (OneHandedCarry && UsesFixedVisualScale)) &&
+            !string.IsNullOrWhiteSpace(VisualRootName);
 
         /// <summary>Post-solve correction to the third-person world visual (#474), in this row's
         /// landmark frame and units: a translation of the model that is scaled with the visual like
@@ -310,6 +335,12 @@ namespace Y4NGZUpgrades.Weapons
 
         internal const string Kar98KId = "kar98k";
         internal const string X18Id = "x18";
+        internal const string Rpg7Id = "rpg7";
+        internal const string ChainsawId = "chainsaw";
+        internal const string FireAxeId = "fireaxe";
+        internal const string ExtinguisherId = "extinguisher";
+        internal const string CrowbarId = "crowbar";
+        internal const string MacheteId = "machete";
 
         /// <summary>
         /// MX16A4. MEASURED 2026-07-29 against
@@ -319,8 +350,7 @@ namespace Y4NGZUpgrades.Weapons
         /// prefab-root frame IS the landmark frame: longest axis z (1.023 m, rifle-class), muzzle
         /// extent on +z. Sources: <c>weapon-frame-measurement.md</c>
         /// and <c>grip-submesh-measurement.md</c>. These values MUST agree with the measured
-        /// constants in <c>Y4NGZMX16A4SourcePrefabBuilder</c> — the MX16A4 static regression suite
-        /// compares the two (the M1911 rule, extended to this weapon).
+        /// constants in <c>Y4NGZMX16A4SourcePrefabBuilder</c>.
         /// </summary>
         internal static readonly WeaponLandmarks MX16A4 = new WeaponLandmarks
         {
@@ -609,6 +639,369 @@ namespace Y4NGZUpgrades.Weapons
                 new Vector3(0.035888f, 0.143449f, 0.204180f)),
         };
 
+        /// <summary>
+        /// RPG-7 (#531), measured by R1 on BA_RPG7_World, 2026-10-06, #531. Frame: the prefab root
+        /// (the pack RPG.prefab root), +Z down-range along the bore, +Y up, metres, scale 1.
+        /// </summary>
+        internal static readonly WeaponLandmarks Rpg7 = new WeaponLandmarks
+        {
+            ConfigId = Rpg7Id,
+            // Front face of the launch tube on the bore axis; the `Muzzle` child sits here. The
+            // seated rocket's nose (the `RocketSeat` origin in Hold, = the BA_RPG7_Rocket pivot) is
+            // 0.46 m further out at (0.000081, -0.015374, 0.855906); the tube's rear (back-blast
+            // exit) is at z -0.788443 on the same bore line.
+            MuzzlePosition = new Vector3(0.000081f, -0.015374f, 0.392647f),
+            MuzzleForward = Vector3.forward,
+
+            // Pack-authored AimPoint child (rolled 15 degrees about Z).
+            AimPointPosition = new Vector3(-0.018900f, 0.095300f, -0.012700f),
+            HasAimPoint = true,
+
+            // The axis is the -palm normal with its rake off straight down, the convention the X18
+            // row's values follow.
+            DominantGripPosition = new Vector3(0.023641f, -0.183674f, 0.094025f),
+            DominantGripAxis = new Vector3(-0.995576f, 0.008388f, 0.093586f),
+            DominantGripRakeDegrees = 90.5f,
+
+            // Left palm seat from A_FP_RPG7_Pose, raw. The 0.1820 m span clears the 0.12 m
+            // long-gun guard, so MinimumGripSeparation keeps its default.
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(-0.031253f, -0.148530f, -0.075951f),
+            // Authored at metric size; the FP prop is hand-matched separately by its manifest.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // hand_r stays within 0.2 mm of its gun offset through the whole empty reload; only
+            // the left hand leaves.
+            DominantHandCarries = true,
+
+            // Trigger mesh centroid. HasTriggerFace stays false as on the X18 row: nothing
+            // consumes the trigger face yet.
+            TriggerFacePosition = new Vector3(0.000081f, -0.088667f, 0.195230f),
+            HasTriggerFace = false,
+            VisualRootName = "Y4NGZ_RPG7Visual",
+            PropAnimationRoot = "Root",
+            // Skinned tube; the seated rocket renders from `RPG7_Rocket` under Root/Rocket/RocketSeat.
+            PropMeshNode = "RPG7_Tube",
+            ArticulatedDescendants = new[] { "Handle", "Rocket", "Trigger" },
+
+            // Rocket seated (Hold). Tube only, rocket hidden: center (0.000081, -0.048570, -0.197898),
+            // size (0.164364, 0.333178, 1.181090).
+            ModelBounds = new Bounds(
+                new Vector3(0.000081f, -0.048570f, 0.033732f),
+                new Vector3(0.164364f, 0.333178f, 1.644349f)),
+        };
+
+        /// <summary>
+        /// Chainsaw (#531), measured by C1 on BA_Chainsaw_World, 2026-10-06
+        /// (<c>Y4NGZChainsawThirdPersonContactProbe.DeriveLandmarkSeats</c> and the world builder).
+        /// Frame: the prefab root (the chainsaw.FBX model root), +Z along the bar from its base
+        /// toward its tip, +Y up, metres, scale 1. The bar runs from <c>BarBase</c>
+        /// (0.0698, 0.0416, 0.3843) to <c>BarTip</c>, 0.3717 m; both children are rotated so +Z
+        /// runs base to tip, and the chainsaw driver resolves that contact sweep itself from the
+        /// live children. The <c>RearGrip</c> (0.005, 0.0555, -0.010) and <c>FrontGrip</c>
+        /// (-0.060, 0.229, 0.297) children are the handle AXIS points (tube centres), not palm
+        /// seats, so the grips below are the palm seats instead.
+        /// </summary>
+        internal static readonly WeaponLandmarks Chainsaw = new WeaponLandmarks
+        {
+            ConfigId = ChainsawId,
+            // The bar tip (Blades vertex max z) on the bar's centre line; the `BarTip` child sits
+            // here. Nothing fires from it, but the muzzle is the weapon's forward reference for
+            // every landmark consumer. The bar is pitched 3.21 degrees up off +Z.
+            MuzzlePosition = new Vector3(0.0698f, 0.0624f, 0.7554f),
+            MuzzleForward = new Vector3(0f, 0.0560f, 0.9984f),
+
+            // Right palm seat on the rear (throttle) handle, palm rule, from Chainsaw_Idle at
+            // t=0. The axis is the -palm normal with its rake off straight down, the convention
+            // the X18 and RPG-7 rows follow.
+            DominantGripPosition = new Vector3(0.015591f, 0.112015f, -0.052796f),
+            DominantGripAxis = new Vector3(-0.913666f, 0.355407f, -0.197233f),
+            DominantGripRakeDegrees = 110.8f,
+
+            // Left palm seat on the wrap handle's top bar, raw (not standoff-pulled). The 0.3610 m
+            // span clears the 0.12 m long-gun guard, so MinimumGripSeparation keeps its default.
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(-0.069998f, 0.275668f, 0.257430f),
+            // Authored at metric size, as the RPG-7 is; the grip span orients the saw only. The FP
+            // prop is hand-matched separately by its manifest.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // The right hand never leaves the rear handle in any clip, the pull included; only the
+            // left hand leaves to pull the cord, so anchor to the hand that stays.
+            DominantHandCarries = true,
+
+            // C1 measured no post-solve correction.
+            ThirdPersonOffsetPosition = Vector3.zero,
+            ThirdPersonOffsetEuler = Vector3.zero,
+
+            // Throttle-trigger mesh centroid (BoneTrigger vertices). HasTriggerFace stays false as
+            // on the X18 and RPG-7 rows: nothing consumes the trigger face yet.
+            TriggerFacePosition = new Vector3(0.007196f, 0.035499f, 0.030067f),
+            HasTriggerFace = false,
+            VisualRootName = "Y4NGZ_ChainsawVisual",
+            // The Animator node, lower-case: the world prop's Animator (controller
+            // BA_Chainsaw_Prop) sits on this child, where GetComponentInChildren finds it.
+            PropAnimationRoot = "chainsaw",
+            // Body SkinnedMeshRenderer, capital C; the chain renders from `Blades`.
+            PropMeshNode = "Chainsaw",
+            ArticulatedDescendants = new[] { "Blades", "Bone_Saw", "BoneStarter" },
+            // No ThirdPersonHiddenDescendants: the world prop never moves the starter cord.
+
+            ModelBounds = new Bounds(
+                new Vector3(-0.023640f, 0.110153f, 0.334361f),
+                new Vector3(0.243269f, 0.349946f, 0.842153f)),
+        };
+
+        /// <summary>
+        /// Fire Axe (#675), measured on BA_FireAxe_World in M1 report A1, 2026-10-26.
+        /// Frame: the prefab root on the haft's centre line at its butt end, +Z up the haft
+        /// toward the head, +Y toward the blade edge, metres, scale 1. <c>GripSeat</c> is the
+        /// dominant right-hand seat above <c>GripSupport</c>, the left-hand seat near the butt;
+        /// the grip fields hold the PALM seats the carrier places hands on, not those transforms.
+        /// <c>EdgeBase</c> and <c>EdgeTip</c> delimit the 0.1312 m blade edge, both rotated so
+        /// +Z runs base to tip, 0.79 degrees off the haft. The muzzle mirrors EdgeTip and its
+        /// direction as the common forward reference; nothing fires from it. Bounds are the
+        /// measured visual bounds, independent of the native pickup collider's extension.
+        /// </summary>
+        internal static readonly WeaponLandmarks FireAxe = new WeaponLandmarks
+        {
+            ConfigId = FireAxeId,
+            // EdgeTip; the edge starts at EdgeBase (0, 0.15004, 0.76003).
+            MuzzlePosition = new Vector3(0f, 0.15185f, 0.89123f),
+            MuzzleForward = new Vector3(0f, 0.0138f, 0.9999f),
+
+            HasAimPoint = false,
+
+            // Right PALM seat, frozen with this row's third-person pack (doc 17 lines 43-46), not
+            // the haft transform: the carrier places the visual at
+            // ComputePalmSeat(hand) - rotation * DominantGripPosition. GripSeat transform is
+            // (0, -0.001436, 0.3417). The axis runs down the haft toward the butt.
+            DominantGripPosition = new Vector3(0.000027f, -0.077892f, 0.331701f),
+            DominantGripAxis = new Vector3(0f, 0f, -1f),
+            DominantGripRakeDegrees = 90f,
+
+            // Left PALM seat (doc 17 lines 43-46); GripSupport transform is (0, -0.006549, 0.0717).
+            // The measured 0.2700 m haft span clears the 0.12 m long-gun guard, so
+            // MinimumGripSeparation keeps its default.
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(0.002137f, -0.063068f, 0.061702f),
+            // Authored at metric size, as the chainsaw is; the grip span orients the axe only.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // The dominant hand keeps the haft through the whole swing.
+            DominantHandCarries = true,
+
+            HasTriggerFace = false,
+            VisualRootName = "Y4NGZ_FireAxeVisual",
+            PropMeshNode = "FireAxe",
+            // Rigid: no Animator-driven parts.
+            ArticulatedDescendants = Array.Empty<string>(),
+
+            // M1 A1 min=(-0.012, -0.1304, 0), max=(0.012, 0.1554, 0.8912).
+            ModelBounds = new Bounds(
+                new Vector3(0f, 0.0125f, 0.4456f),
+                new Vector3(0.024f, 0.2858f, 0.8912f)),
+        };
+
+        /// <summary>
+        /// Extinguisher (#675), measured on BA_Extinguisher_World (re-prepped in W7-X1: a 160 mm
+        /// horn and a 13 mm hose as their own parts) and hand-seated in the third-person contact
+        /// probe; the numbers are in docs/weapon-retarget/20-extinguisher-hand-authored-source.md
+        /// (§Names and numbers the runtime uses, §What E3 copies). Frame: the prefab root on the
+        /// cylinder's axis at the bottom of the base, +Y up the cylinder, +Z toward the side the
+        /// hose leaves the valve, +X the frame's right, metres, scale 1. The prefab carries three
+        /// children, as the axe's carries its grips and edge: <c>GripSeat</c> (0, 0.503, -0.068),
+        /// the right fist's wrap centre on the carry handle and squeezed lever; <c>GripSupport</c>
+        /// (-0.171341, 0.511029, -0.071832), the left fist's wrap centre on the horn's grip; and
+        /// <c>Nozzle</c>, whose +Z runs along the spray. The muzzle is Nozzle with its direction,
+        /// 22.7 degrees below the horizontal in this frame, so the row keeps the tilt. Since #689
+        /// <see cref="WeaponLandmarks.DominantGripPosition"/> and
+        /// <see cref="WeaponLandmarks.SupportGripPosition"/> are PALM seats (see
+        /// docs/weapons/11-landmark-contract.md), not those wrap centres: the right palm seat
+        /// on the handle and the left palm seat on the horn, 0.21586 m apart, derived by the
+        /// third-person contact probe. The bounds are the resolver's measurement of the world
+        /// prefab; the top is the hose's arc, 0.001 m above the bottle.
+        /// </summary>
+        internal static readonly WeaponLandmarks Extinguisher = new WeaponLandmarks
+        {
+            ConfigId = ExtinguisherId,
+            // Nozzle: the mouth's centre. The forward is tilted down and toward -X, not Vector3.forward.
+            MuzzlePosition = new Vector3(-0.278658f, 0.461683f, -0.022516f),
+            MuzzleForward = new Vector3(-0.838412f, -0.385519f, 0.38528f),
+
+            HasAimPoint = false,
+
+            // Right palm seat on the carry handle (GripSeat is the fist's wrap centre). The axis is
+            // the negated palm normal, recorded for the contract and not read by the carrier; the
+            // rake is its angle off straight down.
+            DominantGripPosition = new Vector3(0.050328f, 0.479311f, -0.098711f),
+            DominantGripAxis = new Vector3(-0.255572f, 0.965876f, -0.042023f),
+            DominantGripRakeDegrees = 165.0f,
+
+            // Left palm seat on the horn's grip, raw (GripSupport is the fist's wrap centre). The
+            // 0.21586 m span clears the 0.12 m long-gun guard, so MinimumGripSeparation keeps its default.
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(-0.165162f, 0.485803f, -0.109577f),
+            // The world item is the networked model at its metric size; the grip span orients the
+            // extinguisher only.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // The right hand keeps the carry handle the whole time it sprays.
+            DominantHandCarries = true,
+            OneHandedCarry = false,
+
+            HasTriggerFace = false,
+            // Must match the child NativeWeaponRegistry.BuildVisual creates, which takes it from here.
+            VisualRootName = "Y4NGZ_ExtinguisherVisual",
+            PropMeshNode = "Extinguisher",
+            // Rigid: no Animator-driven parts.
+            ArticulatedDescendants = Array.Empty<string>(),
+
+            // World prefab bounds, measured with the resolver's algorithm in the world builder.
+            ModelBounds = new Bounds(
+                new Vector3(-0.112220f, 0.268899f, -0.007771f),
+                new Vector3(0.375374f, 0.537798f, 0.232358f)),
+        };
+
+        /// <summary>
+        /// Crowbar (#675), measured on BA_Crowbar_World in M2 report A1, 2026-10-26: the second melee
+        /// swing row and the first one-handed one. Frame: the prefab root on the shaft's centre line
+        /// at its straight end, +Z up the shaft toward the hook, +Y toward the claw, metres, scale 1.
+        /// <c>GripSeat</c> is the shaft point the right fist was authored onto; <c>GripSupport</c>,
+        /// 0.12 m above it, carries no hand. The grip fields hold the right PALM seat instead (see
+        /// <see cref="DominantGripPosition"/>), not those transforms. The muzzle sits on
+        /// <c>EdgeTip</c>, the claw's tip and
+        /// strike point, and points up the shaft; nothing fires from it. Bounds are the world
+        /// prefab's box collider, independent of the native pickup collider's extension.
+        /// </summary>
+        internal static readonly WeaponLandmarks Crowbar = new WeaponLandmarks
+        {
+            ConfigId = CrowbarId,
+            // EdgeTip. The claw edge runs from EdgeBase (0, 0, 0.6159) to here with forward
+            // (0, 0.9993, -0.0385). MuzzleForward is the shaft instead: the landmark contract puts
+            // the bore along +Z, and the shelf placement aligns the long axis by it (#660), so the
+            // edge direction would point the 0.69 m shaft into the shelf.
+            MuzzlePosition = new Vector3(0f, 0.12136f, 0.61123f),
+            MuzzleForward = Vector3.forward,
+
+            HasAimPoint = false,
+
+            // Right PALM seat (M2 A1 line 57; doc 18 ~199-201: the carrier places the visual at
+            // ComputePalmSeat(hand.R) - rotation * DominantGripPosition), not the haft transform.
+            // The GripSeat transform is (0, 0, 0.1213), the shaft point the fist was authored onto.
+            // The axis runs down the shaft toward the straight end.
+            DominantGripPosition = new Vector3(0.038252f, -0.066200f, 0.111301f),
+            DominantGripAxis = new Vector3(0f, 0f, -1f),
+            DominantGripRakeDegrees = 90f,
+
+            // GripSupport, contract only: no hand goes there, so the two-hand solve has nothing to
+            // align and the one-hand carry below seats the crowbar instead.
+            HasSupportGrip = false,
+            // GripSupport transform (0, 0, 0.2413): kept as contract only, nothing reads it while
+            // HasSupportGrip is false.
+            SupportGripPosition = new Vector3(0f, 0f, 0.2413f),
+            // Authored at metric size, as the fire axe is; a one-hand carry has no span to size it.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // The right hand holds it throughout; the left hangs empty.
+            DominantHandCarries = true,
+
+            // One-hand carry, from Y4NGZCrowbarThirdPersonContactProbe on the Hold: the crowbar's
+            // rotation in hand.R (x, y, z, w; Euler (344.87, 90.85, 314.81)). The carrier applies
+            // it as hand.R.rotation * OneHandAnchorRotation and seats DominantGripPosition, the
+            // right palm seat above, on hand.R's palm. ThirdPersonOffsetPosition/Euler are not
+            // applied on this path.
+            OneHandedCarry = true,
+            OneHandAnchorRotation = new Quaternion(0.356626f, -0.616407f, 0.180714f, -0.678383f),
+
+            HasTriggerFace = false,
+            VisualRootName = "Y4NGZ_CrowbarVisual",
+            PropMeshNode = "Crowbar",
+            // Rigid: no Animator-driven parts.
+            ArticulatedDescendants = Array.Empty<string>(),
+
+            // M2 A1 box collider. Vertex bounds min=(-0.0229, -0.0355, 0), max=(0.0229, 0.1214, 0.69).
+            ModelBounds = new Bounds(
+                new Vector3(0f, 0.0429f, 0.345f),
+                new Vector3(0.0457f, 0.1568f, 0.69f)),
+        };
+
+        /// <summary>
+        /// Machete (#675), hand-authored in M3 (doc 19, <c>docs/weapon-retarget/19-machete-hand-authored-source.md</c>
+        /// lines 41-56): the third melee swing row, the second one-handed one and the first
+        /// alternating one. Frame: the origin on the handle's centre line level with the pommel's
+        /// lowest vertex, +Z up the handle toward the point, +Y toward the cutting edge, +X the
+        /// blade's side normal, metres, scale 1. <c>GripSeat</c> (0, 0, 0.069577) is the handle
+        /// point the right palm was authored onto; <c>GripSupport</c>, 0.04 m above it, carries no
+        /// hand. The grip fields hold the right PALM seat instead (see
+        /// <see cref="DominantGripPosition"/>), not those transforms. The muzzle sits on
+        /// <c>EdgeTip</c>, the point's single vertex, and points up the handle; nothing fires from
+        /// it. Bounds are the world prefab's box collider, independent of the native pickup
+        /// collider's extension.
+        /// </summary>
+        internal static readonly WeaponLandmarks Machete = new WeaponLandmarks
+        {
+            ConfigId = MacheteId,
+            // EdgeTip (doc 19 line 51). The cutting edge runs from EdgeBase (0, 0.024864, 0.131488)
+            // to here, 0.4493 m long and 4.83 deg off +Z (doc 19 lines 50, 55). MuzzleForward is
+            // the handle axis instead, as the crowbar's is: the landmark contract puts the bore
+            // along +Z, and the shelf placement aligns the long axis by it (#660), so the edge
+            // direction would tilt the 0.58 m blade off the shelf's line.
+            MuzzlePosition = new Vector3(0f, -0.012962f, 0.579153f),
+            MuzzleForward = Vector3.forward,
+
+            HasAimPoint = false,
+
+            // Right PALM seat (doc 19 lines 379-380; the carrier places the visual at
+            // ComputePalmSeat(hand.R) - rotation * DominantGripPosition), not the GripSeat
+            // transform (0, 0, 0.069577) the palm was authored onto. The axis runs down the
+            // handle toward the pommel, as the crowbar's runs down its shaft.
+            DominantGripPosition = new Vector3(0.026175f, -0.071837f, 0.059579f),
+            DominantGripAxis = new Vector3(0f, 0f, -1f),
+            DominantGripRakeDegrees = 90f,
+
+            // GripSupport, contract only: no hand goes there (doc 19 line 49), so the two-hand
+            // solve has nothing to align and the one-hand carry below seats the machete instead.
+            // Its 0.04 m span from GripSeat is under MinimumGripSeparation (0.12 m, left at its
+            // default) but exempt: the one-hand branch of
+            // WeaponThirdPersonVisualCarrier.TrySolveSeat returns before reading it.
+            HasSupportGrip = false,
+            // GripSupport transform (0, 0, 0.109577): kept as contract only, nothing reads it
+            // while HasSupportGrip is false.
+            SupportGripPosition = new Vector3(0f, 0f, 0.109577f),
+            // Authored at metric size, as the crowbar is; a one-hand carry has no span to size it.
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            // The right hand holds it throughout; the left hangs empty.
+            DominantHandCarries = true,
+
+            // One-hand carry (doc 19 lines 378-379, "One-hand anchor" of the M4b Hold re-measure,
+            // §What M4b copies item 5): the machete's rotation in hand.R (x, y, z, w). The carrier
+            // applies it as hand.R.rotation * OneHandAnchorRotation and seats
+            // DominantGripPosition, the right palm seat above, on hand.R's palm.
+            // ThirdPersonOffsetPosition/Euler are not applied on this path.
+            OneHandedCarry = true,
+            OneHandAnchorRotation = new Quaternion(0.299854f, -0.640721f, 0.119447f, -0.696633f),
+
+            HasTriggerFace = false,
+            VisualRootName = "Y4NGZ_MacheteVisual",
+            PropMeshNode = "Machete",
+            // Rigid: no Animator-driven parts.
+            ArticulatedDescendants = Array.Empty<string>(),
+
+            // Doc 19 line 83 box collider: the model is 0.0165 x 0.0642 x 0.5792 m (thickness,
+            // edge-to-spine, pommel to point).
+            ModelBounds = new Bounds(
+                new Vector3(0f, 0.0147f, 0.2896f),
+                new Vector3(0.0165f, 0.0642f, 0.5792f)),
+        };
+
         internal const string RevolverId = "revolver";
 
         /// <summary>
@@ -830,29 +1223,19 @@ namespace Y4NGZUpgrades.Weapons
             // left 0.52 .. 1.78 cm, right 0.90 .. 1.62 cm. The dominant hand is on the lower/rear
             // grip; the support hand is on the SIDE HANDLE 25 cm forward along the barrel.
             //
-            // RE-SEATED 10.10 cm BACK ALONG THE SEAT LINE from the raw palm rule's
-            // (-0.113435, 0.112850, 0.251519), and this is the Heavy Shotgun's stage-2 answer
-            // (§4.6.1) reached for the same reason. The raw span is 0.36745 m; at this weapon's
-            // accepted world scale that demands a 0.45292 m palm span, and NO two-handed hold on
-            // this body reaches it — the authored hold produces 0.32839 m and Lethal Company's own
-            // accepted `ShotgunHold` only 0.38296 m, so even the reference falls 7.0 cm short.
-            // Solving the scale from the span instead would ship a 0.9963 m gun, 27 % short of a
-            // size that is accepted and live.
-            //
-            // Sliding ALONG THE SEAT LINE (rather than along the part, as on the Heavy Shotgun's
-            // pump) leaves the model grip AXIS bit-identical — measured 0.0000 deg — so stage 4
-            // converges to exactly the same pose and no aim number moves:
-            //     required model span = 0.32839 / 1.2326 = 0.26644 m
-            //     slide               = 0.36745 - 0.26644 = 0.10101 m
-            // z = 0.1676 is still well inside the barrel/body run (-0.0988 .. 1.0159). Its standoff
-            // to the mesh is 4.47 cm against the raw seat's 4.05 — a palm CENTRE that floats, which
-            // is the cost, and the shipped support fingertips (1.58 .. 3.90 cm) are still TIGHTER
-            // than the dominant hand's (3.61 .. 7.62 cm), so §4.6.1's calibration rule passes with
-            // room.
+            // The support landmark is the measured palm seat on the PHYSICAL side handle (#518,
+            // 2026-10-06). That supersedes the #69 re-seat, which slid the landmark 10.10 cm back
+            // along the same seat line, behind the handle, so the authored hold's 0.32839 m palm span
+            // fit the fixed scale; it left the support hand visibly off the handle. The #518
+            // third-person pack now seats the left palm on the handle: a 0.36745 m model span, so
+            // 0.45292 m in the world at 1.2326. Both points lie on the same dominant-to-support line,
+            // so the line direction, and therefore the carrier's solved orientation, is unchanged; the
+            // probe measures the support residual against this row at 0.0002 m (aimed) and 0.0004 m
+            // (low carry); the in-game calibration log's supportResidual is not yet confirmed.
             HasSupportGrip = true,
-            SupportGripPosition = new Vector3(-0.077458f, 0.069597f, 0.167627f),
+            SupportGripPosition = new Vector3(-0.113435f, 0.112850f, 0.251519f),
 
-            // 0.26644 m is well over the 0.12 m long-gun default, so the guard is UNCHANGED. This
+            // 0.36745 m is well over the 0.12 m long-gun default, so the guard is UNCHANGED. This
             // weapon needs neither the X18's nor the Revolver's relaxation.
 
             // THE SPAN ORIENTS THIS WEAPON AND MUST NOT SIZE IT — for the Heavy Shotgun's reason
@@ -867,14 +1250,16 @@ namespace Y4NGZUpgrades.Weapons
             //     FixedVisualScale = 1.37400 / 1.114675              = 1.2326
             // Declaring it changes no pixel of the shipped weapon.
             //
-            // THE RE-SEAT AND THE DECLARED SCALE AGREE, WHICH IS THE CHECK THAT MAKES BOTH
-            // TRUSTWORTHY: after the re-seat, the span-SOLVED scale comes out 1.2323 against the
-            // declared 1.2326 — 0.02 %, a 0.07 mm support residual — so the two independent routes
-            // to this weapon's size land on the same number.
+            // AT #69 THE RE-SEAT AND THE DECLARED SCALE AGREED: after the re-seat, the span-solved
+            // scale came out 1.2323 against the declared 1.2326 (0.02 %, a 0.07 mm support residual).
+            // With the #518 handle seat the span no longer has to fit the scale; the fixed scale
+            // alone sizes the gun.
             //
             // DIAL, measured (Y4NGZFlamethrowerThirdPersonContactProbe.MeasureAtVisualScale, exact
             // triangle-mesh distances in cm). Bore yaw is bit-identical (0.02 deg) at every row,
             // because scale is applied about the pinned dominant grip:
+            // The sup residual column, and the 1.2323 agreement above, were measured against the #69
+            // re-seated support landmark, not the #518 handle seat this row now declares.
             //     scale    world      sup palm   dom palm   sup residual
             //     1.0000   1.1147 m     7.11       0.01        0.0619
             //     1.2326   1.3739 m     5.51       0.01        0.0000   SHIPS (accepted size)
@@ -926,9 +1311,40 @@ namespace Y4NGZUpgrades.Weapons
                 return Kar98K;
             if (string.Equals(id, X18Id, StringComparison.Ordinal))
                 return X18;
+            if (string.Equals(id, Rpg7Id, StringComparison.Ordinal))
+                return Rpg7;
+            if (string.Equals(id, ChainsawId, StringComparison.Ordinal))
+                return Chainsaw;
+            if (string.Equals(id, FireAxeId, StringComparison.Ordinal))
+                return FireAxe;
+            if (string.Equals(id, ExtinguisherId, StringComparison.Ordinal))
+                return Extinguisher;
+            if (string.Equals(id, CrowbarId, StringComparison.Ordinal))
+                return Crowbar;
+            if (string.Equals(id, MacheteId, StringComparison.Ordinal))
+                return Machete;
             if (string.Equals(id, HeavyShotgunId, StringComparison.Ordinal))
                 return HeavyShotgun;
+            for (int i = 0; i < Externals.Count; i++)
+            {
+                if (string.Equals(id, Externals[i].ConfigId, StringComparison.Ordinal))
+                    return Externals[i];
+            }
             return null;
+        }
+
+        /// <summary>Rows registered by external weapons (#595), checked after the built-in rows.</summary>
+        private static readonly List<WeaponLandmarks> Externals = new List<WeaponLandmarks>();
+
+        /// <summary>Adds an external weapon's row (#595); <see cref="ById"/> finds it after every
+        /// built-in row. A null row or one without a <see cref="WeaponLandmarks.ConfigId"/> is
+        /// ignored.</summary>
+        internal static void AddExternal(WeaponLandmarks landmarks)
+        {
+            if (landmarks == null || string.IsNullOrEmpty(landmarks.ConfigId))
+                return;
+
+            Externals.Add(landmarks);
         }
     }
 
@@ -972,9 +1388,8 @@ namespace Y4NGZUpgrades.Weapons
             return instance.transform;
         }
 
-        /// <summary>True when the host came from the named visual root rather than a fallback. A
-        /// false here plus a failing <see cref="MatchesAuthoredGeometry"/> is the signature of a prop
-        /// whose landmarks will be in the wrong place.</summary>
+        /// <summary>True when the host came from the named visual root rather than a fallback, whose
+        /// frame the landmarks were not measured in.</summary>
         internal static bool ResolvedHostIsAuthoritative(GameObject instance, WeaponLandmarks landmarks)
         {
             return instance != null
@@ -1049,57 +1464,6 @@ namespace Y4NGZUpgrades.Weapons
             return true;
         }
 
-        /// <summary>Compare a loaded prop's real extents against the geometry the landmarks were
-        /// measured on. A mismatch means every landmark is silently in the wrong place, so callers
-        /// should log once and fall back rather than emit effects at bad positions.</summary>
-        internal static bool MatchesAuthoredGeometry(
-            GameObject instance, WeaponLandmarks landmarks, float tolerance, out Vector3 measuredSize)
-        {
-            measuredSize = Vector3.zero;
-            if (instance == null || landmarks == null)
-                return false;
-
-            Transform host = HostFor(instance, landmarks);
-            if (host == null)
-                return false;
-
-            Renderer[] renderers = instance.GetComponentsInChildren<Renderer>(true);
-            if (renderers.Length == 0)
-                return false;
-
-            bool any = false;
-            Bounds local = new Bounds();
-            foreach (Renderer renderer in renderers)
-            {
-                Mesh mesh = MeshOf(renderer);
-                if (mesh == null)
-                    continue;
-
-                Bounds b = mesh.bounds;
-                Vector3 c = b.center;
-                Vector3 e = b.extents;
-                for (int i = 0; i < 8; i++)
-                {
-                    Vector3 corner = c + new Vector3(
-                        (i & 1) == 0 ? -e.x : e.x,
-                        (i & 2) == 0 ? -e.y : e.y,
-                        (i & 4) == 0 ? -e.z : e.z);
-                    Vector3 p = host.InverseTransformPoint(renderer.transform.TransformPoint(corner));
-                    if (!any) { local = new Bounds(p, Vector3.zero); any = true; }
-                    else local.Encapsulate(p);
-                }
-            }
-
-            if (!any)
-                return false;
-
-            measuredSize = local.size;
-            Vector3 expected = landmarks.ModelBounds.size;
-            return Mathf.Abs(measuredSize.x - expected.x) <= tolerance
-                && Mathf.Abs(measuredSize.y - expected.y) <= tolerance
-                && Mathf.Abs(measuredSize.z - expected.z) <= tolerance;
-        }
-
         private static Vector3 DirectionFor(WeaponLandmarks landmarks, WeaponLandmarkKind kind)
         {
             switch (kind)
@@ -1131,17 +1495,6 @@ namespace Y4NGZUpgrades.Weapons
                 return fallback;
             Vector3 world = host.TransformDirection(local.normalized);
             return world.sqrMagnitude < 1e-8f ? fallback : world.normalized;
-        }
-
-        private static Mesh MeshOf(Renderer renderer)
-        {
-            if (renderer == null)
-                return null;
-            MeshFilter filter = renderer.GetComponent<MeshFilter>();
-            if (filter != null && filter.sharedMesh != null)
-                return filter.sharedMesh;
-            SkinnedMeshRenderer skinned = renderer as SkinnedMeshRenderer;
-            return skinned != null ? skinned.sharedMesh : null;
         }
 
         private static Transform FindDeep(Transform root, string name)

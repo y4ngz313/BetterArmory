@@ -1,6 +1,7 @@
 using GameNetcodeStuff;
 using Y4NGZUpgrades.Interactive.Feedback;
 using Y4NGZUpgrades.Weapons;
+using Y4NGZUpgrades.Weapons.Patches;
 
 namespace BetterArmory
 {
@@ -25,6 +26,13 @@ namespace BetterArmory
                 || Plugin.CombatFeedbackWeaponCrosshairEnabled?.Value != true)
             {
                 return (int)ReticleShape.None;
+            }
+
+            // A throw stows the held item, so the throw itself supplies the reticle until release.
+            if (GrenadeThrowPatches.LocalThrowReticleActive)
+            {
+                _weaponShape = ReticleShape.Projectile;
+                return (int)_weaponShape;
             }
 
             _weaponShape = CombatItemClassifier.ResolveReticleShape(

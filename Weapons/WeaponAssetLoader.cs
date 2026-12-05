@@ -35,60 +35,18 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+                switch (Y4NGZMeshFile.TryRead(path, "Y4NGZ_" + SafeAssetName(label), label, out Mesh mesh))
                 {
-                    Plugin.Log?.LogWarning($"[Y4NGZWeapons] {label} mesh missing: {path ?? "<null>"}");
-                    return null;
-                }
-
-                using (var br = new BinaryReader(File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read)))
-                {
-                    int magic = br.ReadInt32();
-                    br.ReadInt32(); // format version
-                    if (magic != 0x48534759)
-                    {
+                    case Y4NGZMeshFileStatus.Missing:
+                        Plugin.Log?.LogWarning($"[Y4NGZWeapons] {label} mesh missing: {path ?? "<null>"}");
+                        return null;
+                    case Y4NGZMeshFileStatus.BadMagic:
                         Plugin.Log?.LogWarning($"[Y4NGZWeapons] {label} mesh has an invalid magic value.");
                         return null;
-                    }
-
-                    int vertexCount = ReadCount(br, label, "vertices");
-                    var vertices = new Vector3[vertexCount];
-                    for (int i = 0; i < vertexCount; i++)
-                        vertices[i] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
-
-                    int normalCount = ReadCount(br, label, "normals");
-                    var normals = new Vector3[normalCount];
-                    for (int i = 0; i < normalCount; i++)
-                        normals[i] = new Vector3(br.ReadSingle(), br.ReadSingle(), br.ReadSingle());
-
-                    int uvCount = ReadCount(br, label, "UVs");
-                    var uvs = new Vector2[uvCount];
-                    for (int i = 0; i < uvCount; i++)
-                        uvs[i] = new Vector2(br.ReadSingle(), br.ReadSingle());
-
-                    int triangleIndexCount = ReadCount(br, label, "triangle indices");
-                    var triangles = new int[triangleIndexCount];
-                    for (int i = 0; i < triangleIndexCount; i++)
-                        triangles[i] = br.ReadInt32();
-
-                    var mesh = new Mesh
-                    {
-                        name = "Y4NGZ_" + SafeAssetName(label),
-                        indexFormat = UnityEngine.Rendering.IndexFormat.UInt32,
-                        hideFlags = HideFlags.HideAndDontSave,
-                    };
-                    mesh.vertices = vertices;
-                    if (normalCount == vertexCount)
-                        mesh.normals = normals;
-                    if (uvCount == vertexCount)
-                        mesh.uv = uvs;
-                    mesh.triangles = triangles;
-                    if (normalCount != vertexCount)
-                        mesh.RecalculateNormals();
-                    mesh.RecalculateBounds();
-                    Plugin.Log?.LogInfo($"[Y4NGZWeapons] {label} mesh loaded: {vertexCount} verts, {triangleIndexCount / 3} tris.");
-                    return mesh;
                 }
+
+                Plugin.Log?.LogInfo($"[Y4NGZWeapons] {label} mesh loaded: {mesh.vertexCount} verts, {mesh.GetIndexCount(0) / 3} tris.");
+                return mesh;
             }
             catch (Exception e)
             {
@@ -211,11 +169,13 @@ namespace Y4NGZUpgrades.Weapons
                 if (!string.IsNullOrWhiteSpace(path) && File.Exists(path))
                 {
                     byte[] bytes = File.ReadAllBytes(path);
-                    var texture = new Texture2D(2, 2, TextureFormat.RGBA32, true, false)
+                    // Sampling follows the authored asset, so HUD and pickup callers share one cached sprite.
+                    bool pixelArt = id == AmmoPickupCatalog.GrenadeId || id == AmmoPickupCatalog.MolotovId || id == "swap";
+                    var texture = new Texture2D(2, 2, TextureFormat.RGBA32, !pixelArt, false)
                     {
                         name = "Y4NGZ_" + SafeAssetName(id) + "_Icon",
                         wrapMode = TextureWrapMode.Clamp,
-                        filterMode = FilterMode.Bilinear,
+                        filterMode = pixelArt ? FilterMode.Point : FilterMode.Bilinear,
                         hideFlags = HideFlags.HideAndDontSave,
                     };
 
@@ -255,14 +215,6 @@ namespace Y4NGZUpgrades.Weapons
         internal static float LongestAxis(Vector3 size)
         {
             return Mathf.Max(Mathf.Abs(size.x), Mathf.Max(Mathf.Abs(size.y), Mathf.Abs(size.z)));
-        }
-
-        private static int ReadCount(BinaryReader reader, string label, string part)
-        {
-            int count = reader.ReadInt32();
-            if (count < 0 || count > 10_000_000)
-                throw new InvalidDataException($"{label} mesh has an invalid {part} count ({count}).");
-            return count;
         }
 
         private static string SafeAssetName(string label)

@@ -4,6 +4,13 @@ using BetterArmory.Effects;
 namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
+    /// Where a chainsaw blood stream comes from: its world origin and spray direction this frame
+    /// (#675). False ends the stream. A Better Armory type, so BloodFX's own pose delegate never
+    /// appears in a Better Armory signature; <see cref="BloodFxBridge"/> adapts it.
+    /// </summary>
+    internal delegate bool ChainsawSprayPose(out Vector3 origin, out Vector3 direction);
+
+    /// <summary>
     /// Creature blood (#120) — the bridge from a resolved weapon hit to the Y4NGZBloodFX plugin's
     /// blood system.
     ///
@@ -38,17 +45,10 @@ namespace Y4NGZUpgrades.Weapons
         internal static bool Enabled = true;
 
         /// <summary>
-        /// Global size dial for every creature blood burst, bound from
-        /// <c>Weapons / Creature Blood Burst Scale</c> (#147).
-        ///
-        /// <b>Defaults to 1.0, which is today's size, so this change draws nothing new until it is
-        /// turned up.</b> That is the point of it: Lawson asked "is there a chance it is too
-        /// small?" and until #147 nothing in config could answer him, because the system had no
-        /// size control on any path — <c>IntensityMultiplier</c> and the Small/Medium/Heavy tier
-        /// both rewrite particle COUNT. This is the one number to move to settle that question;
+        /// Global size of every creature blood burst (#147): 1.0, the authored size.
         /// <see cref="AmmoScale"/> is the per-weapon spread layered on top.
         /// </summary>
-        internal static float BurstScale = 1f;
+        internal const float BurstScale = 1f;
 
         /// <summary>
         /// How much bigger a wound each ammo family makes (#147). Lawson, 2026-08-04: <i>"Could we
@@ -97,33 +97,84 @@ namespace Y4NGZUpgrades.Weapons
         internal static void Play(
             WeaponHit hit, EnemyAI enemy, ImpactMaterial material, int contacts, WeaponAmmoType ammo)
         {
-            if (!Enabled || enemy == null || !ImpactMaterialCatalog.Bleeds(material))
+            if (enemy == null)
                 return;
 
-            // Experience.BloodFX moved out of Y4NGZCompany.dll into its own Y4NGZBloodFX.dll
-            // plugin (Y4NGZCompany#393). Neither is a dependency of Better Armory, and the blood
-            // plugin is separately installable, so touching BloodFXCreatureBlood is never
-            // unconditionally safe — the type reference sits in a non-inlined method behind a
-            // presence gate, the same idiom the CCTV bridges use.
+            Vector3 travel = hit.Normal.sqrMagnitude > 1e-6f ? -hit.Normal.normalized : Vector3.zero;
+            PlayCore(enemy, material, ImpactMaterialCatalog.BloodTint(material), hit.Point, travel, contacts, ammo);
+        }
+
+        /// <summary>
+        /// Whether a burst can be drawn at all: the same gates <see cref="Play"/> applies (this mod's
+        /// <c>Creature Blood</c> switch, the Y4NGZBloodFX plugin, its bundle), without the
+        /// per-creature material test. Pure.
+        /// </summary>
+        internal static bool IsAvailable
+        {
+            get { return Enabled && BloodFxPluginPresent() && BloodFxBridge.IsAvailable; }
+        }
+
+        /// <summary>Whether the creature a collider belongs to bleeds (Flesh or Insect in
+        /// <see cref="ImpactMaterialCatalog"/>). False for anything that is not a creature.</summary>
+        internal static bool Bleeds(Collider creatureCollider)
+        {
+            return ImpactMaterialCatalog.Bleeds(ImpactMaterialCatalog.ResolveFromCollider(creatureCollider));
+        }
+
+        /// <summary>
+        /// One burst at an explicit point travelling along <paramref name="direction"/>, for a
+        /// contact the caller located itself (the chainsaw's bar). The caller names the creature and
+        /// its material: the saw cuts creature colliders that carry no
+        /// <c>EnemyAICollisionDetect</c>, so a collider lookup would find neither. The caller names
+        /// the colour too (<paramref name="tint"/>: the chainsaw's contact event carries the
+        /// host's). Same gates as <see cref="Play"/>; the burst scale is the saw's ammo scale
+        /// (<see cref="WeaponAmmoType.None"/>, 1.0). Returns true only when BloodFX was asked to
+        /// play, so a false return lets the caller fall back.
+        /// </summary>
+        internal static bool PlayAt(
+            EnemyAI enemy, ImpactMaterial material, Color tint, Vector3 point, Vector3 direction)
+        {
+            if (enemy == null || !IsFinite(point) || !IsFinite(direction))
+                return false;
+
+            Vector3 travel = direction.sqrMagnitude > 1e-6f ? direction.normalized : Vector3.zero;
+            return PlayCore(enemy, material, tint, point, travel, 1, WeaponAmmoType.None);
+        }
+
+        private static bool IsFinite(Vector3 v)
+        {
+            return !float.IsNaN(v.x) && !float.IsInfinity(v.x)
+                && !float.IsNaN(v.y) && !float.IsInfinity(v.y)
+                && !float.IsNaN(v.z) && !float.IsInfinity(v.z);
+        }
+
+        /// <summary>The one gating, tint and scale path under <see cref="Play"/> and <see cref="PlayAt"/>.</summary>
+        private static bool PlayCore(
+            EnemyAI enemy, ImpactMaterial material, Color tint, Vector3 point, Vector3 travel,
+            int contacts, WeaponAmmoType ammo)
+        {
+            if (!Enabled || enemy == null || !ImpactMaterialCatalog.Bleeds(material))
+                return false;
+
+            // BloodFX ships as its own Y4NGZBloodFX.dll plugin. Neither it nor Company is a
+            // dependency of Better Armory, and the blood plugin is separately installable, so
+            // touching BloodFXCreatureBlood is never unconditionally safe — the type reference sits
+            // in a non-inlined method behind a presence gate, the same idiom the CCTV bridges use.
             if (!BloodFxPluginPresent())
             {
-                if (WeaponVfxDiagnostics.Once("impact.creature.blood.plugin-absent"))
-                {
-                    WeaponVfxDiagnostics.Emit(
-                        "Creature blood (#120) is unavailable: the Y4NGZBloodFX plugin " +
-                        "(com.y4ngz.bloodfx) is not installed. Flesh and insect creatures will " +
-                        "draw no impact effect.");
-                }
-
-                return;
+                NoteBloodFxAbsent();
+                return false;
             }
 
-            PlayViaBloodFx(hit, enemy, material, contacts, ammo);
+            return PlayViaBloodFx(enemy, tint, point, travel, contacts, ammo);
         }
 
         private static bool? _bloodFxPluginPresent;
 
-        private static bool BloodFxPluginPresent()
+        /// <summary>Whether the Y4NGZBloodFX plugin is loaded (cached on the first call; BepInEx's
+        /// plugin table is complete once the game is running). Also the chainsaw's session line
+        /// (#531).</summary>
+        internal static bool BloodFxPluginPresent()
         {
             if (!_bloodFxPluginPresent.HasValue)
                 _bloodFxPluginPresent = BepInEx.Bootstrap.Chainloader.PluginInfos.ContainsKey("com.y4ngz.bloodfx");
@@ -131,51 +182,208 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
-        private static void PlayViaBloodFx(
-            WeaponHit hit, EnemyAI enemy, ImpactMaterial material, int contacts, WeaponAmmoType ammo)
+        private static bool PlayViaBloodFx(
+            EnemyAI enemy, Color tint, Vector3 point, Vector3 travel, int contacts, WeaponAmmoType ammo)
         {
             if (!BloodFxBridge.IsAvailable)
             {
-                // One line, once. A creature that resolves as Flesh and then draws nothing is
-                // otherwise indistinguishable from a broken effect — the same failure mode the
-                // classification log exists to separate.
-                if (WeaponVfxDiagnostics.Once("impact.creature.blood.unavailable"))
-                {
-                    WeaponVfxDiagnostics.Emit(
-                        "Creature blood (#120) is unavailable: Y4NGZBloodFX is disabled in " +
-                        "config or its bundle did not load. Flesh and insect creatures will draw no " +
-                        "impact effect. Check '[08 - Blood FX] Enabled' in com.y4ngz.bloodfx.cfg and " +
-                        "the Y4NGZBloodFX log.");
-                }
-
-                return;
+                NoteBloodFxUnavailable();
+                return false;
             }
 
-            Vector3 travel = hit.Normal.sqrMagnitude > 1e-6f ? -hit.Normal.normalized : Vector3.zero;
-            Color tint = ImpactMaterialCatalog.BloodTint(material);
             float scale = Mathf.Max(0.01f, BurstScale * AmmoScale(ammo));
+            return BloodFxBridge.PlayCreatureBleed(enemy.GetInstanceID(), point, travel, tint, contacts, scale);
+        }
 
-            bool drew = BloodFxBridge.PlayCreatureBleed(
-                enemy.GetInstanceID(), hit.Point, travel, tint, contacts, scale);
+        /// <summary>BloodFX is an optional mod: its absence is one Info line per session.</summary>
+        private static void NoteBloodFxAbsent()
+        {
+            if (LogGate.Once("BetterArmory.BloodFx.absent", LogScope.Session))
+                Plugin.Log?.LogInfo(
+                    "[BetterArmory.BloodFx] Y4NGZBloodFX (com.y4ngz.bloodfx) is not installed; flesh and insect " +
+                    "creatures draw no blood; install Y4NGZBloodFX for creature blood.");
+        }
 
-            // Per material AND per ammo family, rather than per session. Flesh working says nothing
-            // about whether the insect tint resolved, and since #147 the burst size varies by
-            // weapon too — one shared key would let whichever fired first hide every other
-            // combination for the whole run, which is the failure the per-material key already
-            // existed to prevent.
-            if (WeaponVfxDiagnostics.Once("impact.creature.blood." + material + "." + ammo))
-            {
-                WeaponVfxDiagnostics.Emit(
-                    $"Creature blood (#120). material={material} " +
-                    $"tint=({tint.r:F2},{tint.g:F2},{tint.b:F2},{tint.a:F2})" +
-                    $"{(tint.a > 0f ? string.Empty : " [authored asset colour]")} " +
-                    $"enemy='{enemy.GetType().Name}' contacts={contacts} " +
-                    $"ammo={ammo} scale={scale:F2} (burst={BurstScale:F2} x ammo={AmmoScale(ammo):F2}) " +
-                    $"point={hit.Point.ToString("F3")} travel={travel.ToString("F3")} drew={drew}. " +
-                    "drew=False is normal for a gated event (too far, or rate limited); " +
-                    "enable '[08 - Blood FX] Debug Logging' in com.y4ngz.bloodfx.cfg " +
-                    "(Y4NGZBloodFX plugin) for the reason.");
-            }
+        /// <summary>BloodFX installed but reporting its creature blood unavailable, which its own
+        /// Enabled setting does on purpose: one Info line per session.</summary>
+        private static void NoteBloodFxUnavailable()
+        {
+            if (LogGate.Once("BetterArmory.BloodFx.unavailable", LogScope.Session))
+                Plugin.Log?.LogInfo(
+                    "[BetterArmory.BloodFx] Y4NGZBloodFX reports creature blood unavailable; flesh and insect " +
+                    "creatures draw no blood; check '[08 - Blood FX] Enabled' in com.y4ngz.bloodfx.cfg " +
+                    "and the Y4NGZBloodFX log.");
+        }
+
+        /// <summary>
+        /// Whether BloodFX also exposes sustained creature streams (BloodVFX 1.1.1 and later; the
+        /// released 1.0.1 does not, which is normal).
+        /// </summary>
+        internal static bool StreamsAvailable
+        {
+            get { return IsAvailable && BloodFxBridge.StreamsAvailable; }
+        }
+
+        /// <summary>
+        /// A bleeding cut that found neither a wound nor a stream to open. Silent while this mod's
+        /// own <c>Creature Blood</c> switch is off. BloodFX absent or reporting its blood unavailable
+        /// is the burst path's Info line; a BloodFX that is available but lacks both the
+        /// creature-wound and the creature-stream API is one Warning per session naming the missing
+        /// members.
+        /// </summary>
+        internal static void NoteStreamsUnavailable(string label)
+        {
+            if (!Enabled)
+                return;
+
+            if (!BloodFxPluginPresent())
+                NoteBloodFxAbsent();
+            else if (!BloodFxBridge.IsAvailable)
+                NoteBloodFxUnavailable();
+            else if (LogGate.Once("BetterArmory.BloodFx.woundStreamApi", LogScope.Session))
+                Plugin.Log?.LogWarning(
+                    "[BetterArmory.BloodFx] Y4NGZBloodFX lacks the creature-wound API (missing: " +
+                    (BloodFxBridge.WoundApiMissing ?? "?") + ") and the creature-stream API (missing: " +
+                    (BloodFxBridge.StreamsMissing ?? "?") + "); " + label + " cuts draw their burst only; " +
+                    "update Y4NGZBloodFX (wounds need BloodVFX 1.1.5, streams 1.1.1).");
+        }
+
+        /// <summary>
+        /// Open a sustained blood stream on <paramref name="creatureRoot"/>, polled each frame for
+        /// its origin and direction through <paramref name="pose"/>, in <paramref name="tint"/>, the
+        /// colour the creature's burst draws (<see cref="ImpactMaterialCatalog.BloodTint"/>, the
+        /// host's for the chainsaw: the Bracken's green, the authored red for flesh). A BloodFX
+        /// without the tinted stream call draws the authored colour. False when unavailable, an
+        /// argument is null, or BloodFX declines (a normal outcome: caps, config).
+        /// </summary>
+        internal static bool BeginSpray(
+            int key, Transform creatureRoot, ChainsawSprayPose pose, float scale, string label, Color tint)
+        {
+            if (creatureRoot == null || pose == null || !StreamsAvailable)
+                return false;
+
+            float safeScale = float.IsNaN(scale) || float.IsInfinity(scale) ? 1f : Mathf.Max(0.01f, scale);
+            return BloodFxBridge.BeginCreatureStream(key, creatureRoot, pose, safeScale, label, tint);
+        }
+
+        /// <summary>One spurt on an open stream; a no-op when streams are unavailable.</summary>
+        internal static void PulseSpray(int key, float intensity)
+        {
+            if (!BloodFxBridge.StreamsAvailable)
+                return;
+
+            BloodFxBridge.PulseCreatureStream(key, float.IsNaN(intensity) ? 0f : Mathf.Clamp01(intensity));
+        }
+
+        /// <summary>
+        /// Close a stream. Deliberately not behind <see cref="IsAvailable"/>: a stream opened
+        /// before the user switched blood off must still close. Never throws.
+        /// </summary>
+        internal static void EndSpray(int key, string reason)
+        {
+            if (!BloodFxBridge.StreamsAvailable)
+                return;
+
+            BloodFxBridge.EndCreatureStream(key, reason);
+        }
+
+        /// <summary>
+        /// Whether BloodFX also exposes the creature-wound API (BloodVFX 1.1.5 and later, #765
+        /// W9-D2): a bone-parented gush, a per-cut slash and a body mark. Behind the same gates as
+        /// <see cref="IsAvailable"/>; an older BloodFX lacks it, which is normal.
+        /// </summary>
+        internal static bool WoundsAvailable
+        {
+            get { return IsAvailable && BloodFxBridge.HasWoundApi; }
+        }
+
+        /// <summary>
+        /// Open a wound (#765 W9-D2): a gush parented to <paramref name="anchor"/> (a creature bone)
+        /// at <paramref name="localPoint"/>, throwing along <paramref name="localDirection"/>, both
+        /// in the anchor's local space, in <paramref name="tint"/> (<see cref="Color.clear"/> is the
+        /// authored red). Restarting an open <paramref name="key"/> replaces it. False when wounds
+        /// are unavailable, <paramref name="key"/> is 0 (<see cref="EndWound"/> could never close
+        /// it), the anchor is null, a point or direction is non-finite, or BloodFX declines (a
+        /// normal outcome: caps, config).
+        /// </summary>
+        internal static bool BeginWound(
+            int key, Transform anchor, Vector3 localPoint, Vector3 localDirection, Color tint, float scale, string label)
+        {
+            if (key == 0 || anchor == null || !IsFinite(localPoint) || !IsFinite(localDirection) || !WoundsAvailable)
+                return false;
+
+            float safeScale = SafeWoundScale(scale);
+            return BloodFxBridge.BeginCreatureWound(key, anchor, localPoint, localDirection, tint, safeScale, label);
+        }
+
+        /// <summary>
+        /// One pulse on an open wound (#765 W9-D2): a keep-alive, the gush again, and a slash along
+        /// the world-space <paramref name="cutDirection"/> (zero is no slash). Intensity is clamped
+        /// to [0, 1] (NaN as 0); a non-finite direction is no slash. A no-op when the wound API is
+        /// missing, like <see cref="PulseSpray"/>.
+        /// </summary>
+        internal static void PulseWound(int key, float intensity, Vector3 cutDirection)
+        {
+            if (!BloodFxBridge.HasWoundApi)
+                return;
+
+            BloodFxBridge.PulseCreatureWound(
+                key,
+                float.IsNaN(intensity) ? 0f : Mathf.Clamp01(intensity),
+                IsFinite(cutDirection) ? cutDirection : Vector3.zero);
+        }
+
+        /// <summary>
+        /// One slash at a world <paramref name="point"/> along <paramref name="direction"/>, for a
+        /// cut without a wound (#765 W9-D2: a refused wound, a player). <paramref name="key"/> is
+        /// only BloodFX's 0.12 s rate-limit key. False when wounds are unavailable, an input is
+        /// non-finite, or BloodFX declines.
+        /// </summary>
+        internal static bool PlaySlash(int key, Vector3 point, Vector3 direction, Color tint, float scale)
+        {
+            if (!IsFinite(point) || !IsFinite(direction) || !WoundsAvailable)
+                return false;
+
+            return BloodFxBridge.PlayCreatureSlash(key, point, direction, tint, SafeWoundScale(scale));
+        }
+
+        /// <summary>
+        /// Close a wound; BloodFX lets its drops finish falling. Deliberately not behind
+        /// <see cref="IsAvailable"/>: a wound opened before the user switched blood off must still
+        /// close. Never throws.
+        /// </summary>
+        internal static void EndWound(int key, string reason)
+        {
+            if (key == 0 || !BloodFxBridge.HasWoundApi)
+                return;
+
+            BloodFxBridge.EndCreatureWound(key, reason);
+        }
+
+        /// <summary>
+        /// One body decal on <paramref name="anchor"/> at <paramref name="worldSurface"/>, projecting
+        /// along <paramref name="worldDirection"/>, the direction the blow travelled into the body
+        /// (#765 W9-D2). <paramref name="key"/> is the creature's mark channel (use a stable
+        /// per-creature key: BloodFX caps the marks per key). True when BloodFX placed a mark; false
+        /// when wounds are unavailable, the anchor is null, an input is non-finite, or nothing was
+        /// placed.
+        /// </summary>
+        internal static bool PlaceBodyMark(
+            int key, Transform anchor, Vector3 worldSurface, Vector3 worldDirection, Color tint, float scale, string label)
+        {
+            if (anchor == null || !IsFinite(worldSurface) || !IsFinite(worldDirection) || !WoundsAvailable)
+                return false;
+
+            GameObject mark = BloodFxBridge.PlaceCreatureBodyMark(
+                key, anchor, worldSurface, worldDirection, tint, SafeWoundScale(scale), label);
+            return mark != null;
+        }
+
+        /// <summary>A wound, slash or mark size for BloodFX (#765 W9-D2): NaN or infinite as 1, at
+        /// least 0.01, as <see cref="BeginSpray"/>'s; BloodFX clamps it to [0.25, 4] itself.</summary>
+        private static float SafeWoundScale(float scale)
+        {
+            return float.IsNaN(scale) || float.IsInfinity(scale) ? 1f : Mathf.Max(0.01f, scale);
         }
     }
 }

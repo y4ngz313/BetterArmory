@@ -269,10 +269,13 @@ namespace Y4NGZUpgrades.Weapons
             _moveBloom = Mathf.Lerp(
                 _moveBloom, moveTarget, 1f - Mathf.Exp(-MoveBloomFollowSpeed * dt));
 
-            // --- Recoil term. The driver already wrote the kick into the player's real look state,
-            // so the shot genuinely goes where the crosshair is; what is left to represent is that
-            // the muzzle has not settled yet. Reading the spring residual means this term decays on
-            // the driver's own schedule with nothing to keep in sync. The permanent climb is
+            // --- Recoil term. The driver writes the kick into the player's real look state (over a
+            // short ramp since #680), so the shot genuinely goes where the crosshair is; what is left
+            // to represent is that the muzzle has not settled yet. PendingKickDegrees is the spring's
+            // pending bloom: the authored spring kick, raised in full on the shot and decaying at the
+            // weapon's RecoilRecoverySpeed (the same speed as the shot bloom above), with nothing to
+            // keep in sync. It ignores Recoil Strength and the camera's own
+            // spring-back speed, which are camera feel only (#680). The permanent climb is
             // deliberately excluded: the player pulls it out with the mouse, and a reticle that grew
             // once per shot and never came back would be wrong the moment they did. ---
             float recoilBloom = 0f;

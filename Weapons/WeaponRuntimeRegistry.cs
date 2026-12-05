@@ -6,18 +6,10 @@ namespace Y4NGZUpgrades.Weapons
     /// <summary>
     /// Generation-neutral lookup for callers that want a registered weapon, not an implementation
     /// detail. Keeping this seam explicit lets an individual weapon migrate from the cloned
-    /// registry to the native one without disappearing from rewards, icons, dev spawning, or name
-    /// collision handling.
+    /// registry to the native one without its callers changing.
     /// </summary>
     internal static class WeaponRuntimeRegistry
     {
-        internal static bool TryRegisterAll()
-        {
-            bool cloned = WeaponRegistry.TryRegisterAll();
-            bool native = NativeWeaponRegistry.TryRegisterAll();
-            return cloned && native;
-        }
-
         internal static GameObject PrefabFor(string configId)
         {
             WeaponConfig config = ExactConfig(configId);
@@ -36,16 +28,6 @@ namespace Y4NGZUpgrades.Weapons
             return config.Native
                 ? NativeWeaponRegistry.ItemFor(config.Id)
                 : WeaponRegistry.ItemFor(config.Id);
-        }
-
-        internal static void DebugSpawnAtLocalPlayer(WeaponConfig config)
-        {
-            if (config == null)
-                return;
-            if (config.Native)
-                NativeWeaponRegistry.DebugSpawnAtLocalPlayer(config);
-            else
-                WeaponRegistry.DebugSpawnWeaponAtLocalPlayer(config);
         }
 
         private static WeaponConfig ExactConfig(string configId)

@@ -1,6 +1,7 @@
 using System;
 using GameNetcodeStuff;
 using UnityEngine.InputSystem;
+using Y4NGZUpgrades.HUD;
 
 namespace Y4NGZUpgrades.Weapons
 {
@@ -8,14 +9,17 @@ namespace Y4NGZUpgrades.Weapons
     /// The reload key for every Y4NGZ weapon.
     ///
     /// <b>What this replaced.</b> Reload used to ride on vanilla's right-interact edge — the
-    /// <c>ItemTertiaryUse</c> action, whose stock binding is RMB — because the weapons are built on
-    /// (or modelled after) <c>ShotgunItem</c>, and that is how the vanilla shotgun reloads. There was
-    /// no Y4NGZ binding to change: the key was vanilla's, shared with every other item in the game.
+    /// <c>ItemTertiaryUse</c> action, whose stock binding is E (<c>&lt;Keyboard&gt;/e</c>; Q is
+    /// <c>ItemSecondaryUse</c> and RMB is vanilla's <c>PingScan</c>, per the binding table in the
+    /// game's own input asset, <c>Lethal Company_Data/globalgamemanagers.assets</c>) — because the
+    /// weapons are built on (or modelled after) <c>ShotgunItem</c>, and that is how the vanilla
+    /// shotgun reloads. There was no Y4NGZ binding to change: the key was vanilla's, shared with
+    /// every other item in the game.
     /// So the binding is introduced here, on <see cref="BetterArmory.ArmoryKeybinds.ReloadWeapon"/>, defaulting
     /// to <c>R</c> and rebindable from the InputUtils controls menu like the mod's other keys.
     ///
-    /// <b>RMB no longer reloads our weapons.</b> Leaving both live would make the control tip a lie
-    /// and quietly reserve the right mouse button, which a later aim-down-sights pass wants. The
+    /// <b>Right-interact (E) no longer reloads our weapons.</b> Leaving both live would make the
+    /// control tip a lie and quietly reserve vanilla's E on every Y4NGZ weapon. The
     /// suppression is owner-side only (<see cref="AcceptRightInteractReload"/>): the interact-LR RPC
     /// still replicates to remote clients, where the reload branch is a no-op or drives visuals, and
     /// it self-disables if InputUtils never produced the action, so a failed keybind cannot leave a
@@ -24,7 +28,6 @@ namespace Y4NGZUpgrades.Weapons
     internal static class WeaponReloadInput
     {
         internal const string DefaultBindingPath = "<Keyboard>/r";
-        private const string FallbackKeyLabel = "R";
 
         /// <summary>True only for the duration of the local dispatch below, so the reload branch can
         /// tell "the player pressed the reload key" from "the player pressed right-interact".</summary>
@@ -38,59 +41,10 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static bool AcceptRightInteractReload => _dispatching || Action == null;
 
-        /// <summary>Live label for the bound key, for control tips ("R", "MMB", "NUM5", ...).</summary>
-        internal static string KeyLabel
-        {
-            get
-            {
-                try
-                {
-                    InputAction action = Action;
-                    if (action == null || action.bindings.Count == 0)
-                        return FallbackKeyLabel;
-
-                    string path = action.bindings[0].effectivePath;
-                    if (string.IsNullOrEmpty(path))
-                        return FallbackKeyLabel;
-
-                    int slash = path.LastIndexOf('/');
-                    string leaf = slash >= 0 && slash < path.Length - 1 ? path.Substring(slash + 1) : path;
-                    return string.IsNullOrEmpty(leaf) ? FallbackKeyLabel : leaf.ToUpperInvariant();
-                }
-                catch (Exception)
-                {
-                    return FallbackKeyLabel;
-                }
-            }
-        }
-
-        /// <summary>"Reload" -> "Reload : [R]". Used both when the Item's tooltip array is authored
-        /// and whenever it is refreshed, so a rebind shows up without a restart.</summary>
-        internal static string Tooltip(string verb) => verb + " : [" + KeyLabel + "]";
-
-        /// <summary>
-        /// Rewrite every reload line in an <c>Item.toolTips</c> array in place. Matches on the verb
-        /// rather than the whole string because the three cloned weapons word theirs differently
-        /// ("Reload", "Reload fuel", "Reload grenades").
-        /// </summary>
-        internal static void ApplyReloadTooltips(string[] tips)
-        {
-            if (tips == null)
-                return;
-
-            for (int i = 0; i < tips.Length; i++)
-            {
-                string tip = tips[i];
-                if (string.IsNullOrEmpty(tip) || !tip.StartsWith("Reload", StringComparison.Ordinal))
-                    continue;
-
-                int separator = tip.IndexOf(" : ", StringComparison.Ordinal);
-                if (separator <= 0)
-                    continue;
-
-                tips[i] = Tooltip(tip.Substring(0, separator));
-            }
-        }
+        /// <summary>True only while the reload key itself is being dispatched: what lets the
+        /// chainsaw's pull (#531) answer R and never E, which reaches the same right-interact
+        /// branch, nor the no-keybind fallback above.</summary>
+        internal static bool IsReloadKeyDispatch => _dispatching;
 
         /// <summary>
         /// Mirrors <c>PlayerControllerB.ItemTertiaryUse_performed</c> gate for gate — that method is
@@ -122,6 +76,16 @@ namespace Y4NGZUpgrades.Weapons
 
                 GrabbableObject held = player.currentlyHeldObjectServer;
                 if (held == null || held.GetComponent<IY4NGZFpWeapon>() == null)
+                    return;
+                // A melee swing (#675) has no reload: the key stays inert for it, as for every
+                // item that is not a Y4NGZ weapon.
+                if (held is Y4NGZWeaponBase native && native.Config != null
+                    && native.Config.FireMode == WeaponFireMode.MeleeSwing)
+                    return;
+                // A weapon that cannot reload (#675, the Extinguisher) leaves the key inert the
+                // same way.
+                if (held is Y4NGZWeaponBase reloadable && reloadable.Config != null
+                    && !WeaponReloadGate.AllowsReloadKey(reloadable.Config.CanReload))
                     return;
 
                 player.timeSinceSwitchingSlots = 0f;

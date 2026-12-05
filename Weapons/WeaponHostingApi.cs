@@ -59,7 +59,8 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private static readonly HashSet<string> Reported = new HashSet<string>(StringComparer.Ordinal);
 
-        /// <summary>Reused by <see cref="PlayImpact"/>, which resolves exactly one hit and hands it
+        /// <summary>Reused by <see cref="DrawImpact"/>, which serves both <see cref="PlayImpact"/> and
+        /// <see cref="PlayCreatureImpact"/>: it resolves exactly one hit and hands it
         /// to a list-taking effects entry point. Nothing downstream retains the list.</summary>
         private static readonly List<WeaponHit> SingleHit = new List<WeaponHit>(1);
 
@@ -265,8 +266,8 @@ namespace Y4NGZUpgrades.Weapons
         /// not by the bore, because a model seated slightly off-axis on a rig would otherwise throw
         /// its burst visibly sideways. Pass <see cref="Vector3.zero"/> to fall back to the model's
         /// own bore direction.</param>
-        /// <param name="scale">Uniform multiplier on the effect, on top of the user's configured
-        /// muzzle-flash scale. Pass 1 for the same size a player's weapon draws.</param>
+        /// <param name="scale">Uniform multiplier on the effect's authored rifle size. Pass 1 for
+        /// the same size a player's weapon draws.</param>
         public static void PlayMuzzleFlash(GameObject modelRoot, string configId, Vector3 worldForward, float scale)
         {
             try
@@ -287,20 +288,67 @@ namespace Y4NGZUpgrades.Weapons
                     ? config.MuzzleFlashPrefabName
                     : WeaponVfxRuntimeAssets.MuzzleFlash01;
 
-                float userScale = Plugin.WeaponsMuzzleFlashScale != null
-                    ? Plugin.WeaponsMuzzleFlashScale.Value
-                    : 1f;
-
                 WeaponMuzzleFlash.PlayHosted(
                     modelRoot,
                     landmarks,
                     prefabName,
                     worldForward,
-                    userScale * Mathf.Max(0.01f, scale));
+                    Mathf.Max(0.01f, scale));
             }
             catch (Exception e)
             {
                 ReportOnce("flash:" + configId, e);
+            }
+        }
+
+        /// <summary>The flash <see cref="PlayMuzzleFlashAt"/> draws. Flash 02: 01 reads only from
+        /// the side, and 03 is the rifle burst with a 2.4 m side jet, while 02's core glow and short
+        /// forward jet still read from any side when scaled down to a small barrel.</summary>
+        private const string ExternalMuzzleFlashPrefab = WeaponVfxRuntimeAssets.MuzzleFlash02;
+
+        /// <summary>
+        /// External seam, bound by name with exactly these parameter types: this pack's own muzzle
+        /// flash at a muzzle the caller places, for a gun that is not one of this pack's weapons.
+        /// The flash only, no vanilla flare or light. Cosmetic and local: call it on each client
+        /// that should see the shot. A new member, so <see cref="ProtocolVersion"/> stays 1. Never
+        /// throws.
+        /// </summary>
+        /// <param name="parent">Carries the flash for its brief life, or null. Its scale never
+        /// reaches the drawn size.</param>
+        /// <param name="worldPosition">The muzzle, in world space.</param>
+        /// <param name="worldForward">Out of the bore, in world space; any length but zero.</param>
+        /// <param name="scale">Multiplier on the flash's authored rifle size.</param>
+        /// <returns>True when a flash was drawn; false when <paramref name="scale"/> is 0 or less
+        /// or not finite, <paramref name="worldPosition"/> or
+        /// <paramref name="worldForward"/> is not finite, <paramref name="worldForward"/> is zero,
+        /// the flash asset did not load, or anything failed.</returns>
+        public static bool PlayMuzzleFlashAt(Transform parent, Vector3 worldPosition, Vector3 worldForward, float scale)
+        {
+            try
+            {
+                if (!IsFinite(worldPosition) || !IsFinite(worldForward))
+                    return false;
+
+                // Zero, or so long its square overflowed: normalising left no direction.
+                Vector3 forward = worldForward.normalized;
+                if (!(forward.sqrMagnitude > 0.5f))
+                    return false;
+
+                // A scale of 0 or less, NaN or infinity draws nothing.
+                if (!(scale > 0f) || float.IsInfinity(scale))
+                    return false;
+
+                return WeaponMuzzleFlash.PlayAt(
+                    parent,
+                    worldPosition,
+                    forward,
+                    ExternalMuzzleFlashPrefab,
+                    scale);
+            }
+            catch (Exception e)
+            {
+                ReportOnce("flashat", e);
+                return false;
             }
         }
 
@@ -385,34 +433,108 @@ namespace Y4NGZUpgrades.Weapons
                     return;
 
                 bool hitEnemy = hitCollider.GetComponentInParent<EnemyAICollisionDetect>() != null;
-
-                var hit = new WeaponHit
-                {
-                    Point = point,
-                    Normal = normal,
-                    Collider = hitCollider,
-                    Distance = 0f,
-                    HitEnemy = hitEnemy,
-                    // A creature carries no surface; the world path reads one off the collider the
-                    // same way the ballistics pass does.
-                    SurfaceIndex = hitEnemy
-                        ? WeaponSurfaceClassifier.UnknownSurface
-                        : WeaponSurfaceClassifier.ResolveSurfaceIndex(hitCollider),
-                };
-
-                WeaponConfig config = WeaponCatalog.ById(configId);
-
-                SingleHit.Clear();
-                SingleHit.Add(hit);
-                WeaponImpactEffects.PlayShotImpacts(
-                    SingleHit,
-                    Plugin.WeaponsImpactScale != null ? Plugin.WeaponsImpactScale.Value : 1f,
-                    config != null ? config.AmmoType : WeaponAmmoType.HeavyCaliberRounds);
-                SingleHit.Clear();
+                DrawImpact(point, normal, hitCollider, configId, hitEnemy);
             }
             catch (Exception e)
             {
                 ReportOnce("impact:" + configId, e);
+            }
+        }
+
+        /// <summary>
+        /// A creature impact the caller has already judged to be a creature (#680): the chainsaw's
+        /// creature contact. <see cref="PlayImpact"/> decides "creature or world" by looking for
+        /// <c>EnemyAICollisionDetect</c> above the collider, and on the host the chainsaw can
+        /// accept an Enemies-layer collider that has none; that hit was then drawn as a world hit,
+        /// with a bullet hole parented to the creature that floated in the air after it died. This
+        /// entry point is told it is a creature, so the hit is always drawn as a creature impact
+        /// and can never reach the world path's burst, surface clip or bullet hole. Internal, so it
+        /// is not part of the hosting seam and <see cref="ProtocolVersion"/> does not move.
+        /// </summary>
+        internal static void PlayCreatureImpact(Vector3 point, Vector3 normal, Collider creatureCollider, string configId)
+        {
+            try
+            {
+                if (creatureCollider == null)
+                    return;
+
+                DrawImpact(point, normal, creatureCollider, configId, hitEnemy: true);
+            }
+            catch (Exception e)
+            {
+                ReportOnce("creatureimpact:" + configId, e);
+            }
+        }
+
+        /// <summary>
+        /// The shared body of <see cref="PlayImpact"/> and <see cref="PlayCreatureImpact"/>: build
+        /// the one hit and hand it to the effects entry point. Throws; each caller reports under
+        /// its own key. <paramref name="hitEnemy"/> is decided by the caller.
+        /// </summary>
+        private static void DrawImpact(
+            Vector3 point, Vector3 normal, Collider hitCollider, string configId, bool hitEnemy)
+        {
+            var hit = new WeaponHit
+            {
+                Point = point,
+                Normal = normal,
+                Collider = hitCollider,
+                Distance = 0f,
+                HitEnemy = hitEnemy,
+                // A creature carries no surface; the world path reads one off the collider the
+                // same way the ballistics pass does.
+                SurfaceIndex = hitEnemy
+                    ? WeaponSurfaceClassifier.UnknownSurface
+                    : WeaponSurfaceClassifier.ResolveSurfaceIndex(hitCollider),
+            };
+
+            WeaponConfig config = WeaponCatalog.ById(configId);
+
+            SingleHit.Clear();
+            SingleHit.Add(hit);
+            WeaponImpactEffects.PlayShotImpacts(
+                SingleHit,
+                1f,
+                config != null ? config.AmmoType : WeaponAmmoType.HeavyCaliberRounds);
+            SingleHit.Clear();
+        }
+
+        /// <summary>
+        /// A world impact already resolved to a surface (#531): the chainsaw's world contact, on the
+        /// host from the collider it touched and on a client from the WorldContact message. Draws
+        /// what <see cref="PlayImpact"/> draws for a world collider (burst, the surface clip when
+        /// <paramref name="playSurfaceAudio"/>, the same
+        /// caps and pools) from the given surface index and family, without resolving either again,
+        /// and a bullet hole only when <paramref name="kind"/> leaves one
+        /// (<see cref="WeaponWorldImpactFamilies.LeavesBulletHole"/>), or a melee mark when it leaves
+        /// that (<see cref="WeaponWorldImpactFamilies.LeavesMark"/>, #722; the chainsaw's ragged chop).
+        /// <paramref name="surfaceCollider"/> is only named in the burst's diagnostic (a mark finds its
+        /// own static anchor from the point and normal); null is fine.
+        /// <paramref name="strikeDirection"/> is the sanitised world direction the weapon travelled,
+        /// zero for none. The caller has already judged it a
+        /// surface (<see cref="WeaponImpactEffects.IsImpactSurface"/>). Internal, so it is not part
+        /// of the hosting seam and <see cref="ProtocolVersion"/> does not move.
+        /// </summary>
+        internal static void PlayWorldImpact(
+            Vector3 point, Vector3 normal, Collider surfaceCollider, int surfaceIndex, WeaponWorldImpactFamily family,
+            WeaponWorldContactKind kind, Vector3 strikeDirection, string configId, bool playSurfaceAudio = true)
+        {
+            try
+            {
+                WeaponImpactEffects.PlayResolvedWorldImpact(
+                    point,
+                    normal,
+                    surfaceCollider,
+                    surfaceIndex,
+                    family,
+                    kind,
+                    1f,
+                    strikeDirection,
+                    playSurfaceAudio);
+            }
+            catch (Exception e)
+            {
+                ReportOnce("worldimpact:" + configId, e);
             }
         }
 
@@ -580,6 +702,14 @@ namespace Y4NGZUpgrades.Weapons
             root.layer = layer;
             for (int i = 0; i < root.transform.childCount; i++)
                 SetLayerRecursively(root.transform.GetChild(i).gameObject, layer);
+        }
+
+        /// <summary>No component is NaN or infinite.</summary>
+        private static bool IsFinite(Vector3 v)
+        {
+            return !float.IsNaN(v.x) && !float.IsInfinity(v.x)
+                && !float.IsNaN(v.y) && !float.IsInfinity(v.y)
+                && !float.IsNaN(v.z) && !float.IsInfinity(v.z);
         }
 
         private static void ReportOnce(string key, Exception e)

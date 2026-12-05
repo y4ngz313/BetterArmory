@@ -70,6 +70,7 @@ namespace Y4NGZUpgrades.Weapons
                     BuildAndRegister(config);
 
                 _registered = true;
+                ArmoryContentConfig.WeaponApplied += OnWeaponApplied;
 
                 // One receipt, on the pass that flipped _registered — never on the idempotent
                 // re-entries that follow it from the later hooks (#277).
@@ -80,6 +81,12 @@ namespace Y4NGZUpgrades.Weapons
                         $"{LogPrefix} Registered 0 native weapons: the native weapon catalog yielded no " +
                         "entries. No Y4NGZ weapon will appear in game.");
 
+                // The Items above carry no foley yet. Land whatever the pool has already decoded
+                // before any spawn, and start the pool load if nothing has (#647); the one-shot
+                // decode's own completion pass covers the rest.
+                if (Prefabs.Count > 0)
+                    WeaponSoundRegistry.TryApplyAll();
+
                 return true;
             }
             catch (Exception e)
@@ -89,21 +96,38 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        /// <summary>
+        /// Builds one externally registered weapon (#595). Before the native pass has run this
+        /// does nothing, because <see cref="TryRegisterAll"/> walks
+        /// <see cref="WeaponCatalog.AllNative"/>, which already holds the weapon, and builds it in
+        /// catalog order. After that pass it builds the weapon now; an id that already has a
+        /// prefab is skipped, so a repeat call is harmless.
+        /// </summary>
+        internal static void RegisterLate(WeaponConfig config)
+        {
+            if (!_registered || config == null)
+                return;
+
+            try
+            {
+                int before = Prefabs.Count;
+                BuildAndRegister(config);
+                // A weapon registered after the pool settled would keep null foley until the next
+                // StartOfRound otherwise (#647).
+                if (Prefabs.Count > before)
+                    WeaponSoundRegistry.TryApplyAll();
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogError(
+                    $"{LogPrefix} Late registration of {config.DisplayName} failed (other gameplay continues): {e}");
+            }
+        }
+
         private static void BuildAndRegister(WeaponConfig config)
         {
             if (config == null || PrefabFor(config.Id) != null)
                 return;
-
-            // "Enabled = false" means the weapon is never built at all: no prefab, no Item, no
-            // network hash, nothing for the shop or a scrap pool to reference. ArmoryPrizeApi's
-            // pools filter on exactly this (a null Item or prefab), so LUCKY-8 drops it too without
-            // needing to know the config exists.
-            if (!ArmoryContentConfig.IsWeaponEnabled(config.Id))
-            {
-                Plugin.Log?.LogInfo(
-                    $"{LogPrefix} {config.DisplayName} is disabled in config; not registering it.");
-                return;
-            }
 
             GameObject prefab = BuildPrefab(config, out GameObject holder);
             Item item = BuildItemProperties(config, prefab);
@@ -118,13 +142,38 @@ namespace Y4NGZUpgrades.Weapons
             DawnLibCompat.FixMixerGroups(prefab);
             DawnLibCompat.RegisterNetworkPrefab(prefab);
             string weaponId = config.Id;
+            // Fixed now, so a change to the mode, a toggle or the rarity applies at the next launch. A
+            // RequiresWorldBundle weapon whose bundle is absent still registers here — the network
+            // prefab list must match across peers — but never lists or spawns.
+            AcquisitionMode mode = ArmoryContentConfig.Acquisition;
+            WeaponAcquisitionInput acquisition = ArmoryContentConfig.AcquisitionInput(config);
+            int interiorWeight = WeaponAcquisition.InteriorWeight(mode, acquisition);
+            // An external weapon may weigh each moon itself, from a list it fixes now around the
+            // rarity, whenever finds are allowed: a moon it names keeps its own weight at rarity 0.
+            Func<ScrapMoon, int> interiorMoonWeight = null;
+            if (WeaponAcquisition.FindsAllowed(mode, acquisition)
+                && ExternalWeapons.TryGet(weaponId, out ExternalWeapon external) && external.InteriorMoonWeight != null)
+            {
+                try
+                {
+                    interiorMoonWeight = external.InteriorMoonWeight(Math.Max(0, acquisition.InteriorSpawnRarity));
+                }
+                catch (Exception e)
+                {
+                    Plugin.Log?.LogError(
+                        $"{LogPrefix} {config.DisplayName}'s per-moon interior weights threw; it registers its " +
+                        $"fixed interior weight {interiorWeight} on every moon instead: {e}");
+                }
+            }
+
             DawnLibCompat.RegisterItem(
                 weaponId,
                 item,
-                shopEnabled: () => ArmoryContentConfig.IsWeaponPurchasable(weaponId),
-                shopPrice: () => ArmoryContentConfig.WeaponShopPrice(weaponId, config.CreditsWorth),
+                shopEnabled: () => ArmoryContentConfig.IsWeaponInShop(config),
+                shopPrice: () => ArmoryContentConfig.WeaponShopPrice(weaponId, config.ShopPrice),
                 shopDescription: config.ShopDescription,
-                interiorWeight: () => ArmoryContentConfig.WeaponInteriorWeight(weaponId));
+                interiorWeight: interiorWeight,
+                interiorMoonWeight: interiorMoonWeight);
 
             Prefabs[config.Id] = prefab;
             Items[config.Id] = item;
@@ -132,10 +181,57 @@ namespace Y4NGZUpgrades.Weapons
                 PrefabHolders.Add(holder);
 
             NetworkObject networkObject = prefab.GetComponent<NetworkObject>();
+            bool hidden = IsHiddenForMissingBundle(config);
             Plugin.Log?.LogInfo(
                 $"{LogPrefix} Registered native {config.DisplayName} " +
                 $"(hash={networkObject?.GlobalObjectIdHash ?? 0u}, magazine={config.MagazineSize}, " +
-                $"rpm={config.RoundsPerMinute}, ammo={config.AmmoType}).");
+                $"rpm={config.RoundsPerMinute}, ammo={config.AmmoType}" +
+                (hidden ? ", hidden: world bundle missing" : string.Empty) +
+                $"): interior weight {interiorWeight}" +
+                (interiorMoonWeight != null ? ", per moon from its own list" : string.Empty) +
+                $" (Acquisition Mode {mode}).");
+        }
+
+        /// <summary>Per-weapon answer of <see cref="IsHiddenForMissingBundle"/>, decided once: our
+        /// own bundle files do not appear or vanish mid-session, and the shop asks on every redraw.</summary>
+        private static readonly Dictionary<string, bool> HiddenForMissingBundle =
+            new Dictionary<string, bool>(StringComparer.Ordinal);
+
+        /// <summary>
+        /// True when a <see cref="WeaponConfig.RequiresWorldBundle"/> weapon's world bundle is not
+        /// present (#531): the shop and the interior pools skip it, while its Item and network prefab
+        /// stay registered so every peer's prefab list still matches.
+        /// Uses <see cref="WeaponModelRuntimeAssets.AssetsAvailable"/>, which probes without loading
+        /// the bundle. Warns once per weapon per session and never throws.
+        /// </summary>
+        internal static bool IsHiddenForMissingBundle(WeaponConfig config)
+        {
+            if (config == null || !config.RequiresWorldBundle)
+                return false;
+
+            if (HiddenForMissingBundle.TryGetValue(config.Id, out bool hidden))
+                return hidden;
+
+            try
+            {
+                hidden = !WeaponModelRuntimeAssets.AssetsAvailable(config.Id);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"[Y4NGZWeapons] {config.DisplayName} bundle probe failed: {e.Message}");
+                hidden = true;
+            }
+
+            HiddenForMissingBundle[config.Id] = hidden;
+            if (hidden)
+            {
+                string bundleName = WeaponModelRuntimeAssets.ById(config.Id)?.BundleName ?? "(no bundle entry)";
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZWeapons] {config.DisplayName} world bundle {bundleName} not found; " +
+                    $"{config.DisplayName} is hidden from the shop and interiors.");
+            }
+
+            return hidden;
         }
 
         private static GameObject BuildPrefab(WeaponConfig config, out GameObject holder)
@@ -177,15 +273,27 @@ namespace Y4NGZUpgrades.Weapons
 
             Y4NGZWeaponBase weapon = root.AddComponent<Y4NGZWeaponBase>();
             weapon.ConfigId = config.Id;
-            weapon.Magazine = config.MagazineSize;
             weapon.SafetyOn = config.StartsWithSafetyOn;
             ApplyWeaponVfxConfig(weapon, config);
+            // Chainsaw (#531): its rev, pull, contact and presentation driver rides the prefab, so
+            // every instance on every peer has it before the weapon first looks it up.
+            if (config.FireMode == WeaponFireMode.Melee)
+                root.AddComponent<ChainsawDriver>();
+            // Melee swing (#675): its cadence, swing presentation and host hit sweep ride the prefab
+            // on the same terms.
+            if (config.FireMode == WeaponFireMode.MeleeSwing)
+                root.AddComponent<MeleeSwingDriver>();
+            // Extinguisher (#675): its held spray, charge, host cone sweep and spray presentation ride
+            // the prefab on the same terms.
+            if (config.FireMode == WeaponFireMode.ExtinguisherStream)
+                root.AddComponent<ExtinguisherStreamDriver>();
             weapon.grabbable = true;
             weapon.grabbableToEnemies = true;
             weapon.deactivated = false;
             weapon.isHeld = false;
             weapon.isPocketed = false;
-            weapon.isInFactory = false;
+            // isInFactory keeps GrabbableObject's default true, as on vanilla scrap; pickup and
+            // entrances rewrite it. The Item is never conductive metal, so lightning never targets it.
             weapon.scrapValue = 0;
             weapon.rotateObject = false;
             weapon.propBody = body;
@@ -201,14 +309,13 @@ namespace Y4NGZUpgrades.Weapons
             // leave a 13 cm pistol with a grab volume pointing the wrong way — the kind of silent
             // mismatch that reads in game as "sometimes I cannot pick it up".
             Bounds mounted = ResolveMountedBounds(root, landmarks);
+            Bounds pickup = landmarks != null
+                ? config.ResolvePickupColliderBounds(mounted)
+                : new Bounds(new Vector3(0f, 0.02f, 0f), new Vector3(0.06f, 0.15f, 0.24f));
             BoxCollider collider = root.AddComponent<BoxCollider>();
             collider.isTrigger = false;
-            collider.size = landmarks != null
-                ? mounted.size + Vector3.one * 0.02f
-                : new Vector3(0.06f, 0.15f, 0.24f);
-            collider.center = landmarks != null
-                ? mounted.center
-                : new Vector3(0f, 0.02f, 0f);
+            collider.size = pickup.size;
+            collider.center = pickup.center;
             collider.gameObject.layer = PropsLayer;
             SetTagSafe(collider.gameObject, "PhysicsProp");
 
@@ -225,10 +332,7 @@ namespace Y4NGZUpgrades.Weapons
         ///
         /// <b>Why this is not optional.</b> Everything in <see cref="BuildPrefab"/> runs once, at
         /// pre-host registration, behind the <c>_registered</c> latch. Without this, every candidate
-        /// value costs a full game restart — and the mount has three of them, one of which
-        /// (<c>M1911 Visual Scale</c>) is an eyeball call that wants a dozen tries. The cloned
-        /// generation has had <c>WeaponVisuals.RetuneInstance</c> for exactly this reason since the
-        /// shotgun grip rounds; the native path never got one.
+        /// mount value costs a full game restart.
         ///
         /// The grab collider is recomputed alongside, because it is derived from the visual root's
         /// live transform. Scaling the model without it would grow the gun and leave the volume you
@@ -259,17 +363,10 @@ namespace Y4NGZUpgrades.Weapons
                 var collider = instance.GetComponent<BoxCollider>();
                 if (collider != null)
                 {
-                    collider.size = mounted.size + Vector3.one * 0.02f;
-                    collider.center = mounted.center;
+                    Bounds pickup = config.ResolvePickupColliderBounds(mounted);
+                    collider.size = pickup.size;
+                    collider.center = pickup.center;
                 }
-
-                if (WeaponVfxDiagnostics.Once("retune." + config.Id))
-                    WeaponVfxDiagnostics.Emit(
-                        $"{LogPrefix} {config.DisplayName} mount retuned on spawn: " +
-                        $"pos={visualRoot.localPosition.ToString("F3")} " +
-                        $"euler={visualRoot.localEulerAngles.ToString("F1")} " +
-                        $"scale={visualRoot.localScale.x:F3} " +
-                        $"grabBox={(collider != null ? collider.size.ToString("F3") : "<none>")}.");
             }
             catch (Exception e)
             {
@@ -294,16 +391,11 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// Mounts the weapon's world model under a child named by
-        /// <see cref="WeaponLandmarks.VisualRootName"/>, which is what makes the gate 2 landmark
-        /// contract load-bearing: <c>ResolvedHostIsAuthoritative</c> returns true,
-        /// <c>MatchesAuthoredGeometry</c> passes against the measured extents, and <c>TryGetBore</c>
-        /// puts the muzzle 13.15 cm ahead of the origin where the real barrel ends.
-        ///
-        /// The M1911 mounts the real model from <c>y4ngz-upgrades-m1911.lethalbundle</c>. If that
-        /// bundle is missing it falls back to the placeholder box this method used to build
-        /// unconditionally — a box sized from the same authored <see cref="WeaponLandmarks.ModelBounds"/>,
-        /// so every landmark still resolves and the weapon still fires. Naming the visual root in the
-        /// contract is what let the model replace the box with no other code change.
+        /// <see cref="WeaponLandmarks.VisualRootName"/>, so <c>ResolvedHostIsAuthoritative</c> returns
+        /// true and every landmark, <c>TryGetBore</c>'s muzzle included, resolves in the frame it was
+        /// measured in. When no model mounts, a placeholder box sized from the same authored
+        /// <see cref="WeaponLandmarks.ModelBounds"/> stands in, so every landmark still resolves and
+        /// the weapon still fires.
         /// </summary>
         private static MeshRenderer BuildVisual(GameObject root, WeaponConfig config, WeaponLandmarks landmarks)
         {
@@ -353,8 +445,7 @@ namespace Y4NGZUpgrades.Weapons
 
                 visual.layer = root.layer;
                 // A Unity cube primitive is 1x1x1 centred on its origin, so scaling by the authored
-                // size and offsetting by the authored centre reproduces the measured box exactly —
-                // which is what makes MatchesAuthoredGeometry a real check rather than a tautology.
+                // size and offsetting by the authored centre reproduces the measured box exactly.
                 visual.transform.localScale = landmarks != null
                     ? landmarks.ModelBounds.size
                     : new Vector3(0.036f, 0.138f, 0.227f);
@@ -526,8 +617,7 @@ namespace Y4NGZUpgrades.Weapons
                 : scale.Value;
         }
 
-        /// <summary>Runtime HDRP shader substitution, matching the existing precedent in
-        /// <c>OutlineEffect</c>. A placeholder does not warrant an
+        /// <summary>Runtime HDRP shader substitution. A placeholder does not warrant an
         /// authored material; the real weapon materials are gate 3's job.</summary>
         private static Material BuildPlaceholderMaterial()
         {
@@ -576,6 +666,15 @@ namespace Y4NGZUpgrades.Weapons
                 scanCollider.isTrigger = true;
                 scanCollider.size = propCollider.size + Vector3.one * 0.1f;
 
+                // RaycastHit.transform resolves to the collider's attached Rigidbody. The weapon
+                // root owns a kinematic body, so without its own body this trigger joins the
+                // root's compound and vanilla HUDManager reads ScanNodeProperties from the root
+                // (none there): no scan label (#608). Vanilla scan nodes under a Rigidbody
+                // (player ragdolls, SoccerBall) own a kinematic body for the same reason.
+                Rigidbody scanBody = scanObject.AddComponent<Rigidbody>();
+                scanBody.isKinematic = true;
+                scanBody.useGravity = false;
+
                 ScanNodeProperties scanNode = scanObject.AddComponent<ScanNodeProperties>();
                 scanNode.headerText = config.DisplayName;
                 scanNode.subText = DescribeWeapon(config);
@@ -594,6 +693,19 @@ namespace Y4NGZUpgrades.Weapons
 
         private static string DescribeWeapon(WeaponConfig config)
         {
+            // An authored line wins (#543, #595): a weapon that shoots without limit, for one, has
+            // no magazine to describe.
+            if (config.ScanDescription != null)
+                return config.ScanDescription;
+            // A melee weapon (#531, #675) has no magazine to describe; its MagazineSize is plumbing only.
+            if (config.FireMode == WeaponFireMode.Melee || config.FireMode == WeaponFireMode.MeleeSwing)
+                return $"{(config.TwoHanded ? "two-handed" : "one-handed")} melee";
+            // An extinguisher (#675) has no rounds either: its MagazineSize is the charge in units.
+            if (config.FireMode == WeaponFireMode.ExtinguisherStream)
+                return $"{(config.TwoHanded ? "two-handed" : "one-handed")} extinguisher";
+            // The pellet-fire firearm (the Heavy Shotgun) reads as a shotgun, not a sidearm, whatever its grip.
+            if (config.FireMode == WeaponFireMode.HitscanPellets)
+                return $"{config.MagazineSize}-shell shotgun";
             return $"{config.MagazineSize}-round {(config.TwoHanded ? "two-handed" : "sidearm")}";
         }
 
@@ -609,17 +721,11 @@ namespace Y4NGZUpgrades.Weapons
             item.itemName = config.DisplayName;
             item.spawnPositionTypes = new List<ItemGroup>();
 
-            item.twoHanded = config.TwoHanded;
-            item.twoHandedAnimation = config.TwoHandedAnimation;
-            item.weight = config.Weight;
             item.canBeGrabbedBeforeGameStart = config.CanBeGrabbedBeforeGameStart;
-            item.disallowUtilitySlot = false;
+            item.disallowUtilitySlot = config.DisallowUtilitySlot;
             item.itemSpawnsOnGround = true;
-            item.isConductiveMetal = config.ConductiveMetal;
             item.isScrap = config.IsScrap;
-            item.creditsWorth = config.CreditsWorth;
-            item.minValue = config.CreditsWorth;
-            item.maxValue = config.CreditsWorth;
+            CopyCatalogValues(config, item, prefab, carry: true);
             item.spawnPrefab = prefab;
             item.requiresBattery = false;
             // Authored hotbar icon (#279). Null until the art ships, which is the pre-#279 state:
@@ -640,26 +746,62 @@ namespace Y4NGZUpgrades.Weapons
             //    so letting vanilla also broadcast the activation would fire every shot twice.
             //  - syncInteractLRFunction TRUE: safety and reload-start have no payload beyond the
             //    button, so the already-weaved InteractLeftRight RPC pair carries them for free.
+            //    Chainsaw (#531) FALSE: R pulls through its own request/state messages
+            //    (ChainsawNet), Q and E do nothing, so the RPC would only add a vanilla round trip
+            //    per press for a branch that returns at once on every peer.
+            //    A trigger-only weapon (#543, #595) FALSE: it has no safety and no reload, so
+            //    nothing rides the RPC. A melee swing (#675) FALSE on the same terms: Q, E and R
+            //    do nothing on it, and its swing travels through MeleeSwingNet. An extinguisher
+            //    (#675) FALSE too: no safety and no reload, and its spray travels through
+            //    ExtinguisherNet.
+            bool melee = config.FireMode == WeaponFireMode.Melee;
+            bool swing = config.FireMode == WeaponFireMode.MeleeSwing;
+            bool spray = config.FireMode == WeaponFireMode.ExtinguisherStream;
             item.syncGrabFunction = true;
             item.syncUseFunction = false;
             item.syncDiscardFunction = true;
-            item.syncInteractLRFunction = true;
+            item.syncInteractLRFunction = !melee && !swing && !spray && !config.TriggerOnly;
 
             item.saveItemVariable = true; // the magazine persists; see GetItemDataToSave
             // Full-auto weapons need the release event: with holdButtonUse set, LC calls
             // ItemActivate(used, buttonDown: false) when the use button comes up, which is what
-            // ends the burst in Y4NGZWeaponBase.Update. Semi-auto stays one shot per click.
-            item.holdButtonUse = config.FireMode == WeaponFireMode.FullAutoHitscan;
+            // ends the burst in Y4NGZWeaponBase.Update. Semi-auto stays one shot per click, and a
+            // melee weapon (#531) keeps it off: it revs on its own polled action (ChainsawInput),
+            // default LMB, so vanilla's release edge would have nothing to end. A melee swing (#675)
+            // keeps it off too: one press is one swing, and a release ends nothing. An extinguisher
+            // (#675) needs the release: it sprays while the use button is held
+            // (GrabbableObject.UseItemOnClient, PlayerControllerB.ActivateItem_canceled).
+            item.holdButtonUse = config.FireMode == WeaponFireMode.FullAutoHitscan
+                || config.FireMode == WeaponFireMode.ExtinguisherStream;
             item.itemIsTrigger = false;   // itemIsTrigger drains insertedBattery, which we do not have
 
-            // The last tooltip is the safety line and gets rewritten as the safety flips, so the
-            // array length is load-bearing — see Y4NGZWeaponBase.SetControlTipsForItem.
-            item.toolTips = new[]
+            // The tips are templates naming their actions, resolved with the live keys on each equip
+            // (Y4NGZWeaponBase.SetControlTipsForItem). The last tip of a gun is its safety line,
+            // rewritten as the safety flips, so the array length is load-bearing. A melee weapon
+            // (#531) has no safety: its two lines are the rev and the pull. A weapon with authored
+            // lines (#543, #595) takes a copy of them as they are, so the Item never shares the
+            // config's array.
+            if (melee)
             {
-                "Fire : [LMB]",
-                WeaponReloadInput.Tooltip("Reload"),
-                "Turn safety off : [Q]",
-            };
+                item.toolTips = new[]
+                {
+                    "Rev : [{ChainsawRev}]",
+                    "Start/rev up : [{ReloadWeapon}]",
+                };
+            }
+            else if (config.ToolTips != null)
+            {
+                item.toolTips = (string[])config.ToolTips.Clone();
+            }
+            else
+            {
+                item.toolTips = new[]
+                {
+                    "Fire : [{ActivateItem}]",
+                    "Reload : [{ReloadWeapon}]",
+                    Y4NGZWeaponBase.SafetyOffTip,
+                };
+            }
 
             item.verticalOffset = config.VerticalOffset;
             item.floorYOffset = config.FloorYOffset;
@@ -674,15 +816,101 @@ namespace Y4NGZUpgrades.Weapons
             return item;
         }
 
+        /// <summary>
+        /// The values an Item and its prefab carry from <paramref name="config"/>: carry weight and
+        /// hands when <paramref name="carry"/> (a clone without its own keeps the vanilla shotgun's),
+        /// the scrap value, and the magazine a fresh native instance starts with. The build runs it,
+        /// and so does every later <see cref="ArmoryContentConfig.ApplyToCatalogs"/> pass
+        /// (<see cref="FollowCatalog"/>).
+        /// </summary>
+        internal static void CopyCatalogValues(WeaponConfig config, Item item, GameObject prefab, bool carry)
+        {
+            if (carry)
+            {
+                item.weight = config.Weight;
+                item.twoHanded = config.TwoHanded;
+                item.twoHandedAnimation = config.TwoHandedAnimation;
+            }
+            item.creditsWorth = config.CreditsWorth;
+            item.minValue = config.CreditsWorth;
+            item.maxValue = config.CreditsWorth;
+
+            Y4NGZWeaponBase weapon = prefab != null ? prefab.GetComponent<Y4NGZWeaponBase>() : null;
+            if (weapon != null)
+                weapon.Magazine = config.MagazineSize;
+        }
+
+        /// <summary>A registered Item and prefab follow the values an ApplyToCatalogs pass wrote;
+        /// the local player's carry weight follows a weight change.</summary>
+        internal static void FollowCatalog(WeaponConfig config, Item item, GameObject prefab, bool carry)
+        {
+            float weightBefore = item.weight;
+            CopyCatalogValues(config, item, prefab, carry);
+            float delta = item.weight - weightBefore;
+            if (delta != 0f)
+                FollowLocalCarryWeight(item, delta);
+        }
+
+        private static void OnWeaponApplied(WeaponConfig config)
+        {
+            Item item = ItemFor(config.Id);
+            if (item == null)
+                return;
+
+            try
+            {
+                FollowCatalog(config, item, PrefabFor(config.Id), carry: true);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"{LogPrefix} {config.DisplayName}'s Item could not follow the settings in use: {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Vanilla adds an item's weight above 1 to its holder's carry weight on the grab and takes
+        /// the weight it has then off on the drop. When an Item's weight changes while the local
+        /// player carries copies of it, the carry weight moves by the change per copy, so a later
+        /// drop takes off what was added.
+        /// </summary>
+        private static void FollowLocalCarryWeight(Item item, float delta)
+        {
+            PlayerControllerB player = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            if (player == null || player.ItemSlots == null)
+                return;
+
+            bool carried = false;
+            for (int i = 0; i < player.ItemSlots.Length; i++)
+            {
+                GrabbableObject slot = player.ItemSlots[i];
+                if (slot != null && slot.itemProperties == item)
+                {
+                    player.carryWeight = Mathf.Clamp(player.carryWeight + delta, 1f, 10f);
+                    carried = true;
+                }
+            }
+
+            StartOfRound round = StartOfRound.Instance;
+            if (carried && round != null)
+                round.SendChangedWeightEvent();
+        }
+
+        /// <summary>Vanilla grabs only a collider tagged <c>PhysicsProp</c>, so an untagged weapon
+        /// cannot be picked up.</summary>
         private static void SetTagSafe(GameObject target, string tag)
         {
             try
             {
                 target.tag = tag;
             }
-            catch (Exception)
+            catch (Exception e)
             {
-                // Tag not defined in this build's tag manager; layer/collider setup is what matters.
+                if (LogGate.Once("BetterArmory.Native.tag:" + tag, LogScope.Session))
+                    Plugin.Log?.LogError(
+                        $"[BetterArmory.Native] Could not tag {target.name} '{tag}': {e.Message}; native weapons " +
+                        $"cannot be picked up this session; check that the game still defines the '{tag}' tag.");
             }
         }
 
@@ -733,14 +961,17 @@ namespace Y4NGZUpgrades.Weapons
         // -------------------------------------------------------------------------------------
 
         /// <summary>
-        /// Give every registered native weapon its audio: authored clips where they exist, the
-        /// vanilla shotgun's SFX only in the slots that have none.
+        /// Give every registered native weapon its audio: authored clips where they exist and, on a
+        /// hitscan firearm only (<see cref="BorrowsVanillaShotgunAudio"/>, #543), the vanilla
+        /// shotgun's SFX in the slots that have none.
         ///
         /// <b>Per slot, not all-or-nothing.</b> This used to borrow vanilla's six clips wholesale,
         /// which meant the M1911 sounded like a pump shotgun even once real clips were available —
         /// REPORTED IN GAME 2026-07-27: "It still uses vanilla shotgun sound effects". Filling slots
         /// individually means each clip that lands stops sounding borrowed, and the ones that have no
-        /// source anywhere (dry fire, safety) still make a noise instead of going silent.
+        /// source anywhere (dry fire, safety) still make a noise instead of going silent. On an
+        /// external-shot weapon, the Chainsaw and the RPG-7 a borrowed shotgun shot, click or rack
+        /// only ever sounded wrong, so their empty slots stay silent instead.
         ///
         /// Applied to the prefab template rather than to instances, so <c>Object.Instantiate</c>
         /// carries the clips onto every spawn. Runs from <c>StartOfRound.Awake</c> because the
@@ -771,12 +1002,13 @@ namespace Y4NGZUpgrades.Weapons
                     if (weapon == null)
                         continue;
 
-                    // The root source plays the reload cues, safety, dry fire and the Item's
-                    // grab/pocket/drop; shots move to their own source at first fire.
+                    // Keep the first/root source for vanilla grab/pocket/drop. Native held Foley
+                    // follows its own emitter; shots keep their separate pitched source.
                     WeaponSoundRegistry.ApplyFoleyBus(prefab.GetComponent<AudioSource>());
 
                     WeaponModelAssetSet assets = WeaponModelRuntimeAssets.ById(entry.Key);
                     WeaponConfig config = WeaponCatalog.ById(entry.Key);
+                    bool borrowsShotgun = BorrowsVanillaShotgunAudio(config);
                     if (config != null && config.ReuseVanillaShotgunItemAssets
                         && source?.itemProperties != null
                         && Items.TryGetValue(entry.Key, out Item migratedItem)
@@ -789,8 +1021,13 @@ namespace Y4NGZUpgrades.Weapons
                         // vanilla one only when nothing was authored.
                         if (migratedItem.itemIcon == null)
                             migratedItem.itemIcon = source.itemProperties.itemIcon;
-                        migratedItem.throwSFX = source.itemProperties.throwSFX;
-                        migratedItem.clinkAudios = source.itemProperties.clinkAudios;
+                        // The throw and clink sounds are a gun's, so only a hitscan firearm takes
+                        // them (#543).
+                        if (borrowsShotgun)
+                        {
+                            migratedItem.throwSFX = source.itemProperties.throwSFX;
+                            migratedItem.clinkAudios = source.itemProperties.clinkAudios;
+                        }
                     }
 
                     AudioClip[] authoredFire = LoadAuthoredFireClips(assets);
@@ -815,14 +1052,20 @@ namespace Y4NGZUpgrades.Weapons
                     weapon.ReloadStageStartClip = reloadStageStart;
                     weapon.ReloadStageLoopClip = reloadStageLoop;
                     weapon.ReloadStageEndClip = reloadStageEnd;
+                    weapon.ReloadSpinClip = null; // loose-only; no bundled or vanilla substitute
+                    weapon.ReloadEjectClip = null; // loose-only, like the spin
 
-                    // Vanilla fills only what is still empty.
-                    weapon.FireClip = vanillaFire;
-                    weapon.DryFireClip = source?.noAmmoSFX;
-                    weapon.ReloadStartClip = source?.gunReloadSFX;
-                    weapon.ReloadFinishClip = source?.gunReloadFinishSFX;
-                    weapon.SafetyOnClip = source?.switchSafetyOnSFX;
-                    weapon.SafetyOffClip = source?.switchSafetyOffSFX;
+                    // Vanilla fills only what is still empty, and only on a hitscan firearm (#543):
+                    // a shotgun's shot, click, reload and safety on an external-shot weapon, the
+                    // Chainsaw or the RPG-7 sounded borrowed, so their unauthored slots stay null
+                    // and silent.
+                    ShotgunItem fill = borrowsShotgun ? source : null;
+                    weapon.FireClip = borrowsShotgun ? vanillaFire : null;
+                    weapon.DryFireClip = fill?.noAmmoSFX;
+                    weapon.ReloadStartClip = fill?.gunReloadSFX;
+                    weapon.ReloadFinishClip = fill?.gunReloadFinishSFX;
+                    weapon.SafetyOnClip = fill?.switchSafetyOnSFX;
+                    weapon.SafetyOffClip = fill?.switchSafetyOffSFX;
 
                     int mechanicalCount = CountResolvedClips(fireMechanical);
                     int authoredCount = (authoredFire?.Length ?? 0)
@@ -844,12 +1087,17 @@ namespace Y4NGZUpgrades.Weapons
 
                     // Safety is the one slot no authored route claims for any weapon. The other two
                     // are listed only when neither route owns them, so the line stops crediting
-                    // vanilla with clips the weapon actually ships.
-                    var vanillaOwned = new List<string> { "safety" };
-                    if (!WeaponSoundRegistry.DeclaresDryFireClip(entry.Key))
-                        vanillaOwned.Add("dry fire");
-                    if (authoredFire == null && !WeaponSoundRegistry.DeclaresFireClips(entry.Key))
-                        vanillaOwned.Add("fire");
+                    // vanilla with clips the weapon actually ships. A weapon that is not a hitscan
+                    // firearm borrows nothing (#543).
+                    var vanillaOwned = new List<string>();
+                    if (borrowsShotgun)
+                    {
+                        vanillaOwned.Add("safety");
+                        if (!WeaponSoundRegistry.DeclaresDryFireClip(entry.Key))
+                            vanillaOwned.Add("dry fire");
+                        if (authoredFire == null && !WeaponSoundRegistry.DeclaresFireClips(entry.Key))
+                            vanillaOwned.Add("fire");
+                    }
 
                     Plugin.Log?.LogInfo(
                         $"{LogPrefix} '{entry.Key}' audio: bundled={authoredCount} " +
@@ -858,7 +1106,9 @@ namespace Y4NGZUpgrades.Weapons
                         $"reloadEmpty={reloadEmpty != null}, stagedReload=" +
                         $"{reloadStageStart != null}/{reloadStageLoop != null}/{reloadStageEnd != null}); " +
                         $"{loose ?? "loose=0"}; " +
-                        $"vanilla shotgun fills ({string.Join(", ", vanillaOwned.ToArray())}).");
+                        (borrowsShotgun
+                            ? $"vanilla shotgun fills ({string.Join(", ", vanillaOwned.ToArray())})."
+                            : "no vanilla shotgun fill (not a hitscan firearm; unauthored slots are silent)."));
                 }
 
                 // Loose .ogg sets decode asynchronously and are shared with migrated weapons.
@@ -869,6 +1119,27 @@ namespace Y4NGZUpgrades.Weapons
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning($"{LogPrefix} Audio assignment failed (weapons still fire silently): {e.Message}");
+            }
+        }
+
+        /// <summary>
+        /// Whether <paramref name="config"/> takes the vanilla shotgun's SFX for the slots its own
+        /// audio leaves empty: the hitscan firearms only (#543). An external-shot weapon, the
+        /// Chainsaw and the RPG-7 borrow nothing, so their unauthored slots stay silent.
+        /// </summary>
+        internal static bool BorrowsVanillaShotgunAudio(WeaponConfig config)
+        {
+            if (config == null)
+                return false;
+
+            switch (config.FireMode)
+            {
+                case WeaponFireMode.HitscanPellets:
+                case WeaponFireMode.HitscanSingle:
+                case WeaponFireMode.FullAutoHitscan:
+                    return true;
+                default:
+                    return false;
             }
         }
 
@@ -923,7 +1194,7 @@ namespace Y4NGZUpgrades.Weapons
             return count;
         }
 
-        private static ShotgunItem FindVanillaShotgunPrefab()
+        internal static ShotgunItem FindVanillaShotgunPrefab()
         {
             StartOfRound round = StartOfRound.Instance;
             if (round?.allItemsList?.itemsList != null)
@@ -945,111 +1216,6 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             return null;
-        }
-
-        // -------------------------------------------------------------------------------------
-        // Dev spawn, mirroring WeaponRegistry's. Host-only: only the server may spawn a network
-        // object. Loot distribution for native weapons is not built yet.
-        // -------------------------------------------------------------------------------------
-
-        internal static void DebugSpawnAtLocalPlayer(WeaponConfig config)
-        {
-            if (config == null)
-                return;
-
-            GameObject prefab = TryRegisterAll() ? PrefabFor(config.Id) : null;
-            if (prefab == null)
-            {
-                Plugin.Log?.LogWarning($"{LogPrefix} Debug spawn skipped: {config.DisplayName} is not registered.");
-                return;
-            }
-
-            NetworkManager network = NetworkManager.Singleton;
-            if (network == null || !network.IsServer)
-            {
-                Plugin.Log?.LogWarning($"{LogPrefix} Debug spawn requires being the host.");
-                return;
-            }
-
-            PlayerControllerB player = StartOfRound.Instance != null ? StartOfRound.Instance.localPlayerController : null;
-            Vector3 position = player != null
-                ? player.transform.position + player.transform.forward * 1.4f + Vector3.up * 0.6f
-                : Vector3.up;
-
-            GameObject instance = UnityEngine.Object.Instantiate(prefab, position, Quaternion.identity);
-            instance.SetActive(true);
-
-            NetworkObject networkObject = instance.GetComponent<NetworkObject>();
-            if (networkObject == null)
-            {
-                Plugin.Log?.LogError($"{LogPrefix} Debug spawn failed: '{config.Id}' instance has no NetworkObject.");
-                UnityEngine.Object.Destroy(instance);
-                return;
-            }
-
-            try
-            {
-                networkObject.Spawn();
-            }
-            catch (Exception e)
-            {
-                Plugin.Log?.LogError($"{LogPrefix} NetworkObject.Spawn() threw for '{config.Id}' — the prefab is " +
-                    $"likely absent from the NetworkManager's registered prefab list (registration timing). {e}");
-                UnityEngine.Object.Destroy(instance);
-                return;
-            }
-
-            // Dev: top up an empty reserve so reload-from-reserve is testable before ammo
-            // distribution exists. Leaves a non-empty reserve alone so persistence stays observable.
-            int grant = Plugin.WeaponsDevGrantShells != null ? Plugin.WeaponsDevGrantShells.Value : 0;
-            if (grant > 0 && AmmoReserve.Get(config.AmmoType) <= 0)
-            {
-                AmmoReserve.Set(config.AmmoType, grant);
-                Plugin.Log?.LogInfo($"{LogPrefix} Dev-granted {grant} rounds ({config.AmmoType}) to the reserve.");
-            }
-
-            LogLandmarkState(instance, config);
-            Plugin.Log?.LogInfo($"{LogPrefix} Debug-spawned a {config.DisplayName} near the local player " +
-                $"(hash={networkObject.GlobalObjectIdHash}, nid={networkObject.NetworkObjectId}).");
-        }
-
-        /// <summary>
-        /// Reports whether the landmark contract actually resolved on a live instance. A wrong host
-        /// fails silently — every landmark lands somewhere plausible and wrong — so the two guards
-        /// gate 2 shipped are worth logging once per spawn rather than trusting.
-        ///
-        /// Called from the dev spawn AND from <see cref="Y4NGZWeaponBase.Start"/>. The second caller
-        /// exists because this report survived two handoffs as "logged, never read": the dev spawn
-        /// was its only caller, so a weapon that arrived any other way said nothing at all, and the
-        /// 2026-07-27 session's log has no landmark line despite the model demonstrably mounting.
-        /// </summary>
-        internal static void LogLandmarkState(GameObject instance, WeaponConfig config)
-        {
-            WeaponLandmarks landmarks = WeaponLandmarkCatalog.ById(config.Id);
-            if (landmarks == null)
-            {
-                Plugin.Log?.LogInfo($"{LogPrefix} {config.DisplayName} has no landmark entry.");
-                return;
-            }
-
-            bool authoritative = WeaponLandmarkResolver.ResolvedHostIsAuthoritative(instance, landmarks);
-            bool matches = WeaponLandmarkResolver.MatchesAuthoredGeometry(
-                instance, landmarks, 0.005f, out Vector3 measured);
-            bool bore = WeaponLandmarkResolver.TryGetBore(
-                instance, landmarks, out Vector3 muzzle, out Vector3 direction);
-
-            // Which visual mounted is reported rather than asserted: the real model is a skinned mesh
-            // and the fallback is a cube MeshRenderer, so one look at the log says whether the bundle
-            // resolved. Both reproduce the same authored bounds, so geometryMatches alone cannot
-            // tell them apart.
-            bool modelMounted = instance != null
-                && instance.GetComponentInChildren<SkinnedMeshRenderer>(true) != null;
-
-            Plugin.Log?.LogInfo(
-                $"{LogPrefix} {config.DisplayName} landmarks: hostAuthoritative={authoritative} " +
-                $"geometryMatches={matches} measured={measured} expected={landmarks.ModelBounds.size} " +
-                $"bore={bore} muzzle={muzzle} dir={direction} " +
-                $"visual={(modelMounted ? "model" : "placeholder box")}.");
         }
     }
 }

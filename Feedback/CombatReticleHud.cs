@@ -3,6 +3,7 @@ using UnityEngine;
 using UnityEngine.UI;
 using BetterArmory.Ui;
 using Y4NGZUpgrades.Weapons;
+using Y4NGZUpgrades.Weapons.Patches;
 
 namespace Y4NGZUpgrades.Interactive.Feedback
 {
@@ -79,9 +80,13 @@ namespace Y4NGZUpgrades.Interactive.Feedback
                 && Plugin.CombatFeedbackWeaponCrosshairEnabled != null
                 && Plugin.CombatFeedbackWeaponCrosshairEnabled.Value)
             {
-                shape = CombatItemClassifier.ResolveReticleShape(
-                    player.currentlyHeldObjectServer,
-                    out config);
+                // A throw stows the held item, so the throw itself supplies the reticle until release.
+                if (GrenadeThrowPatches.LocalThrowReticleActive)
+                    shape = ReticleShape.Projectile;
+                else
+                    shape = CombatItemClassifier.ResolveReticleShape(
+                        player.currentlyHeldObjectServer,
+                        out config);
             }
 
             if (shape == ReticleShape.None && _instance == null)

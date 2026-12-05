@@ -1,66 +1,81 @@
 using System;
-using HarmonyLib;
-using Y4NGZUpgrades.Weapons.Patches;
 
 namespace BetterArmory
 {
     /// <summary>
-    /// Better Armory's own round-start dispatch — the local equivalent of the weapon entries in
-    /// <c>Y4NGZUpgrades.RoundLifecycle</c> (#266).
-    ///
-    /// The hook choice is inherited verbatim and matters (#214): <c>StartOfRound.StartGame</c> never
-    /// runs on a client, so every per-round reset hangs off <c>openingDoorsSequence</c>, which
-    /// <c>RoundManager.FinishGeneratingNewLevelClientRpc</c> starts on every peer. A plain postfix on
-    /// an iterator method runs at enumerator creation, i.e. when StartCoroutine is called, with the
-    /// level scene loaded.
+    /// Better Armory's round moments, the local equivalent of <c>Y4NGZUpgrades.RoundLifecycle</c>
+    /// (the plugins share no code). <c>Install</c>, the subscription lists and the round-start
+    /// list are in ArmoryRoundLifecycle.Install.cs; verification/RoundHubChecks compiles this file
+    /// against stubs.
+    /// <list type="bullet">
+    /// <item>Round start, once per round: <c>StartOfRound.openingDoorsSequence</c>, which
+    /// <c>RoundManager.FinishGeneratingNewLevelClientRpc</c> starts on every peer
+    /// (<c>StartOfRound.StartGame</c> never runs on a client). A plain postfix on an iterator
+    /// method runs at enumerator creation, i.e. when StartCoroutine is called, with the level
+    /// scene loaded.</item>
+    /// <item><c>EndOfGame</c>, <c>Disconnected</c>, <c>ShipLeft</c>, <c>ShipReadyToLand</c>,
+    /// <c>RunReset</c>, every time the method runs: <c>StartOfRound.EndOfGame</c>,
+    /// <c>GameNetworkManager.Disconnect</c>, <c>StartOfRound.ShipLeave</c>,
+    /// <c>StartOfRound.SetShipReadyToLand</c>, <c>StartOfRound.ResetShip</c>. Subscribers run in
+    /// subscription order, each in its own try/catch.</item>
+    /// </list>
     /// </summary>
-    [HarmonyPatch]
-    internal static class ArmoryRoundLifecycle
+    internal static partial class ArmoryRoundLifecycle
     {
         private static bool _startedThisRound;
 
-        [HarmonyPatch(typeof(StartOfRound), "openingDoorsSequence")]
-        [HarmonyPostfix]
+        /// <summary><c>StartOfRound.EndOfGame</c>, every peer, every call.</summary>
+        internal static event Action EndOfGame;
+
+        /// <summary><c>GameNetworkManager.Disconnect</c>, every call.</summary>
+        internal static event Action Disconnected;
+
+        /// <summary><c>StartOfRound.ShipLeave</c>, every call.</summary>
+        internal static event Action ShipLeft;
+
+        /// <summary><c>StartOfRound.SetShipReadyToLand</c>, every call.</summary>
+        internal static event Action ShipReadyToLand;
+
+        /// <summary><c>StartOfRound.ResetShip</c>, every call.</summary>
+        internal static event Action RunReset;
+
+        /// <summary>The round-start call list, each entry through <see cref="Dispatch"/>.</summary>
+        private static partial void StartRound();
+
         private static void PostOpeningDoorsSequence()
         {
             if (_startedThisRound)
                 return;
             _startedThisRound = true;
-
-            // Self-heal for the DDOL host (#288). The runner carries the stow janitor and every
-            // deferred weapon routine, and a destroyed host takes them all with it silently. This
-            // was covered by the grenade throw's own per-round Ensure() until #283 removed that
-            // dispatch, leaving Plugin's one-shot Awake call as the only Ensure in the plugin.
-            ArmoryPersistentRunner.Ensure();
-
-            Dispatch(GrenadeLauncherPatches.OnRoundStarted, nameof(GrenadeLauncherPatches));
-            // The grenade throw's per-round reset was dispatched here until 2026-08-22 (#283). Its
-            // patches are no longer applied and the ability cannot start, so the per-round reset
-            // had nothing to reset and its network-handler and animation-pack registrations were
-            // work for a feature that never runs.
-            Dispatch(WeaponPatches.OnRoundStarted, nameof(WeaponPatches));
-            Dispatch(ArmoryCombatReticlePatch.OnRoundStarted, nameof(ArmoryCombatReticlePatch));
+            StartRound();
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "EndOfGame")]
-        [HarmonyPostfix]
         private static void PostEndOfGame()
         {
             _startedThisRound = false;
+            Raise(EndOfGame, nameof(EndOfGame));
         }
 
-        [HarmonyPatch(typeof(StartOfRound), "SetShipReadyToLand")]
-        [HarmonyPostfix]
         private static void PostSetShipReadyToLand()
         {
             _startedThisRound = false;
+            Raise(ShipReadyToLand, nameof(ShipReadyToLand));
         }
 
-        [HarmonyPatch(typeof(GameNetworkManager), "Disconnect")]
-        [HarmonyPostfix]
         private static void PostDisconnect()
         {
             _startedThisRound = false;
+            Raise(Disconnected, nameof(Disconnected));
+        }
+
+        private static void PostShipLeave()
+        {
+            Raise(ShipLeft, nameof(ShipLeft));
+        }
+
+        private static void PostResetShip()
+        {
+            Raise(RunReset, nameof(RunReset));
         }
 
         private static void Dispatch(Action handler, string label)
@@ -73,6 +88,26 @@ namespace BetterArmory
             {
                 // One misbehaving subscriber must not strand the rest of the round.
                 Plugin.Log?.LogError($"[BetterArmory] RoundStarted subscriber {label} threw: {ex}");
+            }
+        }
+
+        private static void Raise(Action handlers, string moment)
+        {
+            if (handlers == null)
+                return;
+
+            Delegate[] list = handlers.GetInvocationList();
+            for (int i = 0; i < list.Length; i++)
+            {
+                try
+                {
+                    ((Action)list[i])();
+                }
+                catch (Exception ex)
+                {
+                    Plugin.Log?.LogError(
+                        $"[BetterArmory] {moment} subscriber {list[i].Method?.DeclaringType?.Name}.{list[i].Method?.Name} threw: {ex}");
+                }
             }
         }
     }

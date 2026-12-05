@@ -64,7 +64,8 @@ namespace Y4NGZUpgrades.Weapons
         /// Authored fire variations, when the weapon has them. Takes precedence over
         /// <see cref="FireClip"/>, which stays as the single-clip path every weapon still using the
         /// vanilla shotgun fallback runs on. Cycled rather than randomised so a burst never repeats
-        /// the same sample twice in a row, which is what makes a short loop audible as a loop.
+        /// the same sample twice in a row, which is what makes a short loop audible as a loop; a
+        /// weapon with no burst may opt into a random pick (<see cref="WeaponConfig.RandomizeFireClips"/>).
         /// </summary>
         public AudioClip[] FireClips;
         /// <summary>False for migrated loose clips whose accepted mix was already at unity gain;
@@ -84,6 +85,12 @@ namespace Y4NGZUpgrades.Weapons
         /// when the clips are the loose unity-gain mix (the Heavy Shotgun's pump, #473), true for
         /// the quieter bundled FPSAnimationPack samples (the Kar98K's bolt).</summary>
         public bool ApplyAuthoredGainToFireMechanicalClips = true;
+        /// <summary>One additive cue after each shot (#680 D14): the Kar98K's bolt settle, from the
+        /// loose route only. Never a mechanical slot and never part of the fire gate; played at
+        /// unity gain on a tracked voice, so a refire cancels it before it is due and fades it once
+        /// it plays. Null on every other weapon.</summary>
+        public AudioClip FireFollowThroughClip;
+        public float FireFollowThroughDelaySeconds;
 
         /// <summary>
         /// Full reload sequences, chosen by whether the slide was locked back. These are complete
@@ -95,6 +102,11 @@ namespace Y4NGZUpgrades.Weapons
         public AudioClip ReloadStageStartClip;
         public AudioClip ReloadStageLoopClip;
         public AudioClip ReloadStageEndClip;
+        public AudioClip ReloadSpinClip;
+        /// <summary>The Revolver's ejector-rod push (#680): one staged cue between the crane opening
+        /// and the first round, at <see cref="WeaponConfig.ReloadEjectCueSeconds"/>. Loose-only like
+        /// <see cref="ReloadSpinClip"/>; null on every other weapon.</summary>
+        public AudioClip ReloadEjectClip;
         /// <summary>The staged-reload counterpart of <see cref="ApplyAuthoredGainToFireClips"/>, and
         /// false for exactly the same weapons. The stage slots are filled from either route — the
         /// Kar98K's from its bundle, the Heavy Shotgun's and Revolver's from the loose .ogg set — so
@@ -110,7 +122,7 @@ namespace Y4NGZUpgrades.Weapons
         /// spawned network instance.</summary>
         public string MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash01;
 
-        /// <summary>Per-weapon multiplier applied after the global muzzle-flash tuning value.</summary>
+        /// <summary>Per-weapon size multiplier on the authored muzzle flash; there is no global tuning value (#820).</summary>
         public float MuzzleFlashScale = 1f;
 
         public bool IsReloading { get; private set; }
@@ -129,6 +141,8 @@ namespace Y4NGZUpgrades.Weapons
         internal EnemyAI HeldByEnemy { get; private set; }
 
         private WeaponConfig _config;
+        private ExternalWeapon _externalWeapon;
+        private bool _externalWeaponResolved;
         /// <summary>Owner-local: the earliest <c>Time.time</c> at which a trigger press is accepted.
         /// Since #355 it carries both terms — the authored cadence and the post-shot mechanical
         /// cycle — because they answer the same question and keeping them in one field is what stops
@@ -154,6 +168,24 @@ namespace Y4NGZUpgrades.Weapons
         /// Reset when <see cref="BeginReload"/> starts one. Lets a server correction that lands
         /// mid-reload rebase the count instead of erasing those rounds (#475 M13).</summary>
         private int _reloadCommittedRounds;
+        /// <summary>Owner-local: rounds the current dump-all reload (#680 D11,
+        /// <see cref="WeaponConfig.ReloadEjectsUnspent"/>) took out of <see cref="Magazine"/> and
+        /// returned to the reserve before loading. Set by <see cref="BeginReload"/>, cleared when the
+        /// reload ends or <see cref="StopReload"/> cancels it; a cancel leaves those rounds in the
+        /// reserve, so nothing is undone. Lets <see cref="OnRemoteState"/> rebase a mid-reload server
+        /// correction against what this owner actually ejected.</summary>
+        private int _reloadEjectedRounds;
+        /// <summary>Client owner only (#680 D11 N1): until this <c>Time.realtimeSinceStartup</c> a
+        /// dump-all weapon (<see cref="WeaponConfig.ReloadEjectsUnspent"/>) refuses
+        /// <see cref="BeginReload"/>, because the server's grab-time correction is still on its way.
+        /// Set by <see cref="OnOwnerGrabbed"/>, cleared by that correction in
+        /// <see cref="OnRemoteState"/>, and expired by the clock when the correction never comes.
+        /// Zero while nothing is pending.</summary>
+        private float _grabCorrectionDeadline;
+        /// <summary>The longest a client owner waits for the grab-time correction before reloading
+        /// anyway, so a lost correction cannot lock the gun. It normally lands one round trip after
+        /// the pickup.</summary>
+        private const float GrabCorrectionWaitSeconds = 1.5f;
         /// <summary>The running cue schedule has already played <see cref="ReloadStageEndClip"/>.
         /// Read on remote clients by <see cref="OnRemoteReload"/>, which owes the rack only when it
         /// cancels a schedule that had not reached it. Written by
@@ -164,12 +196,25 @@ namespace Y4NGZUpgrades.Weapons
         /// and back to 1 once the reload ends or is cancelled. 1 means the authored timing.</summary>
         private float _reloadDurationScale = 1f;
         private PlayerControllerB _previousPlayerHeldBy;
-        /// <summary>The item's own source: reload cues, safety, dry fire, the mechanical Foley and
-        /// vanilla's grab/pocket/drop. Its pitch is never touched.</summary>
+        private bool _placedYawPending;
+        private float _placedPlayerYaw;
+        /// <summary>The first/root source, preserved for vanilla grab/pocket/drop and unheld Foley.
+        /// Its pitch is never touched.</summary>
         private AudioSource _audio;
+        private HeldFoleyEmitter _heldFoley;
+        /// <summary>Per-shot fire cue tracking (#680 D15), every peer and cosmetic only. Serial of the
+        /// latest shot that scheduled tracked cues, the cues still waiting for their delay, and the
+        /// dedicated voices they play on; see <see cref="PlayFireMechanicalAudio"/>. Empty/null on
+        /// every weapon that neither opts in nor has a follow-through.</summary>
+        private int _fireCueShot;
+        private readonly List<PendingFireCue> _pendingFireCues = new List<PendingFireCue>();
+        private List<FireCueVoice> _fireCueVoices;
         /// <summary>Gunshots only, created at the first shot; see
         /// <see cref="WeaponSoundRegistry.AddShotSource"/>.</summary>
         private AudioSource _shotAudio;
+        /// <summary>External weapons (#543): when this instance last played its equip cue, so a
+        /// repeated EquipItem call for one equip plays it once.</summary>
+        private float _externalEquipCueAt = float.NegativeInfinity;
         private bool _loadedFromSave;
         /// <summary>An external host (<see cref="WeaponHostingApi.InitializeDroppedWeapon"/>, #168)
         /// authored this instance's magazine and safety before <see cref="Start"/> could. Same
@@ -178,9 +223,132 @@ namespace Y4NGZUpgrades.Weapons
         private bool _externallyInitialized;
         private WeaponPropAnimation _propAnimation;
 
+        // RPG-7 (#531). Untouched by every other weapon.
+        private const string RocketMuzzleName = "Muzzle";
+        /// <summary>Stands in for a rocket weapon whose config somehow lost its tuning.</summary>
+        private static readonly RocketTuning FallbackRocketTuning = new RocketTuning();
+        private static float _nextRocketRejectionLog;
+        /// <summary>Server only: the last accepted launch, for <see cref="RocketRules.MinSecondsBetweenLaunches"/>.</summary>
+        private float _lastRocketLaunchAt = float.NegativeInfinity;
+        /// <summary>The world model's <c>Muzzle</c> child once found; see <see cref="FindRocketMuzzle"/>.</summary>
+        private Transform _rocketMuzzle;
+        /// <summary>The world model's <c>RocketSeat</c> once found; see <see cref="FindRocketSeat"/>.</summary>
+        private Transform _rocketSeat;
+        /// <summary>Every peer: <c>Time.time</c> when this peer started presenting the reload in
+        /// progress, stamped beside the world prop's <c>PlayReload</c>; -1 when none. A late joiner
+        /// never saw that start, so it stays -1 and the world rocket waits for the magazine (see
+        /// <see cref="UpdateRocketSeat"/>). Written on every weapon, read only by the RPG-7.</summary>
+        private float _rocketReloadStartedAt = -1f;
+        /// <summary>The playback speed that reload's world prop runs at, stamped with
+        /// <see cref="_rocketReloadStartedAt"/>.</summary>
+        private float _rocketReloadSpeed = 1f;
+        /// <summary>RPG-7 only: the world seat state the last <c>[Y4NGZRocket] seat</c> receipt
+        /// reported, valid once <see cref="_rocketSeatLoggedKnown"/>; unknown until the first, so
+        /// <see cref="UpdateRocketSeat"/> logs the first state and then only flips.</summary>
+        private bool _rocketSeatLoggedVisible;
+        private bool _rocketSeatLoggedKnown;
+
+        // Chainsaw (#531). Null on every other weapon. Every chainsaw branch below keys on Chainsaw,
+        // which resolves this on first use rather than in Start: an equip in the spawn frame can run
+        // before Start and must still take the chainsaw branches. The flag caches a null too.
+        private ChainsawDriver _chainsaw;
+        private bool _chainsawResolved;
+        // Melee swing (#675). Null on every other weapon; resolved on first use like the chainsaw's,
+        // for the same reason (an equip in the spawn frame can run before Start).
+        private MeleeSwingDriver _meleeSwing;
+        private bool _meleeSwingResolved;
+        // Extinguisher (#675). Null on every other weapon; resolved on first use like the melee
+        // swing's, for the same reason.
+        private ExtinguisherStreamDriver _extinguisher;
+        private bool _extinguisherResolved;
+
         internal WeaponConfig Config => _config ??= WeaponCatalog.ById(ConfigId);
 
+        /// <summary>The registered hooks for this instance, resolved once, including a missing entry.</summary>
+        private ExternalWeapon External
+        {
+            get
+            {
+                if (!_externalWeaponResolved)
+                {
+                    ExternalWeapons.TryGet(ConfigId, out _externalWeapon);
+                    _externalWeaponResolved = true;
+                }
+                return _externalWeapon;
+            }
+        }
+
         internal WeaponLandmarks Landmarks => WeaponLandmarkCatalog.ById(ConfigId);
+
+        /// <summary>The chainsaw's driver (#531), or null for every other weapon.</summary>
+        internal ChainsawDriver Chainsaw
+        {
+            get
+            {
+                if (!_chainsawResolved)
+                {
+                    _chainsaw = GetComponent<ChainsawDriver>();
+                    _chainsawResolved = true;
+                }
+                return _chainsaw;
+            }
+        }
+
+        /// <summary>The melee swing driver (#675), or null for every other weapon.</summary>
+        internal MeleeSwingDriver MeleeSwing
+        {
+            get
+            {
+                if (!_meleeSwingResolved)
+                {
+                    _meleeSwing = GetComponent<MeleeSwingDriver>();
+                    _meleeSwingResolved = true;
+                }
+                return _meleeSwing;
+            }
+        }
+
+        /// <summary>A melee swing weapon (#675), by its config rather than its driver, so the shot,
+        /// trigger and reload paths refuse it even if the driver were missing.</summary>
+        private bool IsMeleeSwingWeapon => Config != null && Config.FireMode == WeaponFireMode.MeleeSwing;
+
+        /// <summary>The extinguisher's driver (#675), or null for every other weapon.</summary>
+        internal ExtinguisherStreamDriver Extinguisher
+        {
+            get
+            {
+                if (!_extinguisherResolved)
+                {
+                    _extinguisher = GetComponent<ExtinguisherStreamDriver>();
+                    _extinguisherResolved = true;
+                }
+                return _extinguisher;
+            }
+        }
+
+        /// <summary>An extinguisher (#675), by its config rather than its driver, so the shot, trigger,
+        /// safety and reload paths refuse it even if the driver were missing.</summary>
+        private bool IsExtinguisherWeapon => Config != null && Config.FireMode == WeaponFireMode.ExtinguisherStream;
+
+        /// <summary>
+        /// The holder check the chainsaw, melee swing and extinguisher drivers share:
+        /// <paramref name="holder"/> is alive, still controlled (a disconnected player is not) and
+        /// holds <paramref name="weapon"/> in hand. False for a null weapon.
+        /// </summary>
+        internal static bool IsValidHolder(Y4NGZWeaponBase weapon, PlayerControllerB holder) =>
+            holder != null && weapon != null && !holder.isPlayerDead && holder.isPlayerControlled
+            && weapon.isHeld && !weapon.isPocketed && holder.currentlyHeldObjectServer == weapon;
+
+        /// <summary>This peer is the server and <paramref name="weapon"/> is spawned; false for a null
+        /// weapon.</summary>
+        internal static bool IsServerAuthority(Y4NGZWeaponBase weapon)
+        {
+            NetworkManager manager = NetworkManager.Singleton;
+            return manager != null && manager.IsServer && weapon != null && weapon.IsSpawned;
+        }
+
+        /// <summary>The world prop's animator wrapper, for the chainsaw's presentation (#531).</summary>
+        internal WeaponPropAnimation PropAnimation => _propAnimation;
 
         string IY4NGZFpWeapon.FpConfigId => ConfigId;
 
@@ -216,11 +384,21 @@ namespace Y4NGZUpgrades.Weapons
 
             _propAnimation = WeaponPropAnimation.Attach(this);
 
-            // Once per weapon per session, not per instance. The dev spawn used to be the only
-            // caller of this report, which is why two handoffs asked for `geometryMatches` and
-            // `visual=` and no log ever carried them.
-            if (_config != null && WeaponVfxDiagnostics.Once("landmarks." + ConfigId))
-                NativeWeaponRegistry.LogLandmarkState(gameObject, _config);
+            // Chainsaw (#531): after the prop, which its presentation drives.
+            ChainsawDriver chainsaw = Chainsaw;
+            if (chainsaw != null)
+                chainsaw.Initialize(this);
+
+            // Melee swing (#675): after the prop, as the chainsaw's.
+            MeleeSwingDriver meleeSwing = MeleeSwing;
+            if (meleeSwing != null)
+                meleeSwing.Initialize(this);
+
+            // Extinguisher (#675): after the base set a fresh item's full charge, so a State that
+            // reached the driver first replaces it.
+            ExtinguisherStreamDriver extinguisher = Extinguisher;
+            if (extinguisher != null)
+                extinguisher.Initialize(this);
         }
 
         public override void OnNetworkSpawn()
@@ -239,6 +417,13 @@ namespace Y4NGZUpgrades.Weapons
         public override void OnNetworkDespawn()
         {
             StopReload();
+            CancelPendingFireFollowThrough();
+            if (Chainsaw != null)
+                Chainsaw.OnDespawned();
+            if (MeleeSwing != null)
+                MeleeSwing.OnDespawned();
+            if (Extinguisher != null)
+                Extinguisher.OnDespawned();
             base.OnNetworkDespawn();
         }
 
@@ -248,6 +433,7 @@ namespace Y4NGZUpgrades.Weapons
 
         public override void EquipItem()
         {
+            _placedYawPending = false;
             base.EquipItem();
             _previousPlayerHeldBy = playerHeldBy;
             if (playerHeldBy != null)
@@ -255,6 +441,15 @@ namespace Y4NGZUpgrades.Weapons
 
             TryDevGrantReserve();
             WeaponSoundRegistry.ApplyToInstance(this);
+            if (Chainsaw != null)
+                Chainsaw.OnEquipped();
+            if (MeleeSwing != null)
+                MeleeSwing.OnEquipped();
+            if (Extinguisher != null)
+                Extinguisher.OnEquipped();
+            // External weapons (#543): the equip cue, on every peer, once per equip.
+            ExternalWeapon external = External;
+            external?.Equipped?.Invoke(this, ref _externalEquipCueAt);
 
             // Deliberately NOT publishing state here any more. An incoming owner's copy of the
             // magazine can be stale (see Y4NGZWeaponNet.PublishState), and broadcasting it on equip
@@ -266,12 +461,12 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Dev convenience: equipping a native weapon with an empty reserve tops it up.
         ///
-        /// This closes a real gap. <c>SmallCaliberRounds</c> has no pickup and no shop entry, so
-        /// until ammo distribution exists the only source is the dev grant — and that used to run on
-        /// the dev-spawn path ONLY. A weapon obtained any other way (DawnLib distribution, a debug
-        /// menu, another player handing it over) therefore arrived with a full magazine and an empty
-        /// reserve, and every click after those 7 rounds triggered a reload that drew nothing. That
-        /// reads as "the gun stopped working" rather than "you are out of ammo".
+        /// <c>SmallCaliberRounds</c> has no pickup and no shop entry, so until ammo distribution
+        /// exists the only source is the dev grant, which runs on every owner equip. A weapon
+        /// obtained any way at all (DawnLib distribution, a debug menu, another player handing it
+        /// over) would otherwise arrive with a full magazine and an empty reserve, and every click
+        /// after those 7 rounds would trigger a reload that drew nothing. That reads as "the gun
+        /// stopped working" rather than "you are out of ammo".
         ///
         /// Mirrors <c>WeaponPatches.EquipItem_Postfix</c>, which already does exactly this for the
         /// cloned generation. Owner-only, because the reserve is per-player and local.
@@ -287,7 +482,9 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             WeaponConfig config = Config;
-            if (config == null)
+            // A weapon with no ammunition family (the chainsaw, #531) has no reserve to top up;
+            // granting would only log a grant that AmmoReserveData silently drops.
+            if (config == null || config.AmmoType == WeaponAmmoType.None)
                 return;
 
             int grant = Plugin.WeaponsDevGrantShells != null ? Plugin.WeaponsDevGrantShells.Value : 0;
@@ -304,19 +501,56 @@ namespace Y4NGZUpgrades.Weapons
             base.PocketItem();
             _triggerHeld = false;
             StopReload();
+            CancelPendingFireFollowThrough();
+            if (Chainsaw != null)
+                Chainsaw.OnHolderLost(ChainsawCancelReason.Pocket);
+            if (MeleeSwing != null)
+                MeleeSwing.OnHolderLost(MeleeCancelReason.Pocket);
+            if (Extinguisher != null)
+                Extinguisher.OnHolderLost(ExtinguisherStopReason.Pocket);
         }
 
         public override void DiscardItem()
         {
             _triggerHeld = false;
             StopReload();
+            CancelPendingFireFollowThrough();
             if (_previousPlayerHeldBy != null)
                 _previousPlayerHeldBy.equippedUsableItemQE = false;
+            // Every peer runs this, death included (PlayerControllerB.cs:7281, GrabbableObject.cs:869-870).
+            // A drop (death included) stops the rev and keeps a running saw's start and meter; a
+            // half-done pull count resets (ChainsawRules.ResetsPullCount). A disconnect drop (vanilla's
+            // OnPlayerDC drops everything with the holder no longer controlled) unstarts the saw
+            // (ChainsawRules.DiscardReason); the holder is read before base.DiscardItem clears it.
+            if (Chainsaw != null)
+            {
+                PlayerControllerB holder = playerHeldBy;
+                Chainsaw.OnHolderLost(ChainsawRules.DiscardReason(holder != null,
+                    holder != null && holder.isPlayerControlled, holder != null && holder.isPlayerDead));
+            }
+            // Melee swing (#675): the server drops a pending hit; a holder who died is a death.
+            if (MeleeSwing != null)
+            {
+                PlayerControllerB lostHolder = playerHeldBy != null ? playerHeldBy : _previousPlayerHeldBy;
+                MeleeSwing.OnHolderLost(lostHolder != null && lostHolder.isPlayerDead
+                    ? MeleeCancelReason.Death
+                    : MeleeCancelReason.Drop);
+            }
+            // Extinguisher (#675): every peer stops the cloud and the server the spray; a holder who
+            // died is a death.
+            if (Extinguisher != null)
+            {
+                PlayerControllerB lostHolder = playerHeldBy != null ? playerHeldBy : _previousPlayerHeldBy;
+                Extinguisher.OnHolderLost(lostHolder != null && lostHolder.isPlayerDead
+                    ? ExtinguisherStopReason.Death
+                    : ExtinguisherStopReason.Drop);
+            }
             base.DiscardItem();
         }
 
         public override void GrabItemFromEnemy(EnemyAI enemy)
         {
+            _placedYawPending = false;
             base.GrabItemFromEnemy(enemy);
             HeldByEnemy = enemy;
         }
@@ -327,27 +561,92 @@ namespace Y4NGZUpgrades.Weapons
             HeldByEnemy = null;
         }
 
+        /// <summary>
+        /// Gives only Better Armory's own native weapons a deliberate E-place yaw (#660).
+        /// Vanilla leaves <c>floorYRot</c> from the last drop. Each peer samples the placer yaw
+        /// on receiving the place; after DiscardItem, remote peers use <see cref="_previousPlayerHeldBy"/>.
+        /// Non-server peers repair the yaw and re-settle once when the server parent sync arrives,
+        /// using that captured yaw. Enemy placement and an unknown placer keep vanilla behaviour.
+        /// A G-drop into a PlayerPhysicsRegion (the Cruiser bed) also reaches this place path.
+        /// </summary>
+        public override void OnPlaceObject()
+        {
+            base.OnPlaceObject();
+            if (!WeaponCatalog.IsOwnNative(Config) || HeldByEnemy != null)
+                return;
+
+            PlayerControllerB placer = playerHeldBy != null ? playerHeldBy : _previousPlayerHeldBy;
+            if (placer == null)
+                return;
+
+            _placedPlayerYaw = placer.transform.eulerAngles.y;
+            _placedYawPending = !IsServer;
+            floorYRot = PlacedFloorYRot(_placedPlayerYaw, PlacedParentYaw());
+        }
+
+        private float PlacedParentYaw()
+        {
+            Transform parent = transform.parent;
+            return parent != null ? parent.eulerAngles.y : 0f;
+        }
+
+        /// <summary>One-shot non-server repair after the authoritative parent arrives.</summary>
+        private void OnTransformParentChanged()
+        {
+            if (!_placedYawPending || isHeld || HeldByEnemy != null)
+                return;
+
+            // Netcode writes the server's held-pose snapshot right after this reparent
+            // (ParentSyncMessage.Handle), so clearing reachedFloorTarget makes vanilla re-settle
+            // the resting rotation on the next Update (GrabbableObject.cs:617-628).
+            floorYRot = PlacedFloorYRot(_placedPlayerYaw, PlacedParentYaw());
+            reachedFloorTarget = false;
+            _placedYawPending = false;
+        }
+
+        /// <summary>
+        /// Aligns the barrel to the furniture's local X (width) axis, toward the placer's right.
+        /// Peers agree on position and axis, but locally sampled yaws on opposite sides of the
+        /// furniture's depth axis (looking along a shelf or turning fast) can choose opposite ends.
+        /// The placement code sends no additional yaw state; the weapon root and its pickup
+        /// collider rotate together, so peers keep the shelf-width alignment but may differ in
+        /// barrel direction. Furniture with width along local Z instead
+        /// gets the weapon across its short side. Returns [0, 359], never vanilla's -1 sentinel.
+        /// </summary>
+        internal static int PlacedFloorYRot(float playerYaw, float surfaceYaw)
+        {
+            float barrelYaw = playerYaw + 90f;
+            float widthYaw = surfaceYaw + 90f;
+            float snapped = Mathf.Abs(Mathf.DeltaAngle(widthYaw, barrelYaw)) <= 90f ? widthYaw : widthYaw + 180f;
+            return Mathf.RoundToInt(Mathf.Repeat(snapped, 360f)) % 360;
+        }
+
         // -----------------------------------------------------------------------------------------
         // Control tips
         // -----------------------------------------------------------------------------------------
 
+        /// <summary>The safety line as a tip template, in its two states; see <see cref="KeyLabels"/>.</summary>
+        internal const string SafetyOffTip = "Turn safety off : [{ItemSecondaryUse}]";
+        internal const string SafetyOnTip = "Turn safety on : [{ItemSecondaryUse}]";
+
+        /// <summary>
+        /// The item's authored tips are templates naming their actions; they are resolved here, at
+        /// each equip, so a rebind shows without a restart. A gun carries its safety line last,
+        /// flipping with state. Every other kind authors every line: the chainsaw's rev and pull, a
+        /// melee swing, the extinguisher's spray, a trigger-only weapon's fire.
+        /// </summary>
         public override void SetControlTipsForItem()
         {
-            string[] tips = itemProperties != null ? itemProperties.toolTips : null;
-            if (tips == null || tips.Length == 0)
+            string[] templates = itemProperties != null ? itemProperties.toolTips : null;
+            if (templates == null || templates.Length == 0)
             {
                 base.SetControlTipsForItem();
                 return;
             }
 
-            // The reload line carries a live keybind, so refresh it here rather than trusting the
-            // label baked in at registration — a rebind must not need a restart to show up.
-            WeaponReloadInput.ApplyReloadTooltips(tips);
-
-            // Last slot is the safety line, which flips with state. Built defensively because the
-            // tooltip array is authored in NativeWeaponRegistry and could be shortened later.
-            int safetyIndex = tips.Length - 1;
-            tips[safetyIndex] = SafetyOn ? "Turn safety off : [Q]" : "Turn safety on : [Q]";
+            string[] tips = KeyLabels.ResolveTips(templates);
+            if (Chainsaw == null && !IsMeleeSwingWeapon && !IsExtinguisherWeapon && Config?.TriggerOnly != true)
+                tips[tips.Length - 1] = KeyLabels.ResolveTip(SafetyOn ? SafetyOffTip : SafetyOnTip);
             HUDManager.Instance?.ChangeControlTipMultiple(tips, holdingItem: true, itemProperties);
         }
 
@@ -366,6 +665,33 @@ namespace Y4NGZUpgrades.Weapons
         {
             base.ItemActivate(used, buttonDown);
 
+            // Chainsaw (#531): vanilla's use press (LMB, also the rev's default) does nothing here
+            // — no shot, no dry click, no reload. The rev reads its own polled action
+            // (ChainsawInput), so this returns before the trigger logic below. Vanilla has already
+            // toggled isBeingUsed locally (automaticallySetUsingPower); with no battery nothing reads it.
+            if (Chainsaw != null)
+                return;
+
+            // Melee swing (#675): a press asks for one swing, and nothing below runs for it — no
+            // shot, no trigger-held burst, no dry click, no reload.
+            if (IsMeleeSwingWeapon)
+            {
+                MeleeSwingDriver meleeSwing = MeleeSwing;
+                if (meleeSwing != null && buttonDown && IsOwner)
+                    meleeSwing.LocalPress();
+                return;
+            }
+
+            // Extinguisher (#675): the press starts a hold and the release (holdButtonUse) ends it;
+            // nothing below runs for it — no shot, no dry click, no safety, no reload.
+            if (IsExtinguisherWeapon)
+            {
+                ExtinguisherStreamDriver extinguisher = Extinguisher;
+                if (extinguisher != null && IsOwner)
+                    extinguisher.LocalUse(buttonDown);
+                return;
+            }
+
             // Full-auto (authored: the MX16A4 ships fullAuto 1): the generated Item sets
             // holdButtonUse for this fire mode, so LC delivers buttonDown=false on release.
             // The first shot still fires through the path below; Update carries the rest of the
@@ -374,18 +700,17 @@ namespace Y4NGZUpgrades.Weapons
                 _triggerHeld = buttonDown;
 
             if (!buttonDown || !IsOwner)
-            {
-                if (WeaponVfxDiagnostics.Once("activate.gated"))
-                    WeaponVfxDiagnostics.Emit(
-                        $"ItemActivate returned early: buttonDown={buttonDown} isOwner={IsOwner}.");
                 return;
-            }
 
             WeaponConfig config = Config;
             if (config == null)
+                return;
+
+            // External input (#622) consumes the press before any firing side effects.
+            ExternalWeapon external = External;
+            if (external?.ConsumesPrimaryWhile != null && external.ConsumesPrimaryWhile(this))
             {
-                if (WeaponVfxDiagnostics.Once("activate.noconfig"))
-                    WeaponVfxDiagnostics.Emit($"ItemActivate returned early: no config for '{ConfigId}'.");
+                external.ConsumedPrimary?.Invoke(this);
                 return;
             }
 
@@ -402,8 +727,18 @@ namespace Y4NGZUpgrades.Weapons
             // may spend a reload. A press inside the post-shot window would have been dropped
             // whatever the weapon was doing, and dropping it must stay cheaper than cancelling a
             // reload with it — otherwise a held or spammed trigger destroys the reload it started.
-            if (Time.time < _nextFireTime)
+            if (!WeaponFireCadence.CanFire(Time.time, _nextFireTime))
                 return;
+
+            // Trigger-only weapons (#543): no safety, no reload and no magazine, so the trigger skips
+            // all three. Safety in particular: LoadItemSaveData sets SafetyOn on every loaded weapon
+            // and nothing on these weapons can clear it. ApplyShot invokes the registered owner-shot handler.
+            if (config.TriggerOnly)
+            {
+                ChargeFireGate(config);
+                FireOnce(config);
+                return;
+            }
 
             // Ahead of the reload gate below, because on an interruptible weapon a press during the
             // per-shell loop is not a press to refuse (#79). It never fires this frame: the abort
@@ -412,34 +747,25 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             if (IsReloading || ReloadInFlight)
-            {
-                if (WeaponVfxDiagnostics.Once("activate.reloading"))
-                    WeaponVfxDiagnostics.Emit(
-                        $"ItemActivate returned early: isReloading={IsReloading} " +
-                        $"reloadInFlight={ReloadInFlight}.");
                 return;
-            }
 
-            if (Magazine <= 0)
+            // Empty before safety; an RPG-7 pull on an empty tube only clicks
+            // (WeaponConfig.EmptyTriggerStartsReload), and so does any weapon that cannot reload
+            // (WeaponConfig.CanReload).
+            switch (RocketRules.ResolveTrigger(Magazine, SafetyOn,
+                WeaponReloadGate.EmptyTriggerStartsReload(config.CanReload, config.EmptyTriggerStartsReload)))
             {
-                if (WeaponVfxDiagnostics.Once("activate.empty"))
-                    WeaponVfxDiagnostics.Emit(
-                        $"ItemActivate branch=RELOAD (magazine empty, reserve=" +
-                        $"{AmmoReserve.Get(config.AmmoType)} {config.AmmoType}).");
-                BeginReload(fromTrigger: true);
-                return;
-            }
+                case WeaponTriggerAction.StartReload:
+                    BeginReload(fromTrigger: true);
+                    return;
 
-            if (SafetyOn)
-            {
-                if (WeaponVfxDiagnostics.Once("activate.safety"))
-                    WeaponVfxDiagnostics.Emit("ItemActivate branch=SAFETY ON (dry fire; press Q to disengage).");
-                PlayLocalClip(DryFireClip, 1f);
-                // The click is feedback, so it obeys the trigger's own cadence or it stacks one copy
-                // of DryFireClip per frame the button is held. The authored interval only, never
-                // ChargeFireGate's mechanical window: nothing cycled, so nothing owes a cycle.
-                HoldFireGate(config.ResolveFireInterval());
-                return;
+                case WeaponTriggerAction.DryClick:
+                    PlayLocalClip(DryFireClip, 1f);
+                    // The click is feedback, so it obeys the trigger's own cadence or it stacks one copy
+                    // of DryFireClip per frame the button is held. The authored interval only, never
+                    // ChargeFireGate's mechanical window: nothing cycled, so nothing owes a cycle.
+                    HoldFireGate(config.ResolveFireInterval());
+                    return;
             }
 
             ChargeFireGate(config);
@@ -447,12 +773,16 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// Carries a full-auto burst between clicks. Semi-auto weapons never set
-        /// <see cref="_triggerHeld"/>, so for them this is a no-op after the base call.
+        /// Polls an external weapon's secondary action (#622) and carries a full-auto burst between
+        /// clicks. Without that optional action, semi-auto weapons remain a no-op after the base
+        /// call and the RPG-7's seated-rocket check.
         /// </summary>
         public override void Update()
         {
             base.Update();
+            UpdateRocketSeat();
+            if (IsOwner)
+                PollSecondaryAction();
 
             if (!_triggerHeld)
                 return;
@@ -470,11 +800,43 @@ namespace Y4NGZUpgrades.Weapons
             if (config == null || IsReloading || ReloadInFlight || SafetyOn || Magazine <= 0)
                 return; // burst pauses; the click path owns dry-fire and reload feedback
 
-            if (Time.time < _nextFireTime)
+            if (!WeaponFireCadence.CanFire(Time.time, _nextFireTime))
                 return;
 
             ChargeFireGate(config);
             FireOnce(config);
+        }
+
+        /// <summary>Owner-local secondary input for the equipped weapon (#622). Mirrors the reload
+        /// key's guards, also refusing dead players and the quick menu, before reading InputUtils.</summary>
+        private void PollSecondaryAction()
+        {
+            if (!isHeld || isPocketed || playerHeldBy == null)
+                return;
+
+            ExternalWeapon external = External;
+            if (external?.SecondaryAction == null)
+                return;
+
+            PlayerControllerB player = playerHeldBy;
+            if (player != LocalPlayerLookup.Resolve() || player.currentlyHeldObjectServer != this)
+                return;
+            if (!player.IsOwner || !player.isPlayerControlled || player.isPlayerDead ||
+                (player.IsServer && !player.isHostPlayerObject) || !player.equippedUsableItemQE)
+            {
+                return;
+            }
+            if (player.isGrabbingObjectAnimation || player.isTypingChat || player.inTerminalMenu ||
+                player.inSpecialInteractAnimation || player.throwingObject ||
+                (player.quickMenuManager != null && player.quickMenuManager.isMenuOpen) ||
+                player.timeSinceSwitchingSlots < 0.2f)
+            {
+                return;
+            }
+
+            UnityEngine.InputSystem.InputAction action = Plugin.Keybinds?.PortalGrab;
+            if (action != null && action.WasPressedThisFrame())
+                external.SecondaryAction(this);
         }
 
         /// <summary>
@@ -492,14 +854,8 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private void ChargeFireGate(WeaponConfig config)
         {
-            float window = config.ResolveFireInterval();
-            window = Mathf.Max(window, Mathf.Max(0f, config.FireCycleSeconds));
-
-            if (FireMechanicalClipDelaySeconds != null)
-                for (int i = 0; i < FireMechanicalClipDelaySeconds.Length; i++)
-                    window = Mathf.Max(window, FireMechanicalClipDelaySeconds[i]);
-
-            HoldFireGate(window);
+            HoldFireGate(WeaponFireCadence.ResolveWindowSeconds(
+                config.ResolveFireInterval(), config.FireCycleSeconds, FireMechanicalClipDelaySeconds));
         }
 
         /// <summary>Owner-local. The single writer of <see cref="_nextFireTime"/>. Never shortens an
@@ -507,7 +863,7 @@ namespace Y4NGZUpgrades.Weapons
         /// shot still owes its own cycle — and the trigger has to wait out the longer of them.</summary>
         private void HoldFireGate(float seconds)
         {
-            _nextFireTime = Mathf.Max(_nextFireTime, Time.time + Mathf.Max(0f, seconds));
+            _nextFireTime = WeaponFireCadence.NextFireTime(_nextFireTime, Time.time, seconds);
         }
 
         /// <summary>
@@ -580,12 +936,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             if (!TryGetShotRay(out Vector3 origin, out Vector3 forward))
-            {
-                if (WeaponVfxDiagnostics.Once("fire.noray"))
-                    WeaponVfxDiagnostics.Emit(
-                        "FireOnce aborted: TryGetShotRay failed (no holder camera and no holding enemy).");
                 return;
-            }
 
             // The cone this shot actually fires with (#113), resolved here on the shooter and carried
             // to every other client rather than recomputed there — a remote client sampling its own
@@ -594,27 +945,9 @@ namespace Y4NGZUpgrades.Weapons
             // punished by its own recoil, or the first shot from a settled gun would already be off.
             float spreadDegrees = WeaponAccuracy.Sample(playerHeldBy, config);
 
-            if (WeaponVfxDiagnostics.Once("fire.once"))
-            {
-                // Names the authority that produced the ray. The muzzle landmark is deliberately no
-                // longer one of them (#111): if this ever reads anything but 'camera' for a
-                // player-held shot, the parallel-offset defect is back.
-                bool fromCamera = playerHeldBy != null && playerHeldBy.gameplayCamera != null;
-                WeaponRecoilDriver driver = WeaponRecoil.ActiveDriver;
-                WeaponVfxDiagnostics.Emit(
-                    $"FireOnce branch=FIRED origin={origin.ToString("F3")} forward={forward.ToString("F3")} " +
-                    $"rayAuthority={(fromCamera ? "camera" : "enemy-bore")} " +
-                    $"magazine={Magazine}/{config.MagazineSize} flashPrefab='{MuzzleFlashPrefabName}' " +
-                    // The accuracy model's terms, so a live cone can be checked against the config
-                    // that produced it instead of inferred from where the shots went.
-                    $"spread={spreadDegrees:F3}deg (base={WeaponAccuracy.BaseHalfAngleDegrees(config):F3} " +
-                    $"shot={WeaponAccuracy.ShotBloomDegrees:F3} move={WeaponAccuracy.MoveBloomDegrees:F3} " +
-                    $"steadiness={WeaponAccuracy.AimSteadiness:F2} " +
-                    $"kick={(driver != null ? driver.PendingKickDegrees : 0f):F3} " +
-                    $"climb={(driver != null ? driver.AccumulatedClimbDegrees : 0f):F3}).");
-            }
-
-            Magazine--;
+            // A trigger-only weapon (#543) never spends a round: MagazineSize 1 is plumbing only.
+            if (!config.TriggerOnly)
+                Magazine--;
             if (playerHeldBy != null
                 && playerHeldBy == GameNetworkManager.Instance?.localPlayerController)
                 CrosshairSignals.RecordCommittedLocalShot();
@@ -702,6 +1035,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             IsReloading = false;
+            _rocketReloadStartedAt = -1f;
 
             // Fire the body animation on whichever client is rendering the holder, not just on the
             // holder's own machine. Vanilla's shotgun gates this to the local player, which works
@@ -727,8 +1061,31 @@ namespace Y4NGZUpgrades.Weapons
             // slide locks open.
             _propAnimation?.PlayFire(lockSlideBack: Magazine <= 0);
 
+            // RPG-7 (#531): the rocket leaves the tube with the shot. The prop's FireOut take snaps
+            // the seated rocket to a floating "out" pose from its first frame, and the projectile
+            // spawns on the seat, so the seated rocket hides now rather than after the take.
+            bool rocket = config.FireMode == WeaponFireMode.RocketProjectile;
+            if (rocket)
+                UpdateRocketSeat();
+
             PlayShotAudio(config);
             PlayFireMechanicalAudio();
+
+            ExternalWeapon external = External;
+            if (external?.SharedShot != null)
+                external.SharedShot(this, IsOwner && firedBy != null && firedBy == LocalPlayerLookup.Resolve());
+
+            // External shots keep shared animation/audio and the optional per-peer cosmetic hook.
+            // Only the owner's client invokes the placement handler; no built-in ballistics or flash.
+            if (config.FireMode == WeaponFireMode.ExternalShot)
+            {
+                if (IsOwner && firedBy != null && firedBy == LocalPlayerLookup.Resolve())
+                {
+                    WeaponRecoil.ApplyKick(firedBy, config);
+                    external?.OwnerShot?.Invoke(this, origin, forward);
+                }
+                return;
+            }
 
             // Muzzle flash resolves per client — this method runs on every client, which is what
             // makes cosmetics local and keeps them off the network. `forward` is the shot direction
@@ -744,25 +1101,47 @@ namespace Y4NGZUpgrades.Weapons
             // client both the local-player and the active-interaction tests fail, so the flash falls
             // back to the world model, which is exactly what that client has on screen.
             // Isolated so a cosmetic failure can never cancel the ballistics below or the caller's
-            // PublishShot. Before BetterArmory-public #1's guard existed, an exception escaping here
-            // was exactly the "animation and sound but no pellets" failure.
+            // PublishShot.
             try
             {
+                // The vanilla shotgun flare overlay (#680) rides the same call, sized by the
+                // weapon's own VanillaFlareScale, where 0 means no overlay.
                 WeaponMuzzleFlash.Play(
                     gameObject,
                     Landmarks,
                     MuzzleFlashPrefabName,
                     forward,
-                    (Plugin.WeaponsMuzzleFlashScale != null ? Plugin.WeaponsMuzzleFlashScale.Value : 1f)
-                        * Mathf.Max(0.01f, MuzzleFlashScale),
+                    Mathf.Max(0.01f, MuzzleFlashScale),
                     this,
-                    playerHeldBy);
+                    playerHeldBy,
+                    config.VanillaFlareScale);
             }
             catch (System.Exception e)
             {
-                if (WeaponVfxDiagnostics.Once("fire.muzzleflashthrew"))
-                    WeaponVfxDiagnostics.Emit(
-                        "Muzzle flash threw; ballistics continue: " + e.Message);
+                if (LogGate.Once("BetterArmory.WeaponVfx.muzzleFlash:" + ConfigId))
+                {
+                    Plugin.Log?.LogWarning(
+                        $"[BetterArmory.WeaponVfx] Muzzle flash '{MuzzleFlashPrefabName}' on '{ConfigId}' threw: " +
+                        $"{e.Message}; shots fire without it this round; check the prefab and its bundle.");
+                    Plugin.Log?.LogDebug(e.ToString());
+                }
+            }
+
+            // A rocket (#531) never enters the hitscan resolver or its impact effects: the shared
+            // presentation above is the whole local shot, and the projectile carries the rest. The
+            // owner feels it through the coded kick plus a big camera shake.
+            if (rocket)
+            {
+                if (IsOwner && firedBy != null)
+                {
+                    WeaponRecoil.ApplyKick(firedBy, config);
+                    HUDManager hud = HUDManager.Instance;
+                    if (hud != null)
+                        hud.ShakeCamera(ScreenShakeType.Big);
+                }
+
+                LaunchRocket(config, shotId, origin, forward);
+                return;
             }
 
             uint seed = Y4NGZWeaponNet.DeriveSeed(NetworkObjectId, shotId);
@@ -770,15 +1149,229 @@ namespace Y4NGZUpgrades.Weapons
                 this, config, origin, forward, seed, spreadDegrees, firedBy, lgu);
 
             // Gate 4 reads `hits` for decals, impact bursts and debris — resolved once above so
-            // those systems never re-trace the same shot. Bursts are the first consumer; decals
-            // remain pending the lit decal shader port (#85).
+            // those systems never re-trace the same shot.
             WeaponImpactEffects.PlayShotImpacts(
                 hits,
-                Plugin.WeaponsImpactScale != null ? Plugin.WeaponsImpactScale.Value : 1f,
+                1f,
                 config.AmmoType);
 
             if (IsOwner && firedBy != null)
                 WeaponRecoil.ApplyKick(firedBy, config);
+        }
+
+        // -----------------------------------------------------------------------------------------
+        // Rocket (#531)
+        // -----------------------------------------------------------------------------------------
+
+        /// <summary>
+        /// The rocket side of a shot this peer has just applied, routed by
+        /// <see cref="RocketRules.ResolveFireRole"/>: the server validates and spawns the real
+        /// rocket (its own host-owner shot from <see cref="FireOnce"/>, or a client owner's shot
+        /// from <see cref="OnRemoteShot"/>) and broadcasts Launch; a non-server owner shows a
+        /// predicted rocket at once, from the spawn point the server resolves by the same rule
+        /// (<see cref="ResolveRocketLaunch"/>: seat, then muzzle, then the aim fallback); anyone
+        /// else waits for Launch. Isolated so a failure here can never stop the owner's
+        /// <see cref="Y4NGZWeaponNet.PublishShot"/>, which is what carries a client's shot to the
+        /// server in the first place.
+        /// </summary>
+        private void LaunchRocket(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            try
+            {
+                switch (RocketRules.ResolveFireRole(IsServer, IsOwner))
+                {
+                    case RocketFireRole.SpawnAuthoritativeAndBroadcast:
+                        ServerLaunchRocket(config, shotId, origin, forward);
+                        break;
+
+                    case RocketFireRole.SpawnPredicted:
+                        ResolveRocketLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+                        RocketProjectile.SpawnPredicted(
+                            this, shotId, spawn, direction, config.Rocket ?? FallbackRocketTuning, playerHeldBy);
+                        break;
+                }
+            }
+            catch (System.Exception e)
+            {
+                if (LogGate.Every("BetterArmory.Rocket.launch", 30))
+                    Plugin.Log?.LogWarning($"[Y4NGZRocket] '{ConfigId}' launch failed: {e}");
+            }
+        }
+
+        /// <summary>
+        /// Server only. Validates the holder and the claimed aim (<see cref="RocketRules.ValidateLaunch"/>),
+        /// then spawns the authoritative rocket with the SERVER's tuning under a fresh server rocket
+        /// id and broadcasts it. The shot id travels only so the owner can pair its predicted copy.
+        /// A rejected launch spawns nothing; a client owner's predicted copy times out on its own.
+        /// An enemy-held weapon has no player holder, so it never launches.
+        /// </summary>
+        private void ServerLaunchRocket(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            PlayerControllerB holder = playerHeldBy;
+            Camera camera = holder != null ? holder.gameplayCamera : null;
+            float now = Time.time;
+            RocketLaunchVerdict verdict = RocketRules.ValidateLaunch(
+                holderPresent: holder != null,
+                isHeld: isHeld,
+                isPocketed: isPocketed,
+                holderDead: holder != null && holder.isPlayerDead,
+                holderHoldsWeapon: holder != null && holder.currentlyHeldObjectServer == this,
+                holderIsWeaponOwner: holder != null && holder.actualClientId == OwnerClientId,
+                origin.x, origin.y, origin.z,
+                forward.x, forward.y, forward.z,
+                camera != null ? Vector3.Distance(origin, camera.transform.position) : float.PositiveInfinity,
+                now - _lastRocketLaunchAt);
+            if (verdict != RocketLaunchVerdict.Accept)
+            {
+                if (Time.unscaledTime >= _nextRocketRejectionLog)
+                {
+                    _nextRocketRejectionLog = Time.unscaledTime + 2f;
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZRocket] rejected launch weapon={NetworkObjectId} shot={shotId} reason={verdict} " +
+                        $"holder={(holder != null ? holder.actualClientId.ToString() : "none")} owner={OwnerClientId}");
+                }
+                return;
+            }
+
+            _lastRocketLaunchAt = now;
+            ResolveRocketLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+            RocketTuning tuning = config.Rocket ?? FallbackRocketTuning;
+            uint rocketId = RocketProjectile.SpawnAuthoritative(this, spawn, direction, tuning, holder);
+            if (rocketId == 0u)
+                return;
+            RocketNet.PublishLaunch(
+                NetworkObjectId, shotId, rocketId, spawn, direction,
+                tuning.SpeedMetersPerSecond, tuning.GravityMetersPerSecondSquared, tuning.MaxFlightSeconds,
+                holder.actualClientId);
+        }
+
+        /// <summary>
+        /// Where the rocket leaves from and where it goes. It leaves from the world model's
+        /// <c>RocketSeat</c> (the seated rocket's nose, the projectile's pivot), else its
+        /// <c>Muzzle</c>, whichever is first found and plausibly close to the aim origin, otherwise
+        /// from just ahead of the aim origin; and from the aim origin itself when anything solid
+        /// lies between the aim origin and that point (<see cref="RocketRules.ResolveSpawnSource"/>).
+        /// It flies from there at the point under the crosshair (the first world hit within
+        /// <see cref="RocketRules.AimProbeRangeMeters"/>, or the end of that range), unless that
+        /// bends the raw aim more than <see cref="RocketRules.MaxAimCorrectionDegrees"/>, as it does
+        /// at point-blank range. The server and a client owner's predicted copy both resolve here,
+        /// in the same frame as the prop's FireOut trigger, before the Animator moves the seat.
+        /// </summary>
+        private void ResolveRocketLaunch(Vector3 origin, Vector3 forward, out Vector3 spawn, out Vector3 direction)
+        {
+            Vector3 aim = forward.sqrMagnitude > 1e-6f ? forward.normalized : transform.forward;
+            int mask = StartOfRound.Instance != null
+                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
+                : Physics.DefaultRaycastLayers;
+
+            Transform seat = FindRocketSeat();
+            bool seatUsable = RocketRules.UsesSpawnAnchor(
+                seat != null, seat != null ? Vector3.Distance(seat.position, origin) : float.PositiveInfinity);
+            Transform muzzle = seatUsable ? null : FindRocketMuzzle();
+            bool muzzleUsable = RocketRules.UsesSpawnAnchor(
+                muzzle != null, muzzle != null ? Vector3.Distance(muzzle.position, origin) : float.PositiveInfinity);
+
+            RocketSpawnSource source = RocketRules.ResolveSpawnCandidate(seatUsable, muzzleUsable);
+            Vector3 candidate = source == RocketSpawnSource.Seat ? seat.position
+                : source == RocketSpawnSource.Muzzle ? muzzle.position
+                : origin + aim * RocketRules.FallbackSpawnForwardMeters;
+            bool pathBlocked = Physics.Linecast(origin, candidate, mask, QueryTriggerInteraction.Ignore);
+            spawn = RocketRules.ResolveSpawnSource(source, pathBlocked) == RocketSpawnSource.AimOrigin
+                ? origin
+                : candidate;
+
+            Vector3 target = Physics.Raycast(
+                    origin, aim, out RaycastHit hit, RocketRules.AimProbeRangeMeters, mask, QueryTriggerInteraction.Ignore)
+                ? hit.point
+                : origin + aim * RocketRules.AimProbeRangeMeters;
+
+            Vector3 corrected = target - spawn;
+            direction = corrected.sqrMagnitude > 1e-6f
+                && RocketRules.AcceptsAimCorrection(Vector3.Angle(aim, corrected))
+                    ? corrected.normalized
+                    : aim;
+        }
+
+        /// <summary>The world model's <c>Muzzle</c> child, found by exact name and cached. Searched
+        /// again on the next launch while missing, since the model is mounted after spawn.</summary>
+        private Transform FindRocketMuzzle()
+        {
+            if (_rocketMuzzle == null)
+                _rocketMuzzle = WeaponPropAnimation.FindDescendantByExactName(transform, RocketMuzzleName);
+            return _rocketMuzzle;
+        }
+
+        /// <summary>The world model's <c>RocketSeat</c> (Root/Rocket/RocketSeat), found by exact
+        /// name and cached like <see cref="FindRocketMuzzle"/>. The first-person prop lives under
+        /// the player's arms, not under this item, so this is always the world model's seat.</summary>
+        private Transform FindRocketSeat()
+        {
+            if (_rocketSeat == null)
+                _rocketSeat = WeaponPropAnimation.FindDescendantByExactName(transform, WeaponPropAnimation.RocketSeatName);
+            return _rocketSeat;
+        }
+
+        /// <summary>
+        /// RPG-7 only, every frame on every peer, and at the shot itself. The world model's seated
+        /// rocket shows while one is loaded and, during a reload, only from the beat where the
+        /// third-person left hand brings it to the muzzle (<see cref="WeaponCatalog.RocketSeatSeconds"/>
+        /// of clip time, <see cref="RocketRules.IsWorldRocketSeated"/>), so it never floats back on its
+        /// own. While it shows, the world prop is also kept off its rocket-out <c>FireOut</c> pose
+        /// (<see cref="WeaponPropAnimation.EnsureLauncherRocketSeated"/>), which would otherwise draw
+        /// the seated rocket inside the holder after a lost reload trigger. The local first-person
+        /// prop shows it for the whole reload. Both hide the moment it is fired. Each flip, and each
+        /// pose correction, prints one Info receipt; an unchanged frame costs a few comparisons.
+        /// </summary>
+        private void UpdateRocketSeat()
+        {
+            WeaponConfig config = _config;
+            if (config == null || config.FireMode != WeaponFireMode.RocketProjectile)
+                return;
+
+            bool seated = Magazine > 0 || IsReloading || ReloadInFlight;
+            float now = Time.time;
+            bool seatVisible = RocketRules.IsWorldRocketSeated(
+                Magazine, IsReloading, _rocketReloadStartedAt, _rocketReloadSpeed, now,
+                WeaponCatalog.RocketSeatSeconds);
+            bool corrected = false;
+            WeaponPropAnimation prop = _propAnimation;
+            if (prop != null)
+            {
+                prop.SetRocketSeatVisible(seatVisible);
+                float clipSeconds = _rocketReloadStartedAt >= 0f
+                    ? (now - _rocketReloadStartedAt) * Mathf.Max(_rocketReloadSpeed, RocketRules.MinSeatPlaybackSpeed)
+                    : 0f;
+                corrected = prop.EnsureLauncherRocketSeated(seatVisible, IsReloading, clipSeconds);
+            }
+
+            if (corrected || !_rocketSeatLoggedKnown || _rocketSeatLoggedVisible != seatVisible)
+            {
+                _rocketSeatLoggedKnown = true;
+                _rocketSeatLoggedVisible = seatVisible;
+                LogRocketSeat(seatVisible, corrected, now, prop);
+            }
+
+            if (playerHeldBy != null && playerHeldBy == GameNetworkManager.Instance?.localPlayerController)
+                WeaponFirstPersonAnimation.SetPropRocketSeatVisible(this, seated);
+        }
+
+        /// <summary>RPG-7 only: the world seat receipt <see cref="UpdateRocketSeat"/> prints on a
+        /// flip or a pose correction, at Info so a default BepInEx profile shows it.</summary>
+        private void LogRocketSeat(bool seatVisible, bool corrected, float now, WeaponPropAnimation prop)
+        {
+            PlayerControllerB local = GameNetworkManager.Instance != null
+                ? GameNetworkManager.Instance.localPlayerController
+                : null;
+            string peer = playerHeldBy == null ? "unheld" : playerHeldBy == local ? "owner" : "observer";
+            System.Globalization.CultureInfo invariant = System.Globalization.CultureInfo.InvariantCulture;
+            string sinceReload = _rocketReloadStartedAt >= 0f
+                ? (now - _rocketReloadStartedAt).ToString("0.00", invariant)
+                : "-";
+            Plugin.Log?.LogInfo(
+                $"[Y4NGZRocket] seat visible={seatVisible} weapon={NetworkObjectId} peer={peer} " +
+                $"magazine={Magazine} reloading={IsReloading} sinceReload={sinceReload} " +
+                $"speed={_rocketReloadSpeed.ToString("0.00", invariant)} corrected={corrected} " +
+                (prop != null ? prop.DescribeRocketSeat() : "prop=none"));
         }
 
         private void PlayShotAudio(WeaponConfig config)
@@ -815,33 +1408,314 @@ namespace Y4NGZUpgrades.Weapons
         /// shipped, so leaving this implicit drops the Kar98K's bolt cycle even while the bolt and
         /// hands visibly move. ApplyShot runs on every client, which gives these spatial one-shots the
         /// same local/remote behavior as the gunshot without another network message.
+        ///
+        /// Per-shot tracking (#680 D15). A weapon whose config declares
+        /// <see cref="WeaponConfig.FireMechanicalRefireHoldSeconds"/> plays its mechanical cues, and
+        /// any weapon its <see cref="FireFollowThroughClip"/> (#680 D14), on dedicated voices rather
+        /// than untracked one-shots, so the next shot can end them: it cancels every earlier cue not
+        /// yet due and fades every earlier voice still playing over
+        /// <see cref="WeaponFireCadence.RefireFadeSeconds"/>, starting no sooner than that slot's hold
+        /// after its own shot (the follow-through holds 0). A Kar98K shot at the 0.967 s gate so fades
+        /// the previous Open at once, lets the previous Close keep its bolt lock (1.01-1.03 s) and
+        /// cancels the previous settle. Every peer applies the rule to the shots it replays. Every
+        /// other weapon keeps the untracked one-shots, which overlap the next shot's.
         /// </summary>
         private void PlayFireMechanicalAudio()
         {
-            if (FireMechanicalClips == null || FireMechanicalClips.Length == 0)
+            WeaponConfig config = Config;
+            float[] holds = config != null ? config.FireMechanicalRefireHoldSeconds : null;
+            bool hasMechanical = FireMechanicalClips != null && FireMechanicalClips.Length > 0;
+            AudioClip followThrough = FireFollowThroughClip;
+            if (!hasMechanical && followThrough == null)
                 return;
 
-            for (int i = 0; i < FireMechanicalClips.Length; i++)
+            int shot = 0;
+            float shotTime = Time.time;
+            if ((hasMechanical && holds != null) || followThrough != null)
             {
-                AudioClip clip = FireMechanicalClips[i];
-                if (clip == null)
-                    continue;
-
-                float delay = FireMechanicalClipDelaySeconds != null
-                    && i < FireMechanicalClipDelaySeconds.Length
-                        ? Mathf.Max(0f, FireMechanicalClipDelaySeconds[i])
-                        : 0f;
-                if (delay <= 0f)
-                    PlayLocalClip(clip, ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
-                else
-                    StartCoroutine(PlayFireMechanicalClipAfterDelay(clip, delay));
+                shot = ++_fireCueShot;
+                ReleaseEarlierFireCues(shotTime);
             }
+
+            if (hasMechanical)
+            {
+                for (int i = 0; i < FireMechanicalClips.Length; i++)
+                {
+                    AudioClip clip = FireMechanicalClips[i];
+                    if (clip == null)
+                        continue;
+
+                    float delay = FireMechanicalClipDelaySeconds != null
+                        && i < FireMechanicalClipDelaySeconds.Length
+                            ? Mathf.Max(0f, FireMechanicalClipDelaySeconds[i])
+                            : 0f;
+                    if (holds != null)
+                        ScheduleFireCue(shot, shotTime, clip, delay, WeaponFireCadence.RefireHoldSeconds(holds, i), i,
+                            ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
+                    else if (delay <= 0f)
+                        PlayLocalClip(clip, ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
+                    else
+                        StartCoroutine(PlayFireMechanicalClipAfterDelay(clip, delay));
+                }
+            }
+
+            if (followThrough != null)
+                ScheduleFireCue(shot, shotTime, followThrough, Mathf.Max(0f, FireFollowThroughDelaySeconds), 0f,
+                    FollowThroughSlot, ClipVolume(false));
         }
 
         private IEnumerator PlayFireMechanicalClipAfterDelay(AudioClip clip, float delaySeconds)
         {
             yield return new WaitForSeconds(delaySeconds);
             PlayLocalClip(clip, ClipVolume(ApplyAuthoredGainToFireMechanicalClips));
+        }
+
+        /// <summary>Every peer, at a tracked shot: cancels each earlier cue that is not due
+        /// yet and schedules the fade of each earlier voice still playing. A cue already due whose
+        /// coroutine resumes later this frame fades itself in <see cref="PlayFireCue"/>, since its shot
+        /// is no longer the latest; one whose coroutine Unity stopped is simply forgotten.</summary>
+        private void ReleaseEarlierFireCues(float now)
+        {
+            for (int i = 0; i < _pendingFireCues.Count; i++)
+            {
+                PendingFireCue pending = _pendingFireCues[i];
+                float sinceShot = now - pending.ShotTime;
+                if (!WeaponFireCadence.RefireCancelsPendingCue(sinceShot, pending.Delay))
+                    continue;
+
+                if (pending.Routine != null)
+                    StopCoroutine(pending.Routine);
+            }
+            _pendingFireCues.Clear();
+
+            if (_fireCueVoices == null)
+                return;
+            for (int i = 0; i < _fireCueVoices.Count; i++)
+            {
+                FireCueVoice voice = _fireCueVoices[i];
+                if (!voice.FadeScheduled && voice.Source != null && voice.Source.isPlaying)
+                    ScheduleFireCueFade(voice, now);
+            }
+        }
+
+        /// <summary>Drops a follow-through still waiting for its delay when the gun leaves the
+        /// hands — pocket, drop, despawn — so a settle never plays after it. The mechanical cues and
+        /// any fade already scheduled run on.</summary>
+        private void CancelPendingFireFollowThrough()
+        {
+            for (int i = _pendingFireCues.Count - 1; i >= 0; i--)
+            {
+                PendingFireCue pending = _pendingFireCues[i];
+                if (pending.Slot != FollowThroughSlot)
+                    continue;
+
+                if (pending.Routine != null)
+                    StopCoroutine(pending.Routine);
+                _pendingFireCues.RemoveAt(i);
+            }
+        }
+
+        private void ScheduleFireCue(
+            int shot, float shotTime, AudioClip clip, float delay, float hold, int slot, float volume)
+        {
+            if (delay <= 0f)
+            {
+                PlayFireCue(shot, shotTime, clip, hold, volume);
+                return;
+            }
+
+            var pending = new PendingFireCue
+            {
+                Shot = shot,
+                ShotTime = shotTime,
+                Clip = clip,
+                Delay = delay,
+                Hold = hold,
+                Slot = slot,
+                Volume = volume,
+            };
+            _pendingFireCues.Add(pending);
+            pending.Routine = StartCoroutine(PlayFireCueAfterDelay(pending));
+        }
+
+        private IEnumerator PlayFireCueAfterDelay(PendingFireCue pending)
+        {
+            yield return new WaitForSeconds(pending.Delay);
+            _pendingFireCues.Remove(pending);
+            PlayFireCue(pending.Shot, pending.ShotTime, pending.Clip, pending.Hold, pending.Volume);
+        }
+
+        /// <summary>Plays one tracked cue on a dedicated voice parented to the host
+        /// <see cref="PlayLocalClip"/> would use now (the held Foley emitter, else the item root) with
+        /// that host source's bus and attenuation. A one-shot on its own source, so the authored gain
+        /// above 1 survives and a fade (the source's volume) touches this cue alone, never the shared
+        /// Foley source the reload, safety and dry-fire cues play on.</summary>
+        private void PlayFireCue(int shot, float shotTime, AudioClip clip, float hold, float volume)
+        {
+            bool held = isHeld && !isPocketed && playerHeldBy != null;
+            Transform host;
+            AudioSource reference;
+            if (held)
+            {
+                HeldFoleyEmitter emitter = EnsureHeldFoley();
+                reference = emitter.PrepareVoiceHost(clip.length);
+                host = emitter.transform;
+            }
+            else
+            {
+                if (_audio == null)
+                    _audio = GetComponent<AudioSource>();
+                reference = _audio;
+                host = transform;
+            }
+
+            if (reference == null)
+                return;
+
+            FireCueVoice voice = AcquireFireCueVoice();
+            AudioSource source = voice.Source;
+            Transform voiceTransform = source.transform;
+            if (voiceTransform.parent != host)
+                voiceTransform.SetParent(host, worldPositionStays: false);
+            voiceTransform.localPosition = Vector3.zero;
+            CopyFireCueVoiceSettings(reference, source);
+
+            voice.Generation++;
+            voice.ShotTime = shotTime;
+            voice.Hold = hold;
+            voice.StartedAt = Time.time;
+            voice.FadeScheduled = false;
+            source.volume = 1f;
+            source.PlayOneShot(clip, volume);
+
+            // Came due on the frame of a refire (its coroutine resumes after the shot): the same rule
+            // as a voice that was already playing.
+            if (shot != _fireCueShot)
+                ScheduleFireCueFade(voice, Time.time);
+        }
+
+        /// <summary>A free voice, a new one while fewer than <see cref="FireCueVoiceCount"/> exist,
+        /// else the oldest stolen. A voice being faded is still playing, so it is not reused until its
+        /// fade stops it.</summary>
+        private FireCueVoice AcquireFireCueVoice()
+        {
+            _fireCueVoices ??= new List<FireCueVoice>(FireCueVoiceCount);
+            FireCueVoice oldest = null;
+            for (int i = 0; i < _fireCueVoices.Count; i++)
+            {
+                FireCueVoice voice = _fireCueVoices[i];
+                if (voice.Source == null)
+                {
+                    voice.Source = CreateFireCueVoiceSource();
+                    return voice;
+                }
+                if (!voice.Source.isPlaying)
+                    return voice;
+                if (oldest == null || voice.StartedAt < oldest.StartedAt)
+                    oldest = voice;
+            }
+
+            if (_fireCueVoices.Count < FireCueVoiceCount)
+            {
+                var created = new FireCueVoice { Source = CreateFireCueVoiceSource() };
+                _fireCueVoices.Add(created);
+                return created;
+            }
+
+            oldest.Source.Stop();
+            return oldest;
+        }
+
+        private AudioSource CreateFireCueVoiceSource()
+        {
+            var voice = new GameObject("Y4NGZ_FireCueVoice");
+            voice.transform.SetParent(transform, worldPositionStays: false);
+            AudioSource source = voice.AddComponent<AudioSource>();
+            source.playOnAwake = false;
+            return source;
+        }
+
+        /// <summary>The host source's routing and attenuation, so a voice sounds where and how
+        /// <see cref="PlayLocalClip"/> would have played the cue. Volume stays per voice.</summary>
+        private static void CopyFireCueVoiceSettings(AudioSource from, AudioSource to)
+        {
+            to.outputAudioMixerGroup = from.outputAudioMixerGroup;
+            to.spatialBlend = from.spatialBlend;
+            to.rolloffMode = from.rolloffMode;
+            if (from.rolloffMode == AudioRolloffMode.Custom)
+                to.SetCustomCurve(AudioSourceCurveType.CustomRolloff,
+                    from.GetCustomCurve(AudioSourceCurveType.CustomRolloff));
+            to.minDistance = from.minDistance;
+            to.maxDistance = from.maxDistance;
+            to.dopplerLevel = from.dopplerLevel;
+            to.spread = from.spread;
+            to.pitch = from.pitch;
+        }
+
+        /// <summary>Schedules the refire fade of an earlier shot's voice: it starts
+        /// <see cref="WeaponFireCadence.RefireFadeDelaySeconds"/> from <paramref name="now"/>.</summary>
+        private void ScheduleFireCueFade(FireCueVoice voice, float now)
+        {
+            float sinceShot = now - voice.ShotTime;
+            float delay = WeaponFireCadence.RefireFadeDelaySeconds(voice.Hold, sinceShot);
+            voice.FadeScheduled = true;
+            StartCoroutine(FadeFireCueVoice(voice, voice.Generation, delay));
+        }
+
+        /// <summary>Per-frame volume ramp to 0 over <see cref="WeaponFireCadence.RefireFadeSeconds"/>,
+        /// then Stop. Abandoned untouched once the voice has been replayed (its generation moved on);
+        /// a voice that finished before its fade was due needs nothing.</summary>
+        private IEnumerator FadeFireCueVoice(FireCueVoice voice, int generation, float delay)
+        {
+            if (delay > 0f)
+                yield return new WaitForSeconds(delay);
+
+            AudioSource source = voice.Source;
+            float fadeStart = Time.time;
+            float from = source != null ? source.volume : 0f;
+            while (voice.Generation == generation && source != null && source.isPlaying)
+            {
+                float gain = WeaponFireCadence.RefireFadeGain(Time.time - fadeStart);
+                if (gain <= 0f)
+                {
+                    source.Stop();
+                    break;
+                }
+                source.volume = from * gain;
+                yield return null;
+            }
+        }
+
+        private const int FireCueVoiceCount = 4;
+        /// <summary>The <see cref="PendingFireCue.Slot"/> of the follow-through; mechanical slots are
+        /// their index in <see cref="FireMechanicalClips"/>.</summary>
+        private const int FollowThroughSlot = -1;
+
+        /// <summary>A tracked cue waiting for its delay (#680 D15).</summary>
+        private sealed class PendingFireCue
+        {
+            internal int Shot;
+            internal float ShotTime;
+            internal AudioClip Clip;
+            internal float Delay;
+            internal float Hold;
+            internal int Slot;
+            internal float Volume;
+            internal Coroutine Routine;
+        }
+
+        /// <summary>One dedicated fire-cue voice: its own AudioSource on a child object, re-parented
+        /// at each play, and the shot it last played.</summary>
+        private sealed class FireCueVoice
+        {
+            internal AudioSource Source;
+            /// <summary>Bumped at every play, so a fade scheduled for an earlier cue never touches a
+            /// later one.</summary>
+            internal int Generation;
+            internal float ShotTime;
+            internal float Hold;
+            internal float StartedAt;
+            internal bool FadeScheduled;
         }
 
         /// <summary>A shot published by another client. Resolves cosmetics everywhere and — on the
@@ -854,7 +1728,18 @@ namespace Y4NGZUpgrades.Weapons
             if (IsOwner && shotId == _lastAppliedShotId)
                 return;
 
-            Magazine = Mathf.Max(0, Magazine - 1);
+            // A melee swing (#675) never shoots: a shot message naming one is stale or forged, and
+            // must not reach ApplyShot.
+            if (IsMeleeSwingWeapon)
+                return;
+
+            // An extinguisher (#675) never shoots either: a shot naming one must not spend its charge.
+            if (IsExtinguisherWeapon)
+                return;
+
+            // A trigger-only weapon (#543) never spends a round, as in FireOnce.
+            if (Config?.TriggerOnly != true)
+                Magazine = Mathf.Max(0, Magazine - 1);
             ApplyShot(shotId, origin, forward, spreadDegrees, playerHeldBy, lgu);
         }
 
@@ -871,6 +1756,32 @@ namespace Y4NGZUpgrades.Weapons
             if (playerHeldBy == null)
                 return;
 
+            // Chainsaw (#531): only the reload key pulls the starter cord. Q never toggles a safety
+            // (the saw has none), and neither E nor the no-keybind fallback that lets E reload a gun
+            // may pull. The Item's syncInteractLRFunction is off for the saw, so this runs on the
+            // pressing client only and the pull travels through ChainsawNet.
+            if (Chainsaw != null)
+            {
+                if (right && IsOwner && WeaponReloadInput.IsReloadKeyDispatch)
+                    Chainsaw.LocalRequestPull();
+                return;
+            }
+
+            // Melee swing (#675): no safety and no reload, so Q, E and R do nothing. The Item's
+            // syncInteractLRFunction is off for it, so this returns on the pressing client only.
+            if (IsMeleeSwingWeapon)
+                return;
+
+            // Extinguisher (#675): no safety and no reload, so Q, E and R do nothing. The Item's
+            // syncInteractLRFunction is off for it, so this returns on the pressing client only.
+            if (IsExtinguisherWeapon)
+                return;
+
+            // Trigger-only weapons (#543): no safety and no reload, so Q, E and R do nothing. The Item's
+            // syncInteractLRFunction is off for them, so this returns on the pressing client only.
+            if (Config?.TriggerOnly == true)
+                return;
+
             if (!right)
             {
                 ToggleSafety();
@@ -884,6 +1795,9 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             WeaponConfig config = Config;
+            // A weapon that cannot reload (#675, the Extinguisher) refuses this route too.
+            if (config != null && !WeaponReloadGate.AllowsInteractReload(config.CanReload))
+                return;
             int capacity = config != null ? config.MagazineSize : 1;
             // Both terms, matching the fire path and BeginReload: ApplyShot clears IsReloading on
             // every client, so a shot resolved mid-reload leaves it false while the routine runs.
@@ -908,7 +1822,7 @@ namespace Y4NGZUpgrades.Weapons
                 ? itemProperties.toolTips.Length
                 : 3;
             if (hud != null && hud.controlTipLines != null && line < hud.controlTipLines.Length)
-                hud.ChangeControlTip(line, SafetyOn ? "Turn safety off : [Q]" : "Turn safety on : [Q]");
+                hud.ChangeControlTip(line, KeyLabels.ResolveTip(SafetyOn ? SafetyOffTip : SafetyOnTip));
 
             PublishState();
         }
@@ -918,6 +1832,10 @@ namespace Y4NGZUpgrades.Weapons
         /// its own and must never push <see cref="_nextFireTime"/>.</param>
         private void BeginReload(bool fromTrigger = false)
         {
+            // A melee swing (#675) has no reload, whichever route asked.
+            if (IsMeleeSwingWeapon)
+                return;
+
             // ReloadInFlight, not IsReloading alone: ApplyShot clears that flag on every client, so
             // on the owner it reads false while ReloadRoutine is still running. Same authority the
             // fire path uses.
@@ -927,17 +1845,31 @@ namespace Y4NGZUpgrades.Weapons
             WeaponConfig config = Config;
             if (config == null)
                 return;
+            // A weapon that cannot reload (#675, the Extinguisher): silent, ahead of the reserve
+            // read and its dry click, so nothing suggests a reload exists.
+            if (!WeaponReloadGate.AllowsBeginReload(config.CanReload))
+                return;
 
-            int space = config.MagazineSize - Magazine;
-            if (space <= 0)
+            // A dump-all weapon on a client owner waits for the server's grab-time
+            // correction (OnOwnerGrabbed). An eject before it lands, then a cancel, would leave the
+            // ejected rounds in the reserve while the correction put the server's count back into a
+            // cylinder with no reload in flight to rebase against: rounds minted. Silent, no dry
+            // click: nothing is wrong with the gun, and the wait is one round trip, capped at
+            // GrabCorrectionWaitSeconds.
+            if (config.ReloadEjectsUnspent && Time.realtimeSinceStartup < _grabCorrectionDeadline)
                 return;
 
             // Draw from the persistent per-player reserve, not the vanilla hotbar GunAmmo item.
-            int want = config.ReloadFillsMagazine ? space : 1;
+            // -1: already full, so silent. 0: nothing fillable from the reserve, so the dry click.
+            // A dump-all weapon (#680 D11) also names the loaded rounds it ejects first.
             int available = AmmoReserve.Get(config.AmmoType);
-            int drawn = Mathf.Min(want, available);
+            int drawn = RocketRules.ResolveReloadPlan(
+                config.MagazineSize, Magazine, config.ReloadFillsMagazine, config.ReloadEjectsUnspent,
+                available, out int ejected);
+            if (drawn < 0)
+                return;
 
-            if (drawn <= 0)
+            if (drawn == 0)
             {
                 PlayLocalClip(DryFireClip, 1f);
                 // Same cadence hold as the safety click, and only for the trigger: an empty reserve
@@ -952,8 +1884,6 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            int magazineAfter = Magazine + drawn;
-
             // Cancel any in-flight reload BEFORE claiming the flag, not after. StopReload clears
             // IsReloading, so ordering it second left the re-entry guard in BeginReload open for the
             // whole ReloadSeconds window. PROVEN IN GAME 2026-07-27: a second trigger inside that
@@ -967,21 +1897,43 @@ namespace Y4NGZUpgrades.Weapons
             // the previous reload's cues still playing over it.
             StopReload();
 
+            // Dump-all (#680 D11): the unspent rounds go back to the reserve before anything loads,
+            // and the cylinder is empty from here. For this owner Magazine + reserve stays equal to
+            // the total before the press at every step: the eject moves rounds one way, each commit
+            // moves one back. A cancel (StopReload: pocket, drop, despawn, round end) changes no
+            // reserve: ejected and uncommitted rounds stay in it, committed rounds stay loaded.
+            if (ejected > 0)
+            {
+                AmmoReserve.ReturnUnspent(config.AmmoType, ejected);
+                Magazine = 0;
+            }
+            int magazineAfter = Magazine + drawn;
+            bool wasEmpty = Magazine <= 0;
+
             IsReloading = true;
             _reloadCommittedRounds = 0;
+            _reloadEjectedRounds = ejected;
             // Sleight of Hand (#443): fixed for the whole reload, so a rank change mid-reload
             // cannot desync the owner's beats from the remote audio.
             _reloadDurationScale = BetterArmory.LguFirearmBridge.ResolveReloadDurationScale(
                 playerHeldBy, heldByEnemy: HeldByEnemy != null);
+            // The empty cylinder reaches the server and every peer before the start message, which
+            // follows on the same ordered channel.
+            if (ejected > 0)
+            {
+                PublishState();
+                AmmoCounterHud.RequestImmediateRefresh();
+            }
             Y4NGZWeaponNet.PublishReload(
-                NetworkObjectId, starting: true, magazineAfter: magazineAfter, _reloadDurationScale);
+                NetworkObjectId, starting: true, magazineAfter: magazineAfter, _reloadDurationScale,
+                roundsDrawn: drawn, wasEmpty: wasEmpty);
 
             _reloadRoutine = StartCoroutine(
-                ReloadRoutine(config, wasEmpty: Magazine <= 0, roundsDrawn: drawn, _reloadDurationScale));
+                ReloadRoutine(config, wasEmpty, roundsDrawn: drawn, _reloadDurationScale));
 
             Plugin.Log?.LogInfo(
                 $"[Y4NGZNative] {config.DisplayName} reload staged {drawn} {config.AmmoType} " +
-                $"(reserve currently {available}); magazine target " +
+                $"(reserve currently {available}, ejected {ejected} back to it); magazine target " +
                 $"{magazineAfter}/{config.MagazineSize}.");
         }
 
@@ -998,6 +1950,8 @@ namespace Y4NGZUpgrades.Weapons
             WeaponFirstPersonAnimation.OnWeaponReloadStarted(
                 this, playerHeldBy, wasEmpty, roundsDrawn, playbackSpeed);
             _propAnimation?.PlayReload(wasEmpty, roundsDrawn, bodySpeed);
+            _rocketReloadStartedAt = Time.time;
+            _rocketReloadSpeed = bodySpeed;
             if (config.HasStagedReload && HasStagedReloadAudio)
                 _reloadAudioRoutine = StartCoroutine(
                     PlayStagedReloadAudio(config, wasEmpty, roundsDrawn, durationScale));
@@ -1009,12 +1963,9 @@ namespace Y4NGZUpgrades.Weapons
 
             if (config.HasStagedReload)
             {
-                // Beats timed from ONE origin on ONE clock, the same scheme, clock and starting
-                // frame as PlayStagedReloadAudio (#354/#356/#473). A chain of WaitForSeconds
-                // resumes on the first frame at or after each deadline, so a commit loop built from
-                // them drifts a frame per beat away from the cue coroutine it is supposed to
-                // coincide with — and these two loops have to stay coincident, because the cue IS
-                // the announcement of the commit. See ReloadElapsed for which clock that is.
+                // Gameplay and audio use one clock and the same start frame, not chained waits.
+                // Audio-only cue offsets account for sample transients without moving commits.
+                // See ReloadElapsed for the shared clock.
                 float origin = Time.time;
                 float beat = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadStartSeconds), durationScale);
                 while (ReloadElapsed(origin, durationScale) < beat)
@@ -1022,8 +1973,8 @@ namespace Y4NGZUpgrades.Weapons
 
                 // A staged weapon with no authored empty duration keeps the per-round loop when
                 // the magazine ran dry — see WeaponConfig.HasStagedEmptyReload. Without the gate
-                // the Revolver's commonest reload (five empty chambers) would take the Kar98K's
-                // one-motion branch, land all five rounds at once, and play one chamber sound.
+                // the Revolver's commonest reload (six empty chambers) would take the Kar98K's
+                // one-motion branch, land all six rounds at once, and play one chamber sound.
                 if (wasEmpty && config.HasStagedEmptyReload)
                 {
                     beat += LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadEmptySeconds
@@ -1034,12 +1985,8 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 else
                 {
-                    // The round is committed at the HEAD of its beat, which is the instant
-                    // PlayStagedReloadAudio plays that beat's loop cue (#356). Committing at the
-                    // TAIL put every cue one whole ReloadPerRoundSeconds ahead of the round it
-                    // announced — the Heavy Shotgun's slug-in sounded 0.9 s before the shell it
-                    // described reached the tube — and made an interrupted reload drop the shell
-                    // the player had just heard load.
+                    // Commit at the HEAD of each beat, not the tail (#356). The cue schedule
+                    // independently leads this beat when a sample's transient needs travel (#680).
                     float perRound = LguFirearmMath.ScaleReloadBeat(Mathf.Max(0f, config.ReloadPerRoundSeconds), durationScale);
                     for (int i = 0; i < roundsDrawn; i++)
                     {
@@ -1082,7 +2029,9 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             IsReloading = false;
+            _rocketReloadStartedAt = -1f;
             _reloadRoutine = null;
+            _reloadEjectedRounds = 0;
             SetBodyBool("ReloadShotgun", value: false);
             // Only the vanilla fallback brackets a reload with two clips. An authored take is the
             // whole sequence, so a finish clip on top of it would double the last beat.
@@ -1092,8 +2041,10 @@ namespace Y4NGZUpgrades.Weapons
             _propAnimation?.PlayRest();
             RestoreReloadPlaybackSpeed();
 
+            // roundsDrawn and wasEmpty describe a start; a finish names neither.
             Y4NGZWeaponNet.PublishReload(
-                NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale);
+                NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale,
+                roundsDrawn: 0, wasEmpty: false);
             _reloadDurationScale = 1f;
             PublishState();
             AmmoCounterHud.RequestImmediateRefresh();
@@ -1105,6 +2056,8 @@ namespace Y4NGZUpgrades.Weapons
                 return 0;
 
             int count = Mathf.Min(requested, Mathf.Max(0, config.MagazineSize - Magazine));
+            // A weapon that cannot reload (#675) commits nothing, whoever asked.
+            count = WeaponReloadGate.CommitCount(config.CanReload, count);
             if (count <= 0)
                 return 0;
 
@@ -1127,6 +2080,10 @@ namespace Y4NGZUpgrades.Weapons
         private void StopReload()
         {
             _reloadCommitsDone = false;
+            // Nothing to undo for a dump-all reload (#680 D11): its ejected and uncommitted rounds
+            // are already in the reserve and its committed rounds stay loaded. Only the tracking
+            // ends here.
+            _reloadEjectedRounds = 0;
             bool cancelledRoutine = _reloadRoutine != null;
             if (cancelledRoutine)
             {
@@ -1157,18 +2114,32 @@ namespace Y4NGZUpgrades.Weapons
             if (wasReloading && IsOwner)
             {
                 Y4NGZWeaponNet.PublishReload(
-                    NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale);
+                    NetworkObjectId, starting: false, magazineAfter: Magazine, _reloadDurationScale,
+                    roundsDrawn: 0, wasEmpty: false);
                 PublishState();
                 AmmoCounterHud.RequestImmediateRefresh();
             }
 
             _reloadDurationScale = 1f;
+            _rocketReloadStartedAt = -1f;
         }
 
-        internal void OnRemoteReload(bool starting, int magazineAfter, float durationScale)
+        /// <summary>A relayed reload start or finish from the owner. <paramref name="roundsDrawn"/>
+        /// and <paramref name="wasEmpty"/> (v3, #680 D11) describe a start only: the rounds the
+        /// owner's reload draws (0 when the sender did not name it), and whether its magazine was
+        /// empty when the reload started, which a dump-all reload always is, having emptied it
+        /// first.</summary>
+        internal void OnRemoteReload(
+            bool starting, int magazineAfter, float durationScale, int roundsDrawn, bool wasEmpty)
         {
             if (IsOwner)
                 return; // the owner drives its own reload
+            // A melee swing (#675) has no reload; a reload message naming one is stale or forged.
+            if (IsMeleeSwingWeapon)
+                return;
+            // An extinguisher (#675) has no reload either.
+            if (IsExtinguisherWeapon)
+                return;
 
             IsReloading = starting;
 
@@ -1186,12 +2157,19 @@ namespace Y4NGZUpgrades.Weapons
 
             if (starting)
             {
-                // Magazine still carries the pre-reload count here, so the same empty/tac choice the
-                // owner made reproduces on this client without putting it on the wire.
+                // The owner names the draw and the empty/tac choice (v3, #680 D11): this client's
+                // own Magazine can be stale (a late joiner, a missed State), and a dump-all reload
+                // empties a cylinder this client may still show as partly loaded. A start that names
+                // no draw (0) is not one this build sends, but it must still present at least one
+                // insert, so it falls back to the v2 derivation from the local count.
                 SetBodyBool("ReloadShotgun", value: true);
                 WeaponConfig config = Config;
-                int roundsDrawn = Mathf.Max(1, magazineAfter - Magazine);
-                bool wasEmpty = Magazine <= 0;
+                if (roundsDrawn <= 0)
+                    roundsDrawn = Mathf.Max(1, magazineAfter - Magazine);
+                // A dump-all start leaves the cylinder empty until the commits refill it. The
+                // owner's State already carries the 0; this covers a client that missed it.
+                if (wasEmpty && config != null && config.ReloadEjectsUnspent)
+                    Magazine = 0;
                 // The owner's Sleight of Hand scale (#443), so this client's cues and animation
                 // end when the owner's reload does.
                 _reloadDurationScale = durationScale;
@@ -1199,6 +2177,8 @@ namespace Y4NGZUpgrades.Weapons
                 float bodySpeed = WeaponThirdPersonAnimation.OnNativeReloadStarted(
                     this, playerHeldBy, wasEmpty, roundsDrawn, playbackSpeed);
                 _propAnimation?.PlayReload(wasEmpty, roundsDrawn, bodySpeed);
+                _rocketReloadStartedAt = Time.time;
+                _rocketReloadSpeed = bodySpeed;
                 if (config != null && config.HasStagedReload && HasStagedReloadAudio)
                     _reloadAudioRoutine = StartCoroutine(
                         PlayStagedReloadAudio(config, wasEmpty, roundsDrawn, durationScale));
@@ -1210,7 +2190,11 @@ namespace Y4NGZUpgrades.Weapons
             }
             else
             {
-                Magazine = magazineAfter;
+                // A weapon that cannot reload (#675) takes the claim only as a decrease.
+                WeaponConfig replayConfig = Config;
+                Magazine = replayConfig != null
+                    ? WeaponReloadGate.AcceptIncomingMagazine(replayConfig.CanReload, Magazine, magazineAfter)
+                    : magazineAfter;
                 SetBodyBool("ReloadShotgun", value: false);
 
                 // An owner-side interrupt arrives here as a finish, and the stop above kills a cue
@@ -1230,6 +2214,7 @@ namespace Y4NGZUpgrades.Weapons
                 _propAnimation?.PlayRest();
                 RestoreReloadPlaybackSpeed();
                 _reloadDurationScale = 1f;
+                _rocketReloadStartedAt = -1f;
             }
         }
 
@@ -1347,6 +2332,25 @@ namespace Y4NGZUpgrades.Weapons
                 PublishState(authoritative: true);
         }
 
+        /// <summary>
+        /// Called on the grabbing client from <c>WeaponPatches.GrabItemOnClient_Postfix</c>
+        /// (#680 D11 N1). Vanilla runs <c>GrabItemOnClient</c> on the new owner for a pickup only
+        /// (<c>PlayerControllerB.GrabObject</c>, once the server validated the grab), never for a
+        /// hotbar switch, and the server's correction follows one round trip later: GrabServerRpc,
+        /// GrabClientRpc, then <c>GrabItem_Postfix</c> on the server. A dump-all weapon holds its
+        /// reload until then (see <see cref="BeginReload"/>). The host owns the server's count
+        /// already and never waits.
+        /// </summary>
+        internal void OnOwnerGrabbed()
+        {
+            if (!IsOwner || IsServer)
+                return;
+            WeaponConfig config = Config;
+            if (config == null || !config.ReloadEjectsUnspent)
+                return;
+            _grabCorrectionDeadline = Time.realtimeSinceStartup + GrabCorrectionWaitSeconds;
+        }
+
         internal void OnRemoteState(int magazine, bool safetyOn, bool reloading, bool authoritative)
         {
             // The owner is the authority on its own weapon — except for the server's grab-time
@@ -1354,19 +2358,32 @@ namespace Y4NGZUpgrades.Weapons
             if (IsOwner && !authoritative)
                 return;
 
+            // The grab-time correction has landed, so a held dump-all reload may go (#680 D11 N1).
+            if (authoritative)
+                _grabCorrectionDeadline = 0f;
+
             // A correction that lands while the owner's own reload is committing rounds (#475 M13)
             // is rebased, not taken as-is: the server's count predates this reload (the owner's
             // grab reached it before any reload message), so the rounds this reload has already
             // drawn from the reserve go on top of it. Taking it raw erased those rounds; skipping it
             // let the stale pre-grab count this correction exists to replace win again. The later
-            // commits still add on top and stay capped by the free space.
+            // commits still add on top and stay capped by the free space. A dump-all reload
+            // (#680 D11) has already handed the corrected rounds to the reserve, so it rebases the
+            // other way; see RebaseDumpReload.
             if (IsOwner && ReloadInFlight)
             {
                 WeaponConfig config = Config;
-                int rebased = magazine + _reloadCommittedRounds;
-                Magazine = config != null
-                    ? Mathf.Clamp(rebased, 0, Mathf.Max(0, config.MagazineSize))
-                    : Mathf.Max(0, rebased);
+                if (config != null && config.ReloadEjectsUnspent)
+                {
+                    RebaseDumpReload(config, magazine);
+                }
+                else
+                {
+                    int rebased = magazine + _reloadCommittedRounds;
+                    Magazine = config != null
+                        ? Mathf.Clamp(rebased, 0, Mathf.Max(0, config.MagazineSize))
+                        : Mathf.Max(0, rebased);
+                }
             }
             else
             {
@@ -1378,10 +2395,61 @@ namespace Y4NGZUpgrades.Weapons
             // Never strand the owner's reload flag on from a correction: the coroutine that would
             // clear it belongs to whoever held the weapon before this grab.
             if (!IsOwner || !authoritative)
+            {
                 IsReloading = reloading;
+                if (!reloading)
+                    _rocketReloadStartedAt = -1f;
+            }
 
             if (authoritative)
                 AmmoCounterHud.RequestImmediateRefresh();
+        }
+
+        /// <summary>
+        /// The #475 M13 rebase for a dump-all reload (#680 D11). The correction still predates the
+        /// reload: the server builds it in <c>WeaponPatches.GrabItem_Postfix</c> when this owner's
+        /// grab reaches it, ahead of every State and reload message this owner sends once it owns
+        /// the weapon, so <paramref name="preReloadMagazine"/> is the cylinder as it was BEFORE the
+        /// eject. On a dump those rounds are no longer in the cylinder; the eject handed them to the
+        /// reserve. So:
+        /// <list type="bullet">
+        /// <item>the magazine is exactly the rounds this reload has committed. The correction is
+        /// never added on top: that would count the ejected rounds twice, once in the reserve and
+        /// once in the cylinder;</item>
+        /// <item>the reserve is corrected by (correction - ejected). Positive: rounds the server says
+        /// were loaded that this owner's stale count never ejected, banked now so they are not lost.
+        /// Negative: rounds a stale count ejected that were never loaded, taken back from the
+        /// reserve and, once draws have already moved them into the cylinder, from the magazine;</item>
+        /// <item>the correction becomes the ejected count, so a repeat of it changes nothing.</item>
+        /// </list>
+        /// </summary>
+        private void RebaseDumpReload(WeaponConfig config, int preReloadMagazine)
+        {
+            int size = Mathf.Max(0, config.MagazineSize);
+            int corrected = Mathf.Clamp(preReloadMagazine, 0, size);
+            int loaded = _reloadCommittedRounds;
+            int delta = corrected - _reloadEjectedRounds;
+            if (delta > 0)
+            {
+                AmmoReserve.ReturnUnspent(config.AmmoType, delta);
+            }
+            else if (delta < 0)
+            {
+                int excess = -delta;
+                int fromReserve = Mathf.Min(excess, AmmoReserve.Get(config.AmmoType));
+                if (fromReserve > 0 && AmmoReserve.TryConsume(config.AmmoType, fromReserve))
+                    excess -= fromReserve;
+                loaded = Mathf.Max(0, loaded - excess);
+            }
+
+            bool lowered = loaded < _reloadCommittedRounds;
+            _reloadEjectedRounds = corrected;
+            _reloadCommittedRounds = Mathf.Min(loaded, size);
+            Magazine = _reloadCommittedRounds;
+            // Only a stale over-count taken back out of the cylinder moves the magazine off the
+            // count this owner already published; say so now rather than at the finish.
+            if (lowered)
+                PublishState();
         }
 
         // -----------------------------------------------------------------------------------------
@@ -1414,22 +2482,139 @@ namespace Y4NGZUpgrades.Weapons
         // Helpers
         // -----------------------------------------------------------------------------------------
 
+        /// <summary>The dry-fire click a safety-on or empty trigger plays, on this machine only:
+        /// the answer to a left click a full reserve swallowed over an ammo box on the ground
+        /// (<see cref="Patches.AmmoPickupPatches"/>). Silent when no clip is set.</summary>
+        internal void PlayDryFireClick() => PlayLocalClip(DryFireClip, 1f);
+
         private void PlayLocalClip(AudioClip clip, float volume)
         {
             if (clip == null)
                 return;
+
+            if (isHeld && !isPocketed && playerHeldBy != null)
+            {
+                EnsureHeldFoley().Play(clip, volume);
+                return;
+            }
+
             if (_audio == null)
                 _audio = GetComponent<AudioSource>();
             _audio?.PlayOneShot(clip, volume);
         }
 
+        /// <summary>The item's one held Foley emitter, created on first use.</summary>
+        private HeldFoleyEmitter EnsureHeldFoley()
+        {
+            if (_heldFoley == null)
+            {
+                var emitter = new GameObject("Y4NGZ_HeldFoley");
+                emitter.transform.SetParent(transform, worldPositionStays: false);
+                _heldFoley = emitter.AddComponent<HeldFoleyEmitter>();
+                _heldFoley.Bind(this);
+            }
+            return _heldFoley;
+        }
+
+        /// <summary>One reusable emitter per item, kept under its physical root so FP session
+        /// teardown cannot destroy it. Only its position follows the presented prop; neither the
+        /// item root/colliders nor vanilla's first AudioSource move. Run after the TP carrier.</summary>
+        [DefaultExecutionOrder(10001)]
+        private sealed class HeldFoleyEmitter : MonoBehaviour
+        {
+            private Y4NGZWeaponBase _weapon;
+            private WeaponLandmarks _landmarks;
+            private Transform _worldHost;
+            private Transform _emitter;
+            private AudioSource _source;
+            /// <summary>Until when LateUpdate keeps following the prop for a fire-cue voice parented
+            /// here (#680 D15), whose playing this emitter's own source cannot see.</summary>
+            private float _followUntil;
+
+            internal void Bind(Y4NGZWeaponBase weapon)
+            {
+                _weapon = weapon;
+                _landmarks = weapon.Landmarks;
+                _worldHost = WeaponLandmarkResolver.HostFor(weapon.gameObject, _landmarks);
+                _emitter = transform;
+                _source = gameObject.AddComponent<AudioSource>();
+                _source.playOnAwake = false;
+                _source.dopplerLevel = 0f;
+                _source.spatialBlend = 1f;
+                _source.rolloffMode = AudioRolloffMode.Linear;
+                _source.minDistance = 5.9f;
+                _source.maxDistance = 20.52f;
+                WeaponSoundRegistry.ApplyFoleyBus(_source);
+            }
+
+            internal void Play(AudioClip clip, float volume)
+            {
+                // Also covers a source created before vanilla's mixer bus was captured.
+                WeaponSoundRegistry.ApplyFoleyBus(_source);
+                FollowHost();
+                _source.PlayOneShot(clip, volume);
+            }
+
+            /// <summary>Readies this emitter to host a fire-cue voice for
+            /// <paramref name="seconds"/>: the same bus refresh and host follow as <see cref="Play"/>,
+            /// and LateUpdate keeps following until then. Returns the source whose routing and
+            /// attenuation the voice copies.</summary>
+            internal AudioSource PrepareVoiceHost(float seconds)
+            {
+                WeaponSoundRegistry.ApplyFoleyBus(_source);
+                FollowHost();
+                _followUntil = Mathf.Max(_followUntil, Time.time + seconds);
+                return _source;
+            }
+
+            private void LateUpdate()
+            {
+                if ((_source != null && _source.isPlaying) || Time.time < _followUntil)
+                    FollowHost();
+            }
+
+            private void FollowHost()
+            {
+                if (_weapon == null)
+                    return;
+
+                Transform host = _weapon.transform;
+                if (_weapon.isHeld && !_weapon.isPocketed && _weapon.playerHeldBy != null)
+                {
+                    // The verified FP session owns the local prop. Remote/no-FP presentation
+                    // uses the cached moving TP visual; missing/destroyed visuals use the root.
+                    if (WeaponFirstPersonAnimation.TryGetFirstPersonBore(
+                            _weapon, _weapon.playerHeldBy, _landmarks, out _, out _, out Transform fpHost))
+                        host = fpHost;
+                    else if (_worldHost != null)
+                        host = _worldHost;
+                }
+                _emitter.position = host.position;
+            }
+        }
+
         /// <summary>Next authored fire variation, or the single fallback clip when this weapon has
-        /// no authored set. Null entries are skipped so a partly-resolved set still cycles.</summary>
+        /// no authored set. Null entries are skipped so a partly-resolved set still cycles. A weapon
+        /// with <see cref="WeaponConfig.RandomizeFireClips"/> starts each pick at a random index
+        /// instead of the cursor (#531). External weapons can supply their own picker (#543).</summary>
         private AudioClip PickFireClip(out bool authored)
         {
             authored = false;
+            // External weapons (#543) choose the variation this peer predicts for the shot, at an
+            // authored clip's volume. Never FireClip: a missing clip is silent.
+            ExternalWeapon external = External;
+            if (external?.PickShotClip != null)
+            {
+                authored = ApplyAuthoredGainToFireClips;
+                return external.PickShotClip(this);
+            }
+
             if (FireClips == null || FireClips.Length == 0)
                 return FireClip;
+
+            WeaponConfig config = Config;
+            if (config != null && config.RandomizeFireClips)
+                _fireClipCursor = Random.Range(0, FireClips.Length);
 
             for (int i = 0; i < FireClips.Length; i++)
             {
@@ -1446,17 +2631,17 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
+        /// Volume multiplier on AUTHORED clips only: the pack's samples sit quieter than Lethal
+        /// Company's. Above about 2 the louder transients start to clip.
+        /// </summary>
+        private const float AuthoredClipGain = 1.6f;
+
+        /// <summary>
         /// Playback volume for a clip. Only authored clips are lifted: the vanilla shotgun samples
         /// still filling the unauthored slots are already mixed against the game, so applying the
         /// same gain to them would push them out of balance instead of correcting anything.
         /// </summary>
-        private static float ClipVolume(bool authored)
-        {
-            if (!authored)
-                return 1f;
-            BepInEx.Configuration.ConfigEntry<float> gain = Plugin.WeaponsAuthoredAudioGain;
-            return gain != null ? Mathf.Max(0f, gain.Value) : 1f;
-        }
+        private static float ClipVolume(bool authored) => authored ? AuthoredClipGain : 1f;
 
         /// <summary>Playback volume for one staged-reload cue. A null slot still returns a volume
         /// because <see cref="PlayLocalClip"/> is the thing that drops it; only a resolved clip that
@@ -1467,7 +2652,8 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>True once this weapon has any authored reload take, which changes a reload from a
         /// start/finish bracket into one continuous sequence.</summary>
         private bool HasStagedReloadAudio =>
-            ReloadStageStartClip != null || ReloadStageLoopClip != null || ReloadStageEndClip != null;
+            ReloadStageStartClip != null || ReloadStageLoopClip != null || ReloadStageEndClip != null
+            || ReloadSpinClip != null || ReloadEjectClip != null;
 
         private bool HasAuthoredReloadAudio =>
             ReloadTacClip != null || ReloadEmptyClip != null || HasStagedReloadAudio;
@@ -1496,6 +2682,22 @@ namespace Y4NGZUpgrades.Weapons
                 yield return null;
             PlayLocalClip(ReloadStageStartClip, StageClipVolume(ReloadStageStartClip));
 
+            // The Revolver's ejector rod: pushed once the crane is open, before the first
+            // round. Only when the cylinder was empty at the start, which every dump-all reload is,
+            // and only while it still precedes the first round's cue, so it never sounds over the
+            // loading. Same clock and cancellation as every other cue here.
+            if (config.ReloadEjectCueSeconds > 0f)
+            {
+                float ejectCue = LguFirearmMath.ScaleReloadBeat(config.ReloadEjectCueSeconds, durationScale);
+                float firstRoundCue = Mathf.Max(0f, beat + config.ReloadLoopCueOffsetSeconds * durationScale);
+                if (wasEmpty && ReloadEjectClip != null && ejectCue < firstRoundCue)
+                {
+                    while (ReloadElapsed(origin, durationScale) < ejectCue)
+                        yield return null;
+                    PlayLocalClip(ReloadEjectClip, StageClipVolume(ReloadEjectClip));
+                }
+            }
+
             // Gated on the same HasStagedEmptyReload as ReloadRoutine's commit loop, or the sound
             // and the rounds would disagree about how many beats the reload has.
             bool singleMotionEmpty = wasEmpty && config.HasStagedEmptyReload;
@@ -1506,7 +2708,8 @@ namespace Y4NGZUpgrades.Weapons
                 : Mathf.Max(0f, config.ReloadPerRoundSeconds), durationScale);
             for (int i = 0; i < inserts; i++)
             {
-                while (ReloadElapsed(origin, durationScale) < beat)
+                float cueBeat = Mathf.Max(0f, beat + config.ReloadLoopCueOffsetSeconds * durationScale);
+                while (ReloadElapsed(origin, durationScale) < cueBeat)
                     yield return null;
                 PlayLocalClip(ReloadStageLoopClip, StageClipVolume(ReloadStageLoopClip));
                 beat += middleDuration;
@@ -1525,6 +2728,22 @@ namespace Y4NGZUpgrades.Weapons
             _reloadCueRackPlayed = true;
 
             beat += endPhase;
+            // The authored spin exists only in the full six-round take, never a reload of fewer
+            // rounds or an enlarged configured cylinder. Every Revolver reload starts empty on the
+            // owner (BeginReload zeroes the cylinder first) and on observers (the v3 flag), so it
+            // spins whenever six rounds are available.
+            // StopReload/OnRemoteReload cancel this same schedule.
+            if (ConfigId == WeaponCatalog.RevolverId)
+            {
+                float spinCue = LguFirearmMath.ScaleReloadBeat(config.ReloadSpinCueSeconds, durationScale);
+                if (wasEmpty && roundsDrawn == 6 && config.MagazineSize == 6 && ReloadSpinClip != null
+                    && config.ReloadSpinCueSeconds > 0f && spinCue < beat)
+                {
+                    while (ReloadElapsed(origin, durationScale) < spinCue)
+                        yield return null;
+                    PlayLocalClip(ReloadSpinClip, StageClipVolume(ReloadSpinClip));
+                }
+            }
             while (ReloadElapsed(origin, durationScale) < beat)
                 yield return null;
             _reloadAudioRoutine = null;

@@ -1,17 +1,17 @@
 using System;
-using System.Collections.Generic;
 using System.Reflection;
 using BepInEx.Configuration;
 using GameNetcodeStuff;
 using HarmonyLib;
+using Y4NGZUpgrades;
 using Y4NGZUpgrades.Weapons;
 
 namespace BetterArmory
 {
     /// <summary>
-    /// Reflection-only seam onto Late Game Upgrades' four firearm upgrades (#443): Hollow Point,
-    /// Long Barrel, Sleight of Hand and Silver Bullets, plus Bullet Resistance on the receiving end
-    /// (#435). Better Armory never references MoreShipUpgrades at compile time.
+    /// Reflection-only seam onto Late Game Upgrades' four firearm upgrades: Hollow Point,
+    /// Long Barrel, Sleight of Hand and Silver Bullets, plus Bullet Resistance on the receiving end.
+    /// Better Armory never references MoreShipUpgrades at compile time.
     ///
     /// <b>What LGU does and does not reach.</b> LGU applies offensive upgrades by patching
     /// <c>ShotgunItem</c> and resistance through its shotgun/turret hit paths. Every Better
@@ -71,8 +71,6 @@ namespace BetterArmory
         private static Func<string, bool> _activeUpgrade;
         private static PropertyInfo _pluginConfiguration;
 
-        private static readonly HashSet<string> LoggedFailures = new HashSet<string>(StringComparer.Ordinal);
-
         /// <summary>True when Late Game Upgrades is loaded. Plugin presence, never type discovery,
         /// so a stale same-named type in another assembly cannot switch anything on.</summary>
         internal static bool Present
@@ -81,16 +79,9 @@ namespace BetterArmory
             {
                 if (!_present.HasValue)
                 {
-                    try
-                    {
-                        _present = BepInEx.Bootstrap.Chainloader.PluginInfos != null
-                            && BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(LguGuid, out var info)
-                            && info.Instance != null;
-                    }
-                    catch
-                    {
-                        _present = false;
-                    }
+                    _present = BepInEx.Bootstrap.Chainloader.PluginInfos != null
+                        && BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(LguGuid, out var info)
+                        && info.Instance != null;
                 }
 
                 return _present.Value;
@@ -201,7 +192,15 @@ namespace BetterArmory
         /// </summary>
         internal static void InstallTerminalTextPatches(Harmony harmony)
         {
-            if (harmony == null || !Present || !ResolveAssembly())
+            if (harmony == null)
+                return;
+            if (!Present)
+            {
+                if (LogGate.Once("BetterArmory.Lgu.absent", LogScope.Session))
+                    Plugin.Log?.LogInfo("[BetterArmory.Lgu] Late Game Upgrades is not installed; the firearm upgrade bridge is off.");
+                return;
+            }
+            if (!ResolveAssembly())
                 return;
 
             Type[] tierSignature = { typeof(int), typeof(int), typeof(int[]) };
@@ -218,7 +217,8 @@ namespace BetterArmory
         }
 
         private static bool RenameTerminalText =>
-            Switch(Plugin.LguApplyFirearmUpgrades) && Switch(Plugin.LguRenameTerminalText);
+            Switch(Plugin.LguApplyFirearmUpgrades)
+            && (Plugin.LguRenameTerminalText == null || Plugin.LguRenameTerminalText.Value);
 
         private static void HollowPointDisplayInfo_Postfix(ref string __result)
         {
@@ -287,8 +287,11 @@ namespace BetterArmory
             {
                 return _upgradeBusInstance() != null;
             }
-            catch
+            catch (Exception e)
             {
+                LogOnce("call:" + UpgradeBusInstanceProperty,
+                    "[BetterArmory.Lgu] LGU " + UpgradeBusTypeName + "." + UpgradeBusInstanceProperty +
+                    " threw; firearm upgrades read as neutral: " + e.Message + "; check the Late Game Upgrades version.");
                 return false;
             }
         }
@@ -298,16 +301,10 @@ namespace BetterArmory
             if (_lguAssembly != null)
                 return true;
 
-            try
-            {
-                if (BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(LguGuid, out var info)
-                    && info.Instance != null)
-                    _lguAssembly = info.Instance.GetType().Assembly;
-            }
-            catch
-            {
-                _lguAssembly = null;
-            }
+            if (BepInEx.Bootstrap.Chainloader.PluginInfos != null
+                && BepInEx.Bootstrap.Chainloader.PluginInfos.TryGetValue(LguGuid, out var info)
+                && info.Instance != null)
+                _lguAssembly = info.Instance.GetType().Assembly;
 
             return _lguAssembly != null;
         }
@@ -338,6 +335,12 @@ namespace BetterArmory
             _pluginConfiguration = upgradeBus == null
                 ? null
                 : AccessTools.DeclaredProperty(upgradeBus, PluginConfigurationProperty);
+            if (upgradeBus != null && _pluginConfiguration == null)
+            {
+                LogOnce("bind:" + PluginConfigurationProperty,
+                    "[BetterArmory.Lgu] LGU " + UpgradeBusTypeName + "." + PluginConfigurationProperty +
+                    " is missing. Silver Bullets reads as off for this session; check the Late Game Upgrades version.");
+            }
 
             _hollowPointBoost = Bind<Func<int, int>>(HollowPointTypeName, HollowPointMethod, typeof(int));
             _longBarrelBoost = Bind<Func<float, float>>(LongBarrelTypeName, LongBarrelMethod, typeof(float));
@@ -427,17 +430,25 @@ namespace BetterArmory
             if (owner == null)
                 return null;
             PropertyInfo property = AccessTools.Property(owner.GetType(), name);
-            return property?.GetValue(owner);
+            if (property == null)
+            {
+                LogOnce("bind:property:" + owner.GetType().FullName + "." + name,
+                    "[BetterArmory.Lgu] LGU " + owner.GetType().FullName + "." + name +
+                    " is missing. Silver Bullets reads as off for this session; check the Late Game Upgrades version.");
+                return null;
+            }
+
+            return property.GetValue(owner);
         }
 
         private static bool IsLocalPlayer(PlayerControllerB holder) =>
             holder != null && holder == GameNetworkManager.Instance?.localPlayerController;
 
-        private static bool Switch(ConfigEntry<bool> entry) => entry == null || entry.Value;
+        private static bool Switch(HostSetting<bool> setting) => setting == null || setting.Value;
 
         private static void LogOnce(string key, string message)
         {
-            if (LoggedFailures.Add(key))
+            if (LogGate.Once("BetterArmory.Lgu." + key, LogScope.Session))
                 Plugin.Log?.LogWarning(message);
         }
     }

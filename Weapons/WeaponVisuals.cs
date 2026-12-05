@@ -18,7 +18,6 @@ namespace Y4NGZUpgrades.Weapons
         internal const string VisualChildName = "Y4NGZ_HeavyShotgunVisual";
         internal const string RevolverVisualChildName = "Y4NGZ_RevolverVisual";
         internal const string FlamethrowerVisualChildName = "Y4NGZ_FlamethrowerVisual";
-        internal const string GrenadeLauncherVisualChildName = "Y4NGZ_GrenadeLauncherVisual";
 
         // Config-driven held alignment (set from Plugin; see WeaponsHsVisual* / WeaponsRevolverVisual* config).
         internal static Vector3 HeavyShotgunPos = Vector3.zero;
@@ -133,8 +132,6 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (configId == WeaponCatalog.FlameThrowerId)
                 return ApplyFlamethrower(root, shotgun);
-            if (configId == WeaponCatalog.GrenadeLauncherId)
-                return ApplyGrenadeLauncher(root, shotgun);
 
             VisualSpec spec = SpecFor(configId);
             EnsureLoaded(spec);
@@ -216,21 +213,6 @@ namespace Y4NGZUpgrades.Weapons
             return renderer;
         }
 
-        /// <summary>Re-apply the current config alignment to an already-built visual (fast in-game tuning:
-        /// edit config → dev-spawn → see the new offsets without a rebuild).</summary>
-        internal static void RetuneInstance(GameObject instance)
-        {
-            if (instance == null)
-                return;
-
-            foreach (VisualSpec spec in Specs)
-            {
-                Transform visual = instance.transform.Find(spec.ChildName);
-                if (visual != null)
-                    ApplyTransform(spec, visual);
-            }
-        }
-
         /// <summary>Renderers of the weapon's own visible model, so a first-person prop can stand in
         /// for it without both being on screen.
         ///
@@ -257,10 +239,6 @@ namespace Y4NGZUpgrades.Weapons
             Transform flamethrower = instance.transform.Find(FlamethrowerVisualChildName);
             if (flamethrower != null)
                 return flamethrower.GetComponentsInChildren<Renderer>(true);
-
-            Transform grenadeLauncher = instance.transform.Find(GrenadeLauncherVisualChildName);
-            if (grenadeLauncher != null)
-                return grenadeLauncher.GetComponentsInChildren<Renderer>(true);
 
             foreach (VisualSpec spec in Specs)
             {
@@ -417,66 +395,6 @@ namespace Y4NGZUpgrades.Weapons
 
         // ApplyCrossbow removed with the weapon on 2026-08-04 (#150).
 
-        private static bool ApplyGrenadeLauncher(GameObject root, ShotgunItem shotgun)
-        {
-            GameObject prefab = GrenadeLauncherContentAssets.LoadPropPrefab();
-            if (prefab == null || root == null)
-                return false;
-
-            Renderer vanillaRenderer = shotgun != null ? shotgun.mainObjectRenderer : null;
-            if (vanillaRenderer == null)
-                vanillaRenderer = FindLargestWorldRenderer(root, shotgun);
-            bool hadVanillaRenderer = vanillaRenderer != null;
-            Bounds vanillaBounds = hadVanillaRenderer
-                ? vanillaRenderer.bounds
-                : new Bounds(root.transform.position, Vector3.one);
-            Vector3 vanillaLocalPosition = hadVanillaRenderer
-                ? root.transform.InverseTransformPoint(vanillaRenderer.transform.position)
-                : Vector3.zero;
-            Quaternion vanillaLocalRotation = hadVanillaRenderer
-                ? Quaternion.Inverse(root.transform.rotation) * vanillaRenderer.transform.rotation
-                : Quaternion.identity;
-
-            RemoveVanillaRenderComponents(root, shotgun);
-
-            GameObject visual = UnityEngine.Object.Instantiate(prefab, root.transform, false);
-            visual.name = GrenadeLauncherVisualChildName;
-            GrenadeLauncherContentAssets.ApplyRuntimeWeaponMaterial(visual);
-            int worldVisualLayer = hadVanillaRenderer ? vanillaRenderer.gameObject.layer : root.layer;
-            SetLayerRecursive(visual.transform, worldVisualLayer);
-
-            if (hadVanillaRenderer)
-            {
-                visual.transform.localPosition = vanillaLocalPosition;
-                visual.transform.localRotation = vanillaLocalRotation;
-            }
-
-            Bounds authoredBounds = CombinedBounds(visual);
-            float authoredLongest = LongestAxis(authoredBounds.size);
-            float vanillaLongest = LongestAxis(vanillaBounds.size);
-            float scale = authoredLongest > 0.0001f && vanillaLongest > 0.0001f
-                ? vanillaLongest / authoredLongest
-                : 1f;
-            visual.transform.localScale = Vector3.one * scale;
-
-            Bounds scaledBounds = CombinedBounds(visual);
-            visual.transform.position += vanillaBounds.center - scaledBounds.center;
-
-            if (shotgun != null)
-            {
-                DeactivateRenderer(shotgun.shotgunShellLeft);
-                DeactivateRenderer(shotgun.shotgunShellRight);
-                DeactivateRenderer(shotgun.shotgunShellInHand);
-                shotgun.mainObjectRenderer = visual.GetComponentInChildren<MeshRenderer>(true);
-            }
-
-            Plugin.Log?.LogInfo(
-                $"[GrenadeLauncher] world prop mounted (autoScale={scale:0.###}, authoredLongest={authoredLongest:0.###}, " +
-                $"vanillaLongest={vanillaLongest:0.###}, rootLayer={root.layer}, visualLayer={worldVisualLayer}, " +
-                $"localPosition={FormatVector(visual.transform.localPosition)}).");
-            return true;
-        }
-
         private static Renderer FindLargestWorldRenderer(GameObject root, ShotgunItem shotgun)
         {
             Renderer best = null;
@@ -536,14 +454,8 @@ namespace Y4NGZUpgrades.Weapons
             return GetMaterial(WeaponCatalog.HeavyShotgunId);
         }
 
-        /// <summary>Seat the world model so its authored grip lands on the item root.
-        ///
-        /// Before 2026-07-24 this wrote the config Pos/Euler straight onto the transform, and both
-        /// defaulted to zero — so the model sat at the root's identity frame. The FBXs author their
-        /// guns roughly 180 deg yawed and 300 deg rolled away from that, with the grip ~9 cm behind
-        /// the weapon origin, which is exactly the "rolled sideways and floating forward of the
-        /// hands" seen in the 2026-07-24 multiplayer recordings. The grip frame now supplies the
-        /// mount and the config values are a nudge on top, so live retuning still works.</summary>
+        /// <summary>Seat the world model so its authored grip lands on the item root: the inverse of
+        /// the grip frame supplies the mount and the config Pos/Euler values nudge on top of it.</summary>
         private static void ApplyTransform(VisualSpec spec, Transform t)
         {
             float scale = spec.Scale != null ? spec.Scale() : 1f;

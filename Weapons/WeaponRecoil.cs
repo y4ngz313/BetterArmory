@@ -1,3 +1,4 @@
+using System.Collections.Generic;
 using GameNetcodeStuff;
 using HarmonyLib;
 using UnityEngine;
@@ -27,6 +28,25 @@ namespace Y4NGZUpgrades.Weapons
         private static WeaponRecoilDriver _driver;
 
         /// <summary>
+        /// One bit per kick-receipt outcome. The first of each, per weapon id per session, reaches
+        /// the disk log at Message level; repeats log nothing. An applied kick under the debug
+        /// camera has its own bit, so a first shot fired in that view cannot use up the line that
+        /// proves a plain first-person kick.
+        /// </summary>
+        [System.Flags]
+        private enum KickOutcome
+        {
+            None = 0,
+            Applied = 1 << 0,
+            AppliedUnderDebugCamera = 1 << 1,
+            NoCamera = 1 << 2,
+            CameraMismatch = 1 << 3,
+        }
+
+        private static readonly Dictionary<string, KickOutcome> KickOutcomesLogged =
+            new Dictionary<string, KickOutcome>(System.StringComparer.Ordinal);
+
+        /// <summary>
         /// The local player's live recoil driver, or null before the first one is built.
         ///
         /// Exists so <see cref="WeaponAccuracy"/> can read how unsettled the muzzle currently is
@@ -43,21 +63,94 @@ namespace Y4NGZUpgrades.Weapons
             if (player == null || config == null)
                 return;
 
-            // Only the local owner sees a first-person camera kick.
+            // Only the local owner sees a first-person camera kick. Silent on purpose, like the
+            // null check above (a null player is never the local owner): the ShootGun postfix runs
+            // on every client, so a receipt here would build a string, ask the bridge and log "not
+            // applied" for every remote shot an observer hears.
             if (player != GameNetworkManager.Instance?.localPlayerController)
                 return;
 
+            float pitch = -Mathf.Abs(config.RecoilPitchDegrees);           // up = negative pitch
+            float feel = FeelMultiplier(config);
             WeaponRecoilDriver driver = EnsureDriver(player);
             if (driver == null)
+            {
+                LogKick(config, pitch, 0f, feel, KickOutcome.NoCamera);
                 return;
+            }
 
-            float pitch = -Mathf.Abs(config.RecoilPitchDegrees);           // up = negative pitch
             float yaw = Random.Range(-1f, 1f) * config.RecoilYawDegrees;
-            driver.AddKick(
+            // The authored pitch and yaw go in unscaled with the feel multiplier beside them: the
+            // spring scales only what reaches the camera, and blooms the cone from the authored
+            // kick, so Recoil Strength never changes accuracy (#680). A multiplier of 0 still
+            // queues the kick for the same reason: the cone must still open.
+            bool applied = driver.AddKick(
                 pitch,
                 yaw,
+                config.RecoilCameraRecoverySpeed,
                 config.RecoilRecoverySpeed,
-                Mathf.Clamp01(config.RecoilPermanentClimbFraction));
+                Mathf.Clamp01(config.RecoilPermanentClimbFraction),
+                feel);
+            // The player and its camera are already resolved above, so the one way left for the
+            // driver to write nothing is that it sits on a camera that is no longer this player's.
+            LogKick(config, pitch, yaw, feel, applied ? KickOutcome.Applied : KickOutcome.CameraMismatch);
+        }
+
+        /// <summary>
+        /// The camera-feel multiplier for one shot (#680): <c>[Weapons] Recoil Strength</c>, held to
+        /// its key's 0-3 range. Every weapon kicks at its authored size under it, so
+        /// <paramref name="config"/> does not change the result. Read per shot, so the key takes
+        /// effect on the next shot.
+        /// </summary>
+        internal static float FeelMultiplier(WeaponConfig config) =>
+            Mathf.Clamp(Plugin.WeaponsRecoilStrength?.Value ?? 1f, 0f, 3f);
+
+        /// <summary>
+        /// The kick receipt: tells "I saw no recoil" apart from a kick the debug camera's own pose
+        /// overwrote. One line per shot at most, never per frame; see <see cref="KickOutcome"/> for
+        /// which shots log. <c>pitch</c> and <c>yaw</c> are the authored kick, so receipts compare
+        /// across builds; <c>mult</c> is the camera-feel multiplier and <c>ramp</c> how long the
+        /// kick takes to land.
+        ///
+        /// <b>Free on a repeat.</b> This runs on every owner shot, 12.5 times a second under full
+        /// auto, so a repeat of the plain outcome returns before the debug camera bridge call and
+        /// before any string exists. An applied kick under the debug camera still gets its own first
+        /// receipt while no plain applied receipt has been logged.
+        /// </summary>
+        private static void LogKick(WeaponConfig config, float pitch, float yaw, float feel, KickOutcome outcome)
+        {
+            if (Plugin.Log == null)
+                return;
+
+            string weaponId = config.Id ?? "unknown";
+            KickOutcomesLogged.TryGetValue(weaponId, out KickOutcome logged);
+            if ((logged & outcome) != KickOutcome.None)
+                return;
+
+            bool debugCam = BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive();
+            KickOutcome firstKey = outcome == KickOutcome.Applied && debugCam
+                ? KickOutcome.AppliedUnderDebugCamera
+                : outcome;
+            if ((logged & firstKey) != KickOutcome.None)
+                return;
+
+            KickOutcomesLogged[weaponId] = logged | firstKey;
+            bool applied = outcome == KickOutcome.Applied;
+            Plugin.Log.LogMessage(
+                $"[Y4NGZWeapons.recoil] kick weapon={weaponId} pitch={pitch:F2} yaw={yaw:F2} " +
+                $"applied={(applied ? "true" : "false")} debugCam={(debugCam ? "true" : "false")}" +
+                $" mult={feel:F2} ramp={WeaponRecoilSpring.RampSeconds * 1000f:F0}ms" +
+                (applied ? string.Empty : " reason=" + KickFailureReason(outcome)));
+        }
+
+        private static string KickFailureReason(KickOutcome outcome)
+        {
+            switch (outcome)
+            {
+                case KickOutcome.NoCamera: return "no_camera";
+                case KickOutcome.CameraMismatch: return "camera_mismatch";
+                default: return "unknown";
+            }
         }
 
         internal static WeaponRecoilDriver EnsureDriver(PlayerControllerB player)
@@ -79,14 +172,15 @@ namespace Y4NGZUpgrades.Weapons
     }
 
     /// <summary>
-    /// Ensures the residue janitor exists before the first weapon shot, so it can also clean
-    /// camera contamination inherited from an earlier session or another mod writer.
+    /// Creates the residue janitor when the local client connects, so it runs before the first
+    /// weapon shot and can also clean camera contamination inherited from an earlier session or
+    /// another mod writer. <see cref="WeaponRecoil.ApplyKick"/> re-binds it if the camera changes.
     /// </summary>
-    [HarmonyPatch(typeof(PlayerControllerB), "Update")]
+    [HarmonyPatch(typeof(PlayerControllerB), "ConnectClientToPlayerObject")]
     internal static class WeaponRecoilDriverBootstrap
     {
         [HarmonyPostfix]
-        private static void PostPlayerUpdate(PlayerControllerB __instance)
+        private static void PostConnectClientToPlayerObject(PlayerControllerB __instance)
         {
             if (__instance == null
                 || __instance != GameNetworkManager.Instance?.localPlayerController)
@@ -99,15 +193,16 @@ namespace Y4NGZUpgrades.Weapons
     }
 
     /// <summary>
-    /// Sits on the local player's gameplay camera. Kicks land on the player's authoritative look
-    /// state immediately (see <see cref="WeaponRecoil"/>); each LateUpdate then pays the spring
-    /// portion back toward the baseline as per-frame deltas on that same state. The residue
-    /// janitor below is unchanged: it heals camera local Y/Z contamination from other writers —
-    /// this driver no longer writes those axes at all.
+    /// Sits on the local player's gameplay camera. Each kick is queued on a
+    /// <see cref="WeaponRecoilSpring"/>; every LateUpdate decays its bloom, and (when the look state
+    /// can be written) steps it and writes that frame's whole
+    /// look delta (the ramp delivering the kick over <see cref="WeaponRecoilSpring.RampSeconds"/>,
+    /// plus recovery paying the spring portion back) to the player's authoritative look state in
+    /// one call (see <see cref="WeaponRecoil"/>). The residue janitor below is unchanged: it heals
+    /// camera local Y/Z contamination from other writers — this driver never writes those axes.
     /// </summary>
     internal sealed class WeaponRecoilDriver : MonoBehaviour
     {
-        private const float KickCompleteEpsilonDegrees = 0.01f;
         private const float ResidueEpsilonDegrees = 0.05f;
         // 1.0, not 0.1: sustained MX16A4 fire leaves 0.1-0.4 deg of residue after nearly every
         // burst, and at the old threshold each one wrote a "healing started/complete" pair —
@@ -129,6 +224,9 @@ namespace Y4NGZUpgrades.Weapons
         // way AFTER the climb: vanilla's final write lands a frame or two after
         // inSpecialInteractAnimation clears, so the same cooldown shape parkour uses covers it.
         private const float SpecialInteractCooldownSeconds = 0.75f;
+        // The debug camera's own cooldown, apart from parkour's, so the parkour-cooldown return
+        // never short-circuits the debug-camera gate and the hand-back always gets the full window.
+        private const float DebugCameraCooldownSeconds = 0.75f;
 
         private enum JanitorState
         {
@@ -138,6 +236,8 @@ namespace Y4NGZUpgrades.Weapons
             KickActive,
             SessionActive,
             ParkourActive,
+            DebugCameraActive,
+            DebugCameraCooldown,
             ParkourCooldown,
             SpecialInteractActive,
             SpecialInteractCooldown,
@@ -146,56 +246,73 @@ namespace Y4NGZUpgrades.Weapons
             Healing,
         }
 
-        /// <summary>Spring portion of the kick still owed back to the baseline, degrees
-        /// (x = pitch, negative = up; y = yaw). The full kick is applied to the look state the
-        /// moment it lands; this tracks how much of it recovery will pull back out.</summary>
-        private Vector2 _kick;
-        private float _recoverySpeed = 8f;
-        private bool _kickActive;
-        private float _accumulatedClimb;
+        /// <summary>The kick ramp, the spring still owed back, the bloom and the burst's climb
+        /// (#680). The driver only decides when to step or settle it and writes what it returns.</summary>
+        private readonly WeaponRecoilSpring _spring = new WeaponRecoilSpring();
         private JanitorState _janitorState;
         private bool _currentHealLogged;
         private float _parkourCooldownUntil;
+        private float _debugCameraCooldownUntil;
         private float _specialInteractCooldownUntil;
         private float _beyondSafetyCapSince;
         private bool _beyondSafetyCapLogged;
 
         /// <summary>
         /// How far the muzzle is currently off the aim the player will recover to, degrees. This is
-        /// the spring portion still owed back, so it rises with each shot and decays on the weapon's
-        /// own <see cref="WeaponConfig.RecoilRecoverySpeed"/> — which is exactly the shape
+        /// the spring's pending bloom: the authored spring kick, unscaled by Recoil Strength,
+        /// raised in full the moment a shot fires and decaying on the weapon's
+        /// own <see cref="WeaponConfig.RecoilRecoverySpeed"/> — exactly the shape
         /// <see cref="WeaponAccuracy"/> wants for its recoil bloom term, with no second decay to
-        /// keep in step.
+        /// keep in step. Not the camera's own debt (#680): the camera now lands over a ramp and
+        /// springs back at <see cref="WeaponConfig.RecoilCameraRecoverySpeed"/>, and neither the
+        /// feel multipliers nor that slower spring may move the cone.
         /// </summary>
-        internal float PendingKickDegrees => _kick.magnitude;
+        internal float PendingKickDegrees => _spring.PendingBloomDegrees;
 
         /// <summary>
         /// True muzzle climb accumulated over the current burst, degrees — the sum of the permanent
-        /// fraction of every kick since the view was last settled. Resets when the spring goes idle,
-        /// so it measures one burst rather than growing without bound for a whole session.
+        /// fraction of every kick the ramp has delivered since the view was last settled. Resets
+        /// when the camera spring settles, so it measures one burst rather than growing without
+        /// bound for a whole session.
         ///
         /// Deliberately NOT fed into cone bloom: this is climb the player pulls back out with the
         /// mouse, and a reticle that grew once per shot and never came back would be wrong the moment
         /// they did. It is the honest measure of "how much did this burst walk", for diagnostics and
         /// for whatever a future steadiness or ADS model wants to do with it.
         /// </summary>
-        internal float AccumulatedClimbDegrees => _accumulatedClimb;
+        internal float AccumulatedClimbDegrees => _spring.AccumulatedClimbDegrees;
 
-        internal void AddKick(
-            float pitchDegrees, float yawDegrees, float recoverySpeed, float permanentFraction)
+        /// <summary>
+        /// Queues one kick (see <see cref="WeaponRecoilSpring.Kick"/>). Returns false, and the spring
+        /// records nothing, when this driver could not write the look state (no local player, no
+        /// camera, or this driver sits on a camera that is not theirs) — the same three conditions
+        /// <see cref="ApplyLookDelta"/> needs, checked here without writing.
+        /// </summary>
+        internal bool AddKick(
+            float pitchDegrees,
+            float yawDegrees,
+            float cameraRecoverySpeed,
+            float bloomRecoverySpeed,
+            float permanentFraction,
+            float feelMultiplier)
         {
-            // The whole kick lands on the look state NOW — the view visibly snaps up this frame.
-            // The permanent fraction (pitch only: horizontal drift the player never asked for is
-            // annoyance, not feel) is excluded from the spring, so recovery gives back the rest
-            // and leaves a real climb the player pulls down against. Yaw is pure spring.
-            if (!ApplyLookDelta(pitchDegrees, yawDegrees))
-                return;
+            // Nothing lands on the look state yet: the spring delivers it from this frame's
+            // LateUpdate over its ramp (#680). Until #680 the whole kick was written here in one
+            // frame, a snap the eye never registered. The permanent fraction (pitch only: horizontal
+            // drift the player never asked for is annoyance, not feel) is excluded from the spring,
+            // so recovery gives back the rest and leaves a real climb the player pulls down against.
+            // Yaw is pure spring.
+            if (LookOwner() == null)
+                return false;
 
-            _kick.x += pitchDegrees * (1f - permanentFraction);
-            _kick.y += yawDegrees;
-            _accumulatedClimb += Mathf.Abs(pitchDegrees) * permanentFraction;
-            _recoverySpeed = Mathf.Max(0.5f, recoverySpeed);
-            _kickActive = true;
+            _spring.Kick(
+                pitchDegrees,
+                yawDegrees,
+                cameraRecoverySpeed,
+                bloomRecoverySpeed,
+                permanentFraction,
+                feelMultiplier);
+            return true;
         }
 
         private void LateUpdate()
@@ -205,33 +322,24 @@ namespace Y4NGZUpgrades.Weapons
             // camera, and must not have the rest of it waiting to fire on dismount (#287).
             bool inSpecialInteract = UpdateSpecialInteractSettle();
 
-            if (!inSpecialInteract && _kickActive)
+            // The bloom ledger is not look state, so it decays on every frame, including those with
+            // no look owner. Gated with the camera spring it froze whenever the look state could not
+            // be written, leaving PendingKickDegrees raised and the cone wide until a player returned.
+            _spring.StepBloom(Time.deltaTime);
+
+            if (!inSpecialInteract && _spring.Active)
             {
-                if (_kick.sqrMagnitude
-                    < KickCompleteEpsilonDegrees * KickCompleteEpsilonDegrees)
+                // The camera spring only advances on a frame its delta can be written. With the
+                // ramp, a step whose write failed would book delivered kick as debt the look state
+                // never carried, and recovery would later pull the view below the aim it started from.
+                PlayerControllerB player = LookOwner();
+                if (player != null)
                 {
-                    // Close out the sub-epsilon remainder so bursts always net exactly the
-                    // permanent climb, then go idle.
-                    ApplyLookDelta(-_kick.x, -_kick.y);
-                    _kick = Vector2.zero;
-                    _kickActive = false;
-                    // The spring is settled, so whatever climb this burst left is now just where the
-                    // player is looking. Starting the next burst's measurement from zero is what
-                    // keeps AccumulatedClimbDegrees meaning "this burst" rather than "this session".
-                    _accumulatedClimb = 0f;
-                }
-                else
-                {
-                    // Exponential recovery, frame-rate independent. The look state already
-                    // carries the full kick, so recovery applies only the per-frame DELTA back
-                    // toward the baseline — there is no per-frame re-write of an offset for
+                    // Ramp delivery and recovery, frame-rate independent, summed into ONE per-frame
+                    // DELTA on the look state — there is no per-frame re-write of an offset for
                     // another camera writer to stomp, which is what made v1 vibrate.
-                    Vector2 next = Vector2.Lerp(
-                        _kick,
-                        Vector2.zero,
-                        1f - Mathf.Exp(-_recoverySpeed * Time.deltaTime));
-                    ApplyLookDelta(next.x - _kick.x, next.y - _kick.y);
-                    _kick = next;
+                    _spring.Step(Time.deltaTime, out float pitchDelta, out float yawDelta);
+                    ApplyLookDelta(player, pitchDelta, yawDelta);
                 }
             }
 
@@ -244,26 +352,23 @@ namespace Y4NGZUpgrades.Weapons
         /// have paid out over the next second is applied immediately, through the same
         /// <see cref="ApplyLookDelta"/> path, and only then is the state zeroed.
         ///
-        /// It DISCARDED that give-back until #288, which was wrong in both directions.
-        /// <see cref="AddKick"/> writes the FULL kick into persistent look state — <c>cameraUp</c>
-        /// and the body's yaw — and the spring is the record of how much of that is owed back. Drop
-        /// the record and the debt is simply never paid: a terminal, a lever or any other
-        /// <c>inSpecialInteractAnimation</c> prop entered mid-burst keeps the muzzle climb forever,
-        /// and it accumulates over a session. The one-step payment is not the "recoil resumes after
-        /// you get off the ladder" symptom that discarding was meant to fix — that was the spring
-        /// paying out ACROSS the climb, frame by frame, which this still prevents by settling to
-        /// zero on entry. Also arms the janitor cooldown, so the gate outlives vanilla's own
-        /// post-climb <c>localEulerAngles = Vector3.zero</c> write.
+        /// It DISCARDED that give-back until #288, which was wrong in both directions. The spring
+        /// writes each kick into persistent look state — <c>cameraUp</c> and the body's yaw — and
+        /// its debt is the record of how much of that is owed back. Drop the record and the debt is
+        /// simply never paid: a terminal, a lever or any other <c>inSpecialInteractAnimation</c>
+        /// prop entered mid-burst keeps the muzzle climb forever, and it accumulates over a session.
+        /// The one-step payment is not the "recoil resumes after you get off the ladder" symptom
+        /// that discarding was meant to fix — that was the spring paying out ACROSS the climb, frame
+        /// by frame, which this still prevents by settling to zero on entry. A kick still on its
+        /// ramp (#680) is dropped, not paid: it was never written, so nothing is owed. Also arms the
+        /// janitor cooldown, so the gate outlives vanilla's own post-climb
+        /// <c>localEulerAngles = Vector3.zero</c> write.
         /// </summary>
         private bool UpdateSpecialInteractSettle()
         {
-            PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
-            if (player == null
-                || player.gameplayCamera == null
-                || player.gameplayCamera.transform != transform)
-            {
+            PlayerControllerB player = LookOwner();
+            if (player == null)
                 return false;
-            }
 
             if (!player.isClimbingLadder && !player.inSpecialInteractAnimation)
                 return false;
@@ -272,29 +377,42 @@ namespace Y4NGZUpgrades.Weapons
                 Time.unscaledTime + SpecialInteractCooldownSeconds;
             // Same shape as OnDisable's settle, and for the same reason: never strand the view above
             // the aim the player would have recovered to.
-            if (_kickActive)
-                ApplyLookDelta(-_kick.x, -_kick.y);
-            _kick = Vector2.zero;
-            _kickActive = false;
-            _accumulatedClimb = 0f;
+            if (_spring.Active)
+            {
+                _spring.Settle(out float pitchDelta, out float yawDelta);
+                ApplyLookDelta(player, pitchDelta, yawDelta);
+            }
+
             return true;
         }
 
-        /// <summary>
-        /// Applies a look-angle change through the same state LC itself renders from:
-        /// <c>cameraUp</c> plus the camera's local X for pitch (both, so the change shows this
-        /// frame AND survives LC's next Update), and the player body's yaw for the horizontal.
-        /// Returns false when the local player or camera cannot be resolved (nothing written).
-        /// </summary>
-        private bool ApplyLookDelta(float pitchDelta, float yawDelta)
+        /// <summary>The local player when this driver sits on their gameplay camera, i.e. when
+        /// their look state may be written; null otherwise.</summary>
+        private PlayerControllerB LookOwner()
         {
             PlayerControllerB player = GameNetworkManager.Instance?.localPlayerController;
             if (player == null
                 || player.gameplayCamera == null
                 || player.gameplayCamera.transform != transform)
             {
-                return false;
+                return null;
             }
+
+            return player;
+        }
+
+        /// <summary>
+        /// Applies a look-angle change through the same state LC itself renders from:
+        /// <c>cameraUp</c> plus the camera's local X for pitch (both, so the change shows this
+        /// frame AND survives LC's next Update), and the player body's yaw for the horizontal.
+        /// <paramref name="player"/> comes from <see cref="LookOwner"/>. A zero change writes
+        /// nothing (a kick under Recoil Strength 0, a frame where only the bloom is decaying), so the
+        /// camera is left entirely to LC.
+        /// </summary>
+        private void ApplyLookDelta(PlayerControllerB player, float pitchDelta, float yawDelta)
+        {
+            if (pitchDelta == 0f && yawDelta == 0f)
+                return;
 
             // Direct field access through the publicized game assembly (#475 M2); the reflection
             // read and write it replaced boxed a float twice per recoil frame.
@@ -312,8 +430,6 @@ namespace Y4NGZUpgrades.Weapons
                 Transform body = player.thisPlayerBody != null ? player.thisPlayerBody : player.transform;
                 body.Rotate(0f, yawDelta, 0f, Space.World);
             }
-
-            return true;
         }
 
         /// <summary>
@@ -369,7 +485,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            if (_kickActive)
+            if (_spring.Active)
             {
                 EnterJanitorState(JanitorState.KickActive);
                 return;
@@ -382,6 +498,30 @@ namespace Y4NGZUpgrades.Weapons
             if (maxResidue <= ResidueEpsilonDegrees && _janitorState != JanitorState.Healing)
             {
                 EnterJanitorState(JanitorState.WithinEpsilon);
+                return;
+            }
+
+            // The Y4NGZDebugTools camera (third-person orbit, or "Freeze Camera Here") poses the
+            // gameplay camera itself every frame, so its local yaw is that mod's live pose, not
+            // residue. Without this gate the janitor read that pose as residue: the "beyond the
+            // safety cap" warnings around debug-camera toggles in the #531 playtest, one after a
+            // Chainsaw (zero recoil) session; under the cap it lerped a camera another mod owns
+            // toward zero. It sits after the epsilon read so the cross-assembly call (Y4NGZUpgrades'
+            // LedgeMantlePatch.IsDebugThirdPersonCamActive boxes a bool through FieldInfo.GetValue
+            // while DebugTools is installed) never runs on a clean frame, the common frame of normal
+            // play. Each residue frame seen under the debug camera re-arms its own cooldown,
+            // so the hand-back after the toggle gets the full window. Every write to local Y/Z is
+            // below these two gates.
+            if (BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive())
+            {
+                _debugCameraCooldownUntil = Time.unscaledTime + DebugCameraCooldownSeconds;
+                EnterJanitorState(JanitorState.DebugCameraActive);
+                return;
+            }
+
+            if (Time.unscaledTime < _debugCameraCooldownUntil)
+            {
+                EnterJanitorState(JanitorState.DebugCameraCooldown);
                 return;
             }
 
@@ -491,16 +631,20 @@ namespace Y4NGZUpgrades.Weapons
         private void OnDisable()
         {
             // Give back whatever the spring still owed so a disable mid-burst never strands the
-            // view above the aim the player would have recovered to.
-            if (_kickActive)
-                ApplyLookDelta(-_kick.x, -_kick.y);
+            // view above the aim the player would have recovered to; a kick still on its ramp was
+            // never written, so it is dropped rather than paid.
+            if (_spring.Active)
+            {
+                _spring.Settle(out float pitchDelta, out float yawDelta);
+                PlayerControllerB player = LookOwner();
+                if (player != null)
+                    ApplyLookDelta(player, pitchDelta, yawDelta);
+            }
 
-            _kick = Vector2.zero;
-            _kickActive = false;
-            _accumulatedClimb = 0f;
             _janitorState = JanitorState.Unknown;
             _currentHealLogged = false;
             _parkourCooldownUntil = 0f;
+            _debugCameraCooldownUntil = 0f;
             _specialInteractCooldownUntil = 0f;
             _beyondSafetyCapSince = 0f;
             _beyondSafetyCapLogged = false;

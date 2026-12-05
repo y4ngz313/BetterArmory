@@ -18,63 +18,23 @@ namespace Y4NGZUpgrades.Weapons
     /// </summary>
     internal static class InteractionPlaybackSpeed
     {
-        private const string MethodName = "TrySetInteractionPlaybackSpeed";
-
-        private static bool _resolved;
-        private static Func<InteractionAnimationHandle, float, bool> _setSpeed;
-
         /// <summary>True when this Interactions build can change a session's playback speed.</summary>
-        internal static bool Available
-        {
-            get
-            {
-                Resolve();
-                return _setSpeed != null;
-            }
-        }
+        internal static bool Available => true;
 
-        /// <summary>Set the session presenter's playback speed. False when the call is absent,
-        /// the handle is empty, or the API refused it.</summary>
+        /// <summary>Set the session presenter's playback speed. False when the handle is empty or the API refused it.</summary>
         internal static bool TrySet(InteractionAnimationHandle handle, float speed)
         {
-            Resolve();
-            if (_setSpeed == null || !handle.IsValid)
+            if (!handle.IsValid)
                 return false;
 
             try
             {
-                return _setSpeed(handle, speed);
+                return LCInteractionAnimationAPI.TrySetInteractionPlaybackSpeed(handle, speed);
             }
             catch (Exception e)
             {
                 Plugin.Log?.LogWarning("[Y4NGZWeapons] interaction playback speed failed safely: " + e.Message);
                 return false;
-            }
-        }
-
-        private static void Resolve()
-        {
-            if (_resolved)
-                return;
-            _resolved = true;
-
-            try
-            {
-                MethodInfo method = typeof(LCInteractionAnimationAPI).GetMethod(
-                    MethodName,
-                    BindingFlags.Public | BindingFlags.Static,
-                    null,
-                    new[] { typeof(InteractionAnimationHandle), typeof(float) },
-                    null);
-                if (method == null || method.ReturnType != typeof(bool))
-                    return;
-
-                _setSpeed = (Func<InteractionAnimationHandle, float, bool>)Delegate.CreateDelegate(
-                    typeof(Func<InteractionAnimationHandle, float, bool>), method, throwOnBindFailure: false);
-            }
-            catch
-            {
-                _setSpeed = null;
             }
         }
     }

@@ -25,8 +25,6 @@ namespace Y4NGZUpgrades.Weapons
         private const float SearchRetrySeconds = 2f;
         private const float SurfaceOffset = 0.012f;
         private const float SameSurfaceNormalDot = 0.6f;
-        private const int MinMarks = 4;
-        private const int MaxMarks = 128;
 
         private static readonly Func<RadMechAI, bool> HasBlastMark = mech => mech.blastMarkPrefab != null;
         private static readonly int SupportDecalsId = Shader.PropertyToID("_SupportDecals");
@@ -71,7 +69,7 @@ namespace Y4NGZUpgrades.Weapons
             Quaternion rotation = ResolveRotation(normal);
             Vector3 position = point + normal * SurfaceOffset;
 
-            int cap = ResolveMaxMarks();
+            const int cap = DefaultMaxMarks;
             if (Marks.Count >= cap)
             {
                 RecycleOldest(position, rotation, normal, cap);
@@ -121,10 +119,7 @@ namespace Y4NGZUpgrades.Weapons
 
         private static bool HasMarkNear(Vector3 point, Vector3 normal)
         {
-            float spacing = Plugin.ScorchMarkSpacing != null
-                ? Mathf.Max(0.05f, Plugin.ScorchMarkSpacing.Value)
-                : DefaultMinSpacing;
-            float spacingSqr = spacing * spacing;
+            const float spacingSqr = DefaultMinSpacing * DefaultMinSpacing;
 
             for (int i = 0; i < Marks.Count; i++)
             {
@@ -151,14 +146,6 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             return Quaternion.FromToRotation(_markSurfaceAxis, normal) * Quaternion.AngleAxis(spin, normal);
-        }
-
-        private static int ResolveMaxMarks()
-        {
-            int configured = Plugin.ScorchMarkPoolSize != null
-                ? Plugin.ScorchMarkPoolSize.Value
-                : DefaultMaxMarks;
-            return Mathf.Clamp(configured, MinMarks, MaxMarks);
         }
 
         /// <summary>
@@ -256,8 +243,6 @@ namespace Y4NGZUpgrades.Weapons
         private static void EnsureSurfaceReceivesDecals(Renderer surface)
         {
             if (surface == null)
-                return;
-            if (Plugin.ScorchMarkForceReceiveDecals != null && !Plugin.ScorchMarkForceReceiveDecals.Value)
                 return;
 
             Material[] materials = surface.sharedMaterials;
