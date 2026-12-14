@@ -47,10 +47,18 @@ namespace Y4NGZUpgrades.Weapons
         public string ReloadStageLoopClipName;
         public string ReloadStageEndClipName;
 
-        /// <summary>Projectile prefab addressable in the same bundle, or null for a weapon that
-        /// fires no projectile. Forward is +Z and the pivot sits at the nose; loaded by
+        /// <summary>Projectile prefab addressable in the same bundle, or null when this bundle
+        /// carries none (the Net Gun's nets ship in their own bundle, see
+        /// <see cref="NetGunNetAssets"/>). Forward is +Z and the pivot sits at the nose; loaded by
         /// <see cref="WeaponModelRuntimeAssets.LoadProjectilePrefab"/>.</summary>
         public string ProjectileAssetName;
+
+        /// <summary>Names of the world model's descendants whose renderers show the round seated in
+        /// the weapon, or null for a weapon that shows none. <see cref="Y4NGZWeaponBase"/> hides
+        /// them the moment the round is fired and shows them again while one is loaded, on the
+        /// world model and on the local holder's first-person prop, which carries the same
+        /// names.</summary>
+        public string[] SeatNodeNames;
 
         /// <summary>The world model's controller is driven by the <c>FireOut</c>/<c>Fire</c>/<c>Reload</c>
         /// triggers instead of the Rest/Fire/Reload state names. Opt-in per weapon:
@@ -161,6 +169,7 @@ namespace Y4NGZUpgrades.Weapons
                 BundleName = "ba-rpg7-world.armorybundle",
                 ModelAssetName = "BA_RPG7_World",
                 ProjectileAssetName = "BA_RPG7_Rocket",
+                SeatNodeNames = new[] { WeaponPropAnimation.RocketSeatName },
                 // Four launch takes, picked at random per shot (WeaponConfig.RandomizeFireClips).
                 FireClipNames = new[]
                 {
@@ -234,6 +243,40 @@ namespace Y4NGZUpgrades.Weapons
                 BundleName = "ba-machete-world.armorybundle",
                 ModelAssetName = "BA_Machete_World",
                 // Rigid prop: no Animator-driven parts, so no FireOut/Reload triggers.
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                WeaponId = WeaponLandmarkCatalog.GrenadeLauncherId,
+                BundleName = "ba-grenadelauncher-world.armorybundle",
+                ModelAssetName = "BA_GrenadeLauncher_World",
+                ProjectileAssetName = "BA_GrenadeLauncher_Shell",
+                // The world prop's controller (GrenadeLauncher_Prop) has Triggers `Fire` and
+                // `Reload` and no `Rest` state: `Fire` turns the drum one chamber, `Reload` plays
+                // the reload take (loading gate open, three 120-degree drum beats, gate shut).
+                // Without `Rest`, PlayRest leaves a running reload take alone.
+                WorldPropUsesTriggers = true,
+            },
+            new WeaponModelAssetSet
+            {
+                WeaponId = WeaponLandmarkCatalog.NetGunId,
+                BundleName = "ba-netgun-world.armorybundle",
+                ModelAssetName = "BA_NetGun_World",
+                // The four corner weights seated on the loaded cartridge leave with the net.
+                SeatNodeNames = new[]
+                {
+                    "NG_SeatedCornerWeight_1",
+                    "NG_SeatedCornerWeight_2",
+                    "NG_SeatedCornerWeight_3",
+                    "NG_SeatedCornerWeight_4",
+                },
+                WorldPropUsesTriggers = false,
+            },
+            new WeaponModelAssetSet
+            {
+                WeaponId = WeaponLandmarkCatalog.RiotShieldId,
+                BundleName = "ba-riotshield-world.armorybundle",
+                ModelAssetName = "BA_RiotShield_World",
                 WorldPropUsesTriggers = false,
             },
         };
@@ -501,6 +544,56 @@ namespace Y4NGZUpgrades.Weapons
                 $"[Y4NGZWeaponModel] '{set.ModelAssetName}' has no renderer with materials; the first-person " +
                 "prop keeps its authoring materials.");
             return null;
+        }
+
+        /// <summary>
+        /// Multi-mesh HDRP material transfer for first-person props (MGL-6 Grenade Launcher with
+        /// reflex lens, Net Gun with three painted materials, Riot Shield with transparent polycarbonate
+        /// viewing window). Copies each child renderer's exact HDRP material array and shadow settings
+        /// from the shipped world prefab by GameObject name. Returns true when at least two distinct
+        /// named child renderers matched (single-mesh weapons fall through to <see cref="LoadWeaponMaterials"/>).
+        /// </summary>
+        internal static bool TryApplyWorldMaterialsByRendererName(string weaponId, Transform propRoot)
+        {
+            if (string.IsNullOrEmpty(weaponId) || propRoot == null)
+                return false;
+
+            WeaponModelAssetSet set = ById(weaponId);
+            GameObject prefab = LoadPrefab(set);
+            if (prefab == null)
+                return false;
+
+            Renderer[] srcRenderers = prefab.GetComponentsInChildren<Renderer>(true);
+            if (srcRenderers == null || srcRenderers.Length < 2)
+                return false;
+
+            var byName = new Dictionary<string, Renderer>(System.StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < srcRenderers.Length; i++)
+            {
+                Renderer r = srcRenderers[i];
+                if (r == null || r.sharedMaterials == null || r.sharedMaterials.Length == 0)
+                    continue;
+                if (!byName.ContainsKey(r.gameObject.name))
+                    byName[r.gameObject.name] = r;
+            }
+            if (byName.Count < 2)
+                return false;
+
+            Renderer[] dstRenderers = propRoot.GetComponentsInChildren<Renderer>(true);
+            int matched = 0;
+            for (int i = 0; i < dstRenderers.Length; i++)
+            {
+                Renderer dst = dstRenderers[i];
+                if (dst == null) continue;
+                if (byName.TryGetValue(dst.gameObject.name, out Renderer src))
+                {
+                    dst.sharedMaterials = src.sharedMaterials;
+                    dst.shadowCastingMode = src.shadowCastingMode;
+                    dst.receiveShadows = src.receiveShadows;
+                    matched++;
+                }
+            }
+            return matched >= 2;
         }
 
         /// <summary>

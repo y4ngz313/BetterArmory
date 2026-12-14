@@ -169,14 +169,18 @@ namespace Y4NGZUpgrades.Weapons
         /// mid-reload rebase the count instead of erasing those rounds (#475 M13).</summary>
         private int _reloadCommittedRounds;
         /// <summary>Owner-local: rounds the current dump-all reload (#680 D11,
-        /// <see cref="WeaponConfig.ReloadEjectsUnspent"/>) took out of <see cref="Magazine"/> and
+        /// <see cref="DumpsUnspent"/>) took out of <see cref="Magazine"/> and
         /// returned to the reserve before loading. Set by <see cref="BeginReload"/>, cleared when the
         /// reload ends or <see cref="StopReload"/> cancels it; a cancel leaves those rounds in the
         /// reserve, so nothing is undone. Lets <see cref="OnRemoteState"/> rebase a mid-reload server
         /// correction against what this owner actually ejected.</summary>
         private int _reloadEjectedRounds;
+        /// <summary>Owner-local: whether the current reload dumps (<see cref="DumpsUnspent"/>), fixed
+        /// at <see cref="BeginReload"/> so a storage mode change mid-reload cannot rebase it the other
+        /// way. Cleared with <see cref="_reloadEjectedRounds"/>.</summary>
+        private bool _reloadDumps;
         /// <summary>Client owner only (#680 D11 N1): until this <c>Time.realtimeSinceStartup</c> a
-        /// dump-all weapon (<see cref="WeaponConfig.ReloadEjectsUnspent"/>) refuses
+        /// dump-all weapon (<see cref="DumpsUnspent"/>) refuses
         /// <see cref="BeginReload"/>, because the server's grab-time correction is still on its way.
         /// Set by <see cref="OnOwnerGrabbed"/>, cleared by that correction in
         /// <see cref="OnRemoteState"/>, and expired by the clock when the correction never comes.
@@ -223,13 +227,33 @@ namespace Y4NGZUpgrades.Weapons
         private bool _externallyInitialized;
         private WeaponPropAnimation _propAnimation;
 
+        // Seated round (WeaponModelAssetSet.SeatNodeNames); untouched by a weapon without seat nodes.
+        /// <summary>While the world seat's renderers are unresolved, <see cref="SetWorldSeatVisible"/>
+        /// searches for them no sooner than this (unscaled time) after the last miss.</summary>
+        private const float SeatRetrySeconds = 0.5f;
+        /// <summary>The asset set's seat node names once looked up, null included; see
+        /// <see cref="SeatNodeNames"/>.</summary>
+        private string[] _seatNodeNames;
+        private bool _seatNodeNamesResolved;
+        /// <summary>Renderers under the world model's seat nodes once found.</summary>
+        private Renderer[] _seatRenderers;
+        /// <summary>The <c>Time.unscaledTime</c> before which a missing world seat is not searched for again.</summary>
+        private float _seatRetryAt;
+        /// <summary>The seat state <see cref="SetWorldSeatVisible"/> last wrote in full, valid once
+        /// <see cref="_seatRenderers"/> is resolved.</summary>
+        private bool _seatWantedVisible;
+
         // RPG-7 (#531). Untouched by every other weapon.
         private const string RocketMuzzleName = "Muzzle";
         /// <summary>Stands in for a rocket weapon whose config somehow lost its tuning.</summary>
         private static readonly RocketTuning FallbackRocketTuning = new RocketTuning();
+        private static readonly GrenadeLauncherTuning FallbackGrenadeLauncherTuning = new GrenadeLauncherTuning();
+        private static readonly NetGunTuning FallbackNetGunTuning = new NetGunTuning();
         private static float _nextRocketRejectionLog;
         /// <summary>Server only: the last accepted launch, for <see cref="RocketRules.MinSecondsBetweenLaunches"/>.</summary>
         private float _lastRocketLaunchAt = float.NegativeInfinity;
+        private float _lastGrenadeLaunchAt = float.NegativeInfinity;
+        private float _lastNetLaunchAt = float.NegativeInfinity;
         /// <summary>The world model's <c>Muzzle</c> child once found; see <see cref="FindRocketMuzzle"/>.</summary>
         private Transform _rocketMuzzle;
         /// <summary>The world model's <c>RocketSeat</c> once found; see <see cref="FindRocketSeat"/>.</summary>
@@ -261,6 +285,8 @@ namespace Y4NGZUpgrades.Weapons
         // swing's, for the same reason.
         private ExtinguisherStreamDriver _extinguisher;
         private bool _extinguisherResolved;
+        private RiotShieldDriver _riotShield;
+        private bool _riotShieldResolved;
 
         internal WeaponConfig Config => _config ??= WeaponCatalog.ById(ConfigId);
 
@@ -329,6 +355,21 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>An extinguisher (#675), by its config rather than its driver, so the shot, trigger,
         /// safety and reload paths refuse it even if the driver were missing.</summary>
         private bool IsExtinguisherWeapon => Config != null && Config.FireMode == WeaponFireMode.ExtinguisherStream;
+
+        internal RiotShieldDriver RiotShield
+        {
+            get
+            {
+                if (!_riotShieldResolved)
+                {
+                    _riotShield = GetComponent<RiotShieldDriver>();
+                    _riotShieldResolved = true;
+                }
+                return _riotShield;
+            }
+        }
+
+        private bool IsRiotShieldWeapon => Config != null && Config.FireMode == WeaponFireMode.RiotShield;
 
         /// <summary>
         /// The holder check the chainsaw, melee swing and extinguisher drivers share:
@@ -399,6 +440,10 @@ namespace Y4NGZUpgrades.Weapons
             ExtinguisherStreamDriver extinguisher = Extinguisher;
             if (extinguisher != null)
                 extinguisher.Initialize(this);
+
+            RiotShieldDriver shield = RiotShield;
+            if (shield != null)
+                shield.Initialize(this);
         }
 
         public override void OnNetworkSpawn()
@@ -447,6 +492,8 @@ namespace Y4NGZUpgrades.Weapons
                 MeleeSwing.OnEquipped();
             if (Extinguisher != null)
                 Extinguisher.OnEquipped();
+            if (RiotShield != null)
+                RiotShield.OnEquipped();
             // External weapons (#543): the equip cue, on every peer, once per equip.
             ExternalWeapon external = External;
             external?.Equipped?.Invoke(this, ref _externalEquipCueAt);
@@ -471,7 +518,8 @@ namespace Y4NGZUpgrades.Weapons
         /// Mirrors <c>WeaponPatches.EquipItem_Postfix</c>, which already does exactly this for the
         /// cloned generation. Owner-only, because the reserve is per-player and local.
         ///
-        /// <b>Once per ammo family per save</b> (<see cref="AmmoReserve.TryDevGrantOnce"/>). Firing
+        /// <b>Once per ammo family per save</b> (<see cref="AmmoStorage.TryDevGrantOnce"/>), and
+        /// never for a family kept as inventory items. Firing
         /// on every equip made this an ammunition faucet: drop a depleted gun, pick it back up, and
         /// the empty reserve was refilled — which is half of the "infinite ammo by dropping and
         /// picking it back up" report.
@@ -488,7 +536,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             int grant = Plugin.WeaponsDevGrantShells != null ? Plugin.WeaponsDevGrantShells.Value : 0;
-            if (!AmmoReserve.TryDevGrantOnce(config.AmmoType, grant))
+            if (!AmmoStorage.TryDevGrantOnce(config.AmmoType, grant))
                 return;
 
             Plugin.Log?.LogInfo(
@@ -508,6 +556,8 @@ namespace Y4NGZUpgrades.Weapons
                 MeleeSwing.OnHolderLost(MeleeCancelReason.Pocket);
             if (Extinguisher != null)
                 Extinguisher.OnHolderLost(ExtinguisherStopReason.Pocket);
+            if (RiotShield != null)
+                RiotShield.OnHolderLost();
         }
 
         public override void DiscardItem()
@@ -545,6 +595,8 @@ namespace Y4NGZUpgrades.Weapons
                     ? ExtinguisherStopReason.Death
                     : ExtinguisherStopReason.Drop);
             }
+            if (RiotShield != null)
+                RiotShield.OnHolderLost();
             base.DiscardItem();
         }
 
@@ -645,7 +697,7 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             string[] tips = KeyLabels.ResolveTips(templates);
-            if (Chainsaw == null && !IsMeleeSwingWeapon && !IsExtinguisherWeapon && Config?.TriggerOnly != true)
+            if (Chainsaw == null && !IsMeleeSwingWeapon && !IsExtinguisherWeapon && !IsRiotShieldWeapon && Config?.TriggerOnly != true)
                 tips[tips.Length - 1] = KeyLabels.ResolveTip(SafetyOn ? SafetyOffTip : SafetyOnTip);
             HUDManager.Instance?.ChangeControlTipMultiple(tips, holdingItem: true, itemProperties);
         }
@@ -689,6 +741,14 @@ namespace Y4NGZUpgrades.Weapons
                 ExtinguisherStreamDriver extinguisher = Extinguisher;
                 if (extinguisher != null && IsOwner)
                     extinguisher.LocalUse(buttonDown);
+                return;
+            }
+
+            if (IsRiotShieldWeapon)
+            {
+                RiotShieldDriver shield = RiotShield;
+                if (shield != null && IsOwner)
+                    shield.LocalUse(buttonDown);
                 return;
             }
 
@@ -775,12 +835,12 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>
         /// Polls an external weapon's secondary action (#622) and carries a full-auto burst between
         /// clicks. Without that optional action, semi-auto weapons remain a no-op after the base
-        /// call and the RPG-7's seated-rocket check.
+        /// call and the seated-round check.
         /// </summary>
         public override void Update()
         {
             base.Update();
-            UpdateRocketSeat();
+            UpdateSeat();
             if (IsOwner)
                 PollSecondaryAction();
 
@@ -1061,12 +1121,12 @@ namespace Y4NGZUpgrades.Weapons
             // slide locks open.
             _propAnimation?.PlayFire(lockSlideBack: Magazine <= 0);
 
-            // RPG-7 (#531): the rocket leaves the tube with the shot. The prop's FireOut take snaps
-            // the seated rocket to a floating "out" pose from its first frame, and the projectile
-            // spawns on the seat, so the seated rocket hides now rather than after the take.
+            // The seated round leaves with the shot, so the seat hides now rather than on the next
+            // frame: the RPG-7's FireOut take snaps the seated rocket to a floating "out" pose from
+            // its first frame and the projectile spawns on the seat; the Net Gun's corner weights
+            // fly with the net.
+            UpdateSeat();
             bool rocket = config.FireMode == WeaponFireMode.RocketProjectile;
-            if (rocket)
-                UpdateRocketSeat();
 
             PlayShotAudio(config);
             PlayFireMechanicalAudio();
@@ -1141,6 +1201,34 @@ namespace Y4NGZUpgrades.Weapons
                 }
 
                 LaunchRocket(config, shotId, origin, forward);
+                return;
+            }
+
+            if (config.FireMode == WeaponFireMode.GrenadeLauncherProjectile)
+            {
+                if (IsOwner && firedBy != null)
+                {
+                    WeaponRecoil.ApplyKick(firedBy, config);
+                    HUDManager hud = HUDManager.Instance;
+                    if (hud != null)
+                        hud.ShakeCamera(ScreenShakeType.Small);
+                }
+
+                LaunchGrenadeRound(config, shotId, origin, forward);
+                return;
+            }
+
+            if (config.FireMode == WeaponFireMode.NetProjectile)
+            {
+                if (IsOwner && firedBy != null)
+                {
+                    WeaponRecoil.ApplyKick(firedBy, config);
+                    HUDManager hud = HUDManager.Instance;
+                    if (hud != null)
+                        hud.ShakeCamera(ScreenShakeType.Small);
+                }
+
+                LaunchNet(config, shotId, origin, forward);
                 return;
             }
 
@@ -1245,6 +1333,191 @@ namespace Y4NGZUpgrades.Weapons
                 holder.actualClientId);
         }
 
+        private void LaunchGrenadeRound(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            try
+            {
+                switch (RocketRules.ResolveFireRole(IsServer, IsOwner))
+                {
+                    case RocketFireRole.SpawnAuthoritativeAndBroadcast:
+                        ServerLaunchGrenadeRound(config, shotId, origin, forward);
+                        break;
+
+                    case RocketFireRole.SpawnPredicted:
+                        ResolveGrenadeLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+                        GrenadeLauncherProjectile.SpawnPredicted(
+                            this, shotId, spawn, direction, config.GrenadeLauncher ?? FallbackGrenadeLauncherTuning, playerHeldBy);
+                        break;
+                }
+            }
+            catch (System.Exception e)
+            {
+                if (LogGate.Every("BetterArmory.GL.launch", 30))
+                    Plugin.Log?.LogWarning($"[Y4NGZGL] '{ConfigId}' launch failed: {e}");
+            }
+        }
+
+        private void ServerLaunchGrenadeRound(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            PlayerControllerB holder = playerHeldBy;
+            Camera camera = holder != null ? holder.gameplayCamera : null;
+            float now = Time.time;
+            RocketLaunchVerdict verdict = GrenadeLauncherRules.ValidateLaunch(
+                holderPresent: holder != null,
+                isHeld: isHeld,
+                isPocketed: isPocketed,
+                holderDead: holder != null && holder.isPlayerDead,
+                holderHoldsWeapon: holder != null && holder.currentlyHeldObjectServer == this,
+                holderIsWeaponOwner: holder != null && holder.actualClientId == OwnerClientId,
+                origin.x, origin.y, origin.z,
+                forward.x, forward.y, forward.z,
+                camera != null ? Vector3.Distance(origin, camera.transform.position) : float.PositiveInfinity,
+                now - _lastGrenadeLaunchAt);
+            if (verdict != RocketLaunchVerdict.Accept)
+            {
+                if (Time.unscaledTime >= _nextRocketRejectionLog)
+                {
+                    _nextRocketRejectionLog = Time.unscaledTime + 2f;
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZGL] rejected launch weapon={NetworkObjectId} shot={shotId} reason={verdict} " +
+                        $"holder={(holder != null ? holder.actualClientId.ToString() : "none")} owner={OwnerClientId}");
+                }
+                return;
+            }
+
+            _lastGrenadeLaunchAt = now;
+            ResolveGrenadeLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+            GrenadeLauncherTuning tuning = config.GrenadeLauncher ?? FallbackGrenadeLauncherTuning;
+            uint grenadeId = GrenadeLauncherProjectile.SpawnAuthoritative(this, spawn, direction, tuning, holder);
+            if (grenadeId == 0u)
+                return;
+            GrenadeLauncherNet.PublishLaunch(
+                NetworkObjectId, shotId, grenadeId, spawn, direction,
+                tuning.SpeedMetersPerSecond, tuning.GravityMetersPerSecondSquared,
+                tuning.ArmingDistanceMeters, tuning.FallbackFuseSeconds, tuning.MaxFlightSeconds,
+                holder.actualClientId);
+        }
+
+        private void ResolveGrenadeLaunch(Vector3 origin, Vector3 forward, out Vector3 spawn, out Vector3 direction)
+        {
+            Vector3 aim = forward.sqrMagnitude > 1e-6f ? forward.normalized : transform.forward;
+            int mask = StartOfRound.Instance != null
+                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
+                : Physics.DefaultRaycastLayers;
+
+            Transform muzzle = FindRocketMuzzle();
+            bool muzzleUsable = GrenadeLauncherRules.UsesSpawnAnchor(
+                muzzle != null, muzzle != null ? Vector3.Distance(muzzle.position, origin) : float.PositiveInfinity);
+            Vector3 candidate = muzzleUsable
+                ? muzzle.position
+                : origin + aim * GrenadeLauncherRules.FallbackSpawnForwardMeters;
+            bool blocked = Physics.Linecast(origin, candidate, mask, QueryTriggerInteraction.Ignore);
+            spawn = blocked ? origin : candidate;
+
+            Vector3 target = Physics.Raycast(
+                    origin, aim, out RaycastHit hit, GrenadeLauncherRules.AimProbeRangeMeters, mask, QueryTriggerInteraction.Ignore)
+                ? hit.point
+                : origin + aim * GrenadeLauncherRules.AimProbeRangeMeters;
+
+            Vector3 corrected = target - spawn;
+            direction = corrected.sqrMagnitude > 1e-6f
+                && GrenadeLauncherRules.AcceptsAimCorrection(Vector3.Angle(aim, corrected))
+                    ? corrected.normalized
+                    : aim;
+        }
+
+        private void LaunchNet(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            try
+            {
+                switch (RocketRules.ResolveFireRole(IsServer, IsOwner))
+                {
+                    case RocketFireRole.SpawnAuthoritativeAndBroadcast:
+                        ServerLaunchNet(config, shotId, origin, forward);
+                        break;
+
+                    case RocketFireRole.SpawnPredicted:
+                        ResolveNetLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+                        NetProjectile.SpawnPredicted(
+                            this, shotId, spawn, direction, config.NetGun ?? FallbackNetGunTuning, playerHeldBy);
+                        break;
+                }
+            }
+            catch (System.Exception e)
+            {
+                if (LogGate.Every("BetterArmory.NetGun.launch", 30))
+                    Plugin.Log?.LogWarning($"[Y4NGZNetGun] '{ConfigId}' launch failed: {e}");
+            }
+        }
+
+        private void ServerLaunchNet(WeaponConfig config, uint shotId, Vector3 origin, Vector3 forward)
+        {
+            PlayerControllerB holder = playerHeldBy;
+            Camera camera = holder != null ? holder.gameplayCamera : null;
+            float now = Time.time;
+            RocketLaunchVerdict verdict = NetGunRules.ValidateLaunch(
+                holderPresent: holder != null,
+                isHeld: isHeld,
+                isPocketed: isPocketed,
+                holderDead: holder != null && holder.isPlayerDead,
+                holderHoldsWeapon: holder != null && holder.currentlyHeldObjectServer == this,
+                holderIsWeaponOwner: holder != null && holder.actualClientId == OwnerClientId,
+                origin.x, origin.y, origin.z,
+                forward.x, forward.y, forward.z,
+                camera != null ? Vector3.Distance(origin, camera.transform.position) : float.PositiveInfinity,
+                now - _lastNetLaunchAt);
+            if (verdict != RocketLaunchVerdict.Accept)
+            {
+                if (Time.unscaledTime >= _nextRocketRejectionLog)
+                {
+                    _nextRocketRejectionLog = Time.unscaledTime + 2f;
+                    Plugin.Log?.LogMessage(
+                        $"[Y4NGZNetGun] rejected launch weapon={NetworkObjectId} shot={shotId} reason={verdict} " +
+                        $"holder={(holder != null ? holder.actualClientId.ToString() : "none")} owner={OwnerClientId}");
+                }
+                return;
+            }
+
+            _lastNetLaunchAt = now;
+            ResolveNetLaunch(origin, forward, out Vector3 spawn, out Vector3 direction);
+            NetGunTuning tuning = config.NetGun ?? FallbackNetGunTuning;
+            uint netId = NetProjectile.SpawnAuthoritative(this, spawn, direction, tuning, holder);
+            if (netId == 0u)
+                return;
+            NetGunNet.PublishLaunch(
+                NetworkObjectId, shotId, netId, spawn, direction,
+                tuning.SpeedMetersPerSecond, tuning.GravityMetersPerSecondSquared,
+                tuning.MaxRangeMeters, holder.actualClientId);
+        }
+
+        /// <summary>
+        /// The net's gameplay spawn and direction: <see cref="NetGunRules.SpawnForwardMeters"/> ahead of
+        /// the aim origin (the origin itself when a wall is closer), aimed at what the crosshair hits.
+        /// No model part moves it; each peer draws the net from its own muzzle (<see cref="NetProjectile"/>).
+        /// </summary>
+        private void ResolveNetLaunch(Vector3 origin, Vector3 forward, out Vector3 spawn, out Vector3 direction)
+        {
+            Vector3 aim = forward.sqrMagnitude > 1e-6f ? forward.normalized : transform.forward;
+            int mask = StartOfRound.Instance != null
+                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
+                : Physics.DefaultRaycastLayers;
+
+            Vector3 candidate = origin + aim * NetGunRules.SpawnForwardMeters;
+            bool blocked = Physics.Linecast(origin, candidate, mask, QueryTriggerInteraction.Ignore);
+            spawn = blocked ? origin : candidate;
+
+            Vector3 target = Physics.Raycast(
+                    origin, aim, out RaycastHit hit, NetGunRules.DefaultRangeMeters, mask, QueryTriggerInteraction.Ignore)
+                ? hit.point
+                : origin + aim * NetGunRules.DefaultRangeMeters;
+
+            Vector3 corrected = target - spawn;
+            direction = corrected.sqrMagnitude > 1e-6f
+                && GrenadeLauncherRules.AcceptsAimCorrection(Vector3.Angle(aim, corrected))
+                    ? corrected.normalized
+                    : aim;
+        }
+
         /// <summary>
         /// Where the rocket leaves from and where it goes. It leaves from the world model's
         /// <c>RocketSeat</c> (the seated rocket's nose, the projectile's pivot), else its
@@ -1311,8 +1584,53 @@ namespace Y4NGZUpgrades.Weapons
             return _rocketSeat;
         }
 
+        /// <summary>The asset set's <see cref="WeaponModelAssetSet.SeatNodeNames"/>, looked up on
+        /// first use and cached, a weapon without seat nodes included.</summary>
+        private string[] SeatNodeNames
+        {
+            get
+            {
+                if (!_seatNodeNamesResolved)
+                {
+                    _seatNodeNames = WeaponModelRuntimeAssets.ById(ConfigId)?.SeatNodeNames;
+                    _seatNodeNamesResolved = true;
+                }
+                return _seatNodeNames;
+            }
+        }
+
         /// <summary>
-        /// RPG-7 only, every frame on every peer, and at the shot itself. The world model's seated
+        /// Every frame on every peer, and at the shot itself: the round seated in the weapon, the
+        /// renderers under its <see cref="SeatNodeNames"/>, on the world model and, for the local
+        /// holder, on the first-person prop. Both hide the moment the round is fired. The RPG-7
+        /// has its own rule (<see cref="UpdateRocketSeat"/>); any other weapon with seat nodes (the
+        /// Net Gun's corner weights) shows them while a round is loaded or a reload runs. A weapon
+        /// without seat nodes returns after the lookup.
+        /// </summary>
+        private void UpdateSeat()
+        {
+            WeaponConfig config = _config;
+            if (config == null)
+                return;
+
+            if (config.FireMode == WeaponFireMode.RocketProjectile)
+            {
+                UpdateRocketSeat();
+                return;
+            }
+
+            string[] seatNodes = SeatNodeNames;
+            if (seatNodes == null)
+                return;
+
+            bool seated = Magazine > 0 || IsReloading;
+            SetWorldSeatVisible(seatNodes, seated);
+            if (playerHeldBy != null && playerHeldBy == GameNetworkManager.Instance?.localPlayerController)
+                WeaponFirstPersonAnimation.SetPropSeatVisible(this, seatNodes, seated);
+        }
+
+        /// <summary>
+        /// RPG-7 only, from <see cref="UpdateSeat"/>. The world model's seated
         /// rocket shows while one is loaded and, during a reload, only from the beat where the
         /// third-person left hand brings it to the muzzle (<see cref="WeaponCatalog.RocketSeatSeconds"/>
         /// of clip time, <see cref="RocketRules.IsWorldRocketSeated"/>), so it never floats back on its
@@ -1324,20 +1642,19 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private void UpdateRocketSeat()
         {
-            WeaponConfig config = _config;
-            if (config == null || config.FireMode != WeaponFireMode.RocketProjectile)
-                return;
-
+            string[] seatNodes = SeatNodeNames;
             bool seated = Magazine > 0 || IsReloading || ReloadInFlight;
             float now = Time.time;
             bool seatVisible = RocketRules.IsWorldRocketSeated(
                 Magazine, IsReloading, _rocketReloadStartedAt, _rocketReloadSpeed, now,
                 WeaponCatalog.RocketSeatSeconds);
+            if (seatNodes != null)
+                SetWorldSeatVisible(seatNodes, seatVisible);
+
             bool corrected = false;
             WeaponPropAnimation prop = _propAnimation;
             if (prop != null)
             {
-                prop.SetRocketSeatVisible(seatVisible);
                 float clipSeconds = _rocketReloadStartedAt >= 0f
                     ? (now - _rocketReloadStartedAt) * Mathf.Max(_rocketReloadSpeed, RocketRules.MinSeatPlaybackSpeed)
                     : 0f;
@@ -1351,8 +1668,51 @@ namespace Y4NGZUpgrades.Weapons
                 LogRocketSeat(seatVisible, corrected, now, prop);
             }
 
-            if (playerHeldBy != null && playerHeldBy == GameNetworkManager.Instance?.localPlayerController)
-                WeaponFirstPersonAnimation.SetPropRocketSeatVisible(this, seated);
+            if (seatNodes != null && playerHeldBy != null
+                && playerHeldBy == GameNetworkManager.Instance?.localPlayerController)
+                WeaponFirstPersonAnimation.SetPropSeatVisible(this, seatNodes, seated);
+        }
+
+        /// <summary>
+        /// Show or hide the world model's seated round: every renderer under its
+        /// <paramref name="seatNodes"/> (<see cref="WeaponPropAnimation.FindSeatRenderers"/>). Uses
+        /// <see cref="Renderer.forceRenderingOff"/>, not <c>enabled</c>, so it composes with
+        /// vanilla's pocketing and the first-person hide of the held model, which both write
+        /// <c>enabled</c> and restore it later. The full state is written only when
+        /// <paramref name="visible"/> flips or the renderers were just resolved. On any other frame
+        /// only the hide direction is repaired: while hidden, a renderer some other writer turned
+        /// back on is forced off again. Showing is never re-applied, because Y4NGZUpgrades' Camo
+        /// Shell cloak hides a cloaked holder's item renderers through the same flag on observers
+        /// and must win. While the seat is not found (the model mounts after spawn) it is searched
+        /// for again at most every <see cref="SeatRetrySeconds"/>; a model without the seat nodes
+        /// therefore costs one hierarchy walk per interval and is otherwise ignored.
+        /// </summary>
+        private void SetWorldSeatVisible(string[] seatNodes, bool visible)
+        {
+            bool resolved = false;
+            if (_seatRenderers == null)
+            {
+                float now = Time.unscaledTime;
+                if (now < _seatRetryAt)
+                    return;
+                _seatRenderers = WeaponPropAnimation.FindSeatRenderers(transform, seatNodes);
+                if (_seatRenderers == null)
+                {
+                    _seatRetryAt = now + SeatRetrySeconds;
+                    return;
+                }
+                resolved = true;
+            }
+
+            if (resolved || visible != _seatWantedVisible)
+            {
+                _seatWantedVisible = visible;
+                WeaponPropAnimation.ApplySeatVisible(_seatRenderers, visible);
+            }
+            else if (!visible)
+            {
+                WeaponPropAnimation.ApplySeatVisible(_seatRenderers, false);
+            }
         }
 
         /// <summary>RPG-7 only: the world seat receipt <see cref="UpdateRocketSeat"/> prints on a
@@ -1371,7 +1731,7 @@ namespace Y4NGZUpgrades.Weapons
                 $"[Y4NGZRocket] seat visible={seatVisible} weapon={NetworkObjectId} peer={peer} " +
                 $"magazine={Magazine} reloading={IsReloading} sinceReload={sinceReload} " +
                 $"speed={_rocketReloadSpeed.ToString("0.00", invariant)} corrected={corrected} " +
-                (prop != null ? prop.DescribeRocketSeat() : "prop=none"));
+                (prop != null ? prop.DescribeRocketSeat(_seatRenderers) : "prop=none"));
         }
 
         private void PlayShotAudio(WeaponConfig config)
@@ -1737,6 +2097,9 @@ namespace Y4NGZUpgrades.Weapons
             if (IsExtinguisherWeapon)
                 return;
 
+            if (IsRiotShieldWeapon)
+                return;
+
             // A trigger-only weapon (#543) never spends a round, as in FireOnce.
             if (Config?.TriggerOnly != true)
                 Magazine = Mathf.Max(0, Magazine - 1);
@@ -1776,6 +2139,13 @@ namespace Y4NGZUpgrades.Weapons
             // syncInteractLRFunction is off for it, so this returns on the pressing client only.
             if (IsExtinguisherWeapon)
                 return;
+
+            if (IsRiotShieldWeapon)
+            {
+                if (!right && IsOwner && RiotShield != null)
+                    RiotShield.LocalBash();
+                return;
+            }
 
             // Trigger-only weapons (#543): no safety and no reload, so Q, E and R do nothing. The Item's
             // syncInteractLRFunction is off for them, so this returns on the pressing client only.
@@ -1856,15 +2226,17 @@ namespace Y4NGZUpgrades.Weapons
             // cylinder with no reload in flight to rebase against: rounds minted. Silent, no dry
             // click: nothing is wrong with the gun, and the wait is one round trip, capped at
             // GrabCorrectionWaitSeconds.
-            if (config.ReloadEjectsUnspent && Time.realtimeSinceStartup < _grabCorrectionDeadline)
+            bool dumps = DumpsUnspent(config);
+            if (dumps && Time.realtimeSinceStartup < _grabCorrectionDeadline)
                 return;
 
-            // Draw from the persistent per-player reserve, not the vanilla hotbar GunAmmo item.
-            // -1: already full, so silent. 0: nothing fillable from the reserve, so the dry click.
+            // Draw from the player's ammunition store (AmmoStorage: the per-player reserve, or the
+            // family's boxes in the slots), never the vanilla hotbar GunAmmo item.
+            // -1: already full, so silent. 0: nothing fillable from the store, so the dry click.
             // A dump-all weapon (#680 D11) also names the loaded rounds it ejects first.
-            int available = AmmoReserve.Get(config.AmmoType);
+            int available = AmmoStorage.Get(config.AmmoType);
             int drawn = RocketRules.ResolveReloadPlan(
-                config.MagazineSize, Magazine, config.ReloadFillsMagazine, config.ReloadEjectsUnspent,
+                config.MagazineSize, Magazine, config.ReloadFillsMagazine, dumps,
                 available, out int ejected);
             if (drawn < 0)
                 return;
@@ -1904,7 +2276,7 @@ namespace Y4NGZUpgrades.Weapons
             // reserve: ejected and uncommitted rounds stay in it, committed rounds stay loaded.
             if (ejected > 0)
             {
-                AmmoReserve.ReturnUnspent(config.AmmoType, ejected);
+                AmmoStorage.ReturnUnspent(config.AmmoType, ejected);
                 Magazine = 0;
             }
             int magazineAfter = Magazine + drawn;
@@ -1913,6 +2285,7 @@ namespace Y4NGZUpgrades.Weapons
             IsReloading = true;
             _reloadCommittedRounds = 0;
             _reloadEjectedRounds = ejected;
+            _reloadDumps = dumps;
             // Sleight of Hand (#443): fixed for the whole reload, so a rank change mid-reload
             // cannot desync the owner's beats from the remote audio.
             _reloadDurationScale = BetterArmory.LguFirearmBridge.ResolveReloadDurationScale(
@@ -1933,7 +2306,7 @@ namespace Y4NGZUpgrades.Weapons
 
             Plugin.Log?.LogInfo(
                 $"[Y4NGZNative] {config.DisplayName} reload staged {drawn} {config.AmmoType} " +
-                $"(reserve currently {available}, ejected {ejected} back to it); magazine target " +
+                $"(available {available}, ejected {ejected} back to the reserve); magazine target " +
                 $"{magazineAfter}/{config.MagazineSize}.");
         }
 
@@ -2032,6 +2405,7 @@ namespace Y4NGZUpgrades.Weapons
             _rocketReloadStartedAt = -1f;
             _reloadRoutine = null;
             _reloadEjectedRounds = 0;
+            _reloadDumps = false;
             SetBodyBool("ReloadShotgun", value: false);
             // Only the vanilla fallback brackets a reload with two clips. An authored take is the
             // whole sequence, so a finish clip on top of it would double the last beat.
@@ -2061,10 +2435,12 @@ namespace Y4NGZUpgrades.Weapons
             if (count <= 0)
                 return 0;
 
-            if (!AmmoReserve.TryConsume(config.AmmoType, count))
+            // All or nothing per beat; a short store loads what is left. A cancelled reload keeps
+            // the rounds already committed and draws nothing more.
+            if (!AmmoStorage.TryConsume(config.AmmoType, count))
             {
-                count = Mathf.Min(count, AmmoReserve.Get(config.AmmoType));
-                if (count <= 0 || !AmmoReserve.TryConsume(config.AmmoType, count))
+                count = Mathf.Min(count, AmmoStorage.Get(config.AmmoType));
+                if (count <= 0 || !AmmoStorage.TryConsume(config.AmmoType, count))
                     return 0;
             }
 
@@ -2084,6 +2460,7 @@ namespace Y4NGZUpgrades.Weapons
             // are already in the reserve and its committed rounds stay loaded. Only the tracking
             // ends here.
             _reloadEjectedRounds = 0;
+            _reloadDumps = false;
             bool cancelledRoutine = _reloadRoutine != null;
             if (cancelledRoutine)
             {
@@ -2141,6 +2518,9 @@ namespace Y4NGZUpgrades.Weapons
             if (IsExtinguisherWeapon)
                 return;
 
+            if (IsRiotShieldWeapon)
+                return;
+
             IsReloading = starting;
 
             // Every path in here supersedes whatever cue schedule is already running, and neither
@@ -2168,7 +2548,7 @@ namespace Y4NGZUpgrades.Weapons
                     roundsDrawn = Mathf.Max(1, magazineAfter - Magazine);
                 // A dump-all start leaves the cylinder empty until the commits refill it. The
                 // owner's State already carries the 0; this covers a client that missed it.
-                if (wasEmpty && config != null && config.ReloadEjectsUnspent)
+                if (wasEmpty && config != null && DumpsUnspent(config))
                     Magazine = 0;
                 // The owner's Sleight of Hand scale (#443), so this client's cues and animation
                 // end when the owner's reload does.
@@ -2346,7 +2726,7 @@ namespace Y4NGZUpgrades.Weapons
             if (!IsOwner || IsServer)
                 return;
             WeaponConfig config = Config;
-            if (config == null || !config.ReloadEjectsUnspent)
+            if (config == null || !DumpsUnspent(config))
                 return;
             _grabCorrectionDeadline = Time.realtimeSinceStartup + GrabCorrectionWaitSeconds;
         }
@@ -2373,7 +2753,7 @@ namespace Y4NGZUpgrades.Weapons
             if (IsOwner && ReloadInFlight)
             {
                 WeaponConfig config = Config;
-                if (config != null && config.ReloadEjectsUnspent)
+                if (config != null && _reloadDumps)
                 {
                     RebaseDumpReload(config, magazine);
                 }
@@ -2431,13 +2811,13 @@ namespace Y4NGZUpgrades.Weapons
             int delta = corrected - _reloadEjectedRounds;
             if (delta > 0)
             {
-                AmmoReserve.ReturnUnspent(config.AmmoType, delta);
+                AmmoStorage.ReturnUnspent(config.AmmoType, delta);
             }
             else if (delta < 0)
             {
                 int excess = -delta;
-                int fromReserve = Mathf.Min(excess, AmmoReserve.Get(config.AmmoType));
-                if (fromReserve > 0 && AmmoReserve.TryConsume(config.AmmoType, fromReserve))
+                int fromReserve = Mathf.Min(excess, AmmoStorage.Get(config.AmmoType));
+                if (fromReserve > 0 && AmmoStorage.TryConsume(config.AmmoType, fromReserve))
                     excess -= fromReserve;
                 loaded = Mathf.Max(0, loaded - excess);
             }
@@ -2451,6 +2831,12 @@ namespace Y4NGZUpgrades.Weapons
             if (lowered)
                 PublishState();
         }
+
+        /// <summary>Whether this weapon's reload ejects the loaded rounds back to the reserve first
+        /// (<see cref="WeaponConfig.ReloadEjectsUnspent"/>). Never while its family lives in the
+        /// inventory: ejected rounds cannot become an item, so the weapon tops up instead.</summary>
+        private static bool DumpsUnspent(WeaponConfig config) =>
+            StorageModeRules.ReloadDumpsUnspent(config.ReloadEjectsUnspent, AmmoStorage.UsesInventory(config.AmmoType));
 
         // -----------------------------------------------------------------------------------------
         // Save / load

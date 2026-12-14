@@ -12,7 +12,7 @@ using UnityEngine.Networking;
 namespace Y4NGZUpgrades.Weapons
 {
     /// <summary>
-    /// Builds the four ammo pickups from scratch and registers them through DawnLib. The prefab's
+    /// Builds the ammo pickups from scratch and registers them through DawnLib. The prefab's
     /// only networked behavior is vanilla <see cref="PhysicsProp"/>; identity lives on a plain
     /// <see cref="AmmoPickupItem"/> companion.
     /// </summary>
@@ -183,7 +183,11 @@ namespace Y4NGZUpgrades.Weapons
             networkObject.SceneMigrationSynchronization = true;
             networkObject.SpawnWithObservers = true;
             networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
+            // Must be false to match vanilla GrabbableObject prefabs (ShotgunItem, ShovelItem,
+            // FlashlightItem). With true, vanilla SyncShipUnlockablesClientRpc and
+            // GrabObjectClientRpc throw NotServerException on clients when reparenting locally,
+            // displacing ship pickups outside the ship on join (BetterArmory#13).
+            networkObject.AutoObjectParentSync = false;
             AssignStableNetworkHash(networkObject, config.Id);
 
             Rigidbody body = root.AddComponent<Rigidbody>();
@@ -237,6 +241,10 @@ namespace Y4NGZUpgrades.Weapons
             BuildScanNode(root, pickupCollider, config);
             AmmoPickupItem companion = root.AddComponent<AmmoPickupItem>();
             companion.ConfigId = config.Id;
+            if (config.HoldTwoHandedAnimation && visual.Renderer != null)
+                root.AddComponent<AmmoPickupTwoHandCarry>();
+            else if (config.Id == AmmoPickupCatalog.FlareId || config.Id == AmmoPickupCatalog.CryoGrenadeId)
+                root.AddComponent<AmmoPickupGrip>();
             return root;
         }
 
@@ -260,6 +268,18 @@ namespace Y4NGZUpgrades.Weapons
                     TryBuildBundledMolotovVisual(root, config, out VisualBuildResult molotov))
                 {
                     return molotov;
+                }
+
+                if (config.Id == AmmoPickupCatalog.FlareId &&
+                    TryBuildCustomThrowableVisual(root, config, FlareContentAssets.CreateWorldVisual, out VisualBuildResult flare))
+                {
+                    return flare;
+                }
+
+                if (config.Id == AmmoPickupCatalog.CryoGrenadeId &&
+                    TryBuildCustomThrowableVisual(root, config, CryoContentAssets.CreateWorldVisual, out VisualBuildResult cryo))
+                {
+                    return cryo;
                 }
 
                 string directory = WeaponAssetLoader.AssetDirectory();
@@ -302,9 +322,14 @@ namespace Y4NGZUpgrades.Weapons
                 float longest = Mathf.Max(0.00001f, WeaponAssetLoader.LongestAxis(meshBounds.size));
                 float scale = Mathf.Max(0.01f, config.TargetWorldSize) / longest;
                 visual.transform.localRotation = Quaternion.identity;
-                visual.transform.localScale = Vector3.one * scale;
+                // These three carton meshes have mirrored print on the whole UV atlas. Reflect
+                // only their visual along the long axis so the lettering reads from the outside.
+                bool carton = config.FilePrefix == "shotgun_shells" || config.FilePrefix == "pistol_rounds"
+                    || config.FilePrefix == "heavy_rounds";
+                float xScale = carton ? -scale : scale;
+                visual.transform.localScale = new Vector3(xScale, scale, scale);
                 visual.transform.localPosition = new Vector3(
-                    -meshBounds.center.x * scale,
+                    -meshBounds.center.x * xScale,
                     -meshBounds.min.y * scale + VisualFloorClearance - PickupRootGroundOffset,
                     -meshBounds.center.z * scale);
 
@@ -615,6 +640,69 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        private static bool TryBuildCustomThrowableVisual(
+            GameObject root,
+            AmmoPickupConfig config,
+            Func<Transform, GameObject> builder,
+            out VisualBuildResult result)
+        {
+            result = default;
+            GameObject visual = null;
+            try
+            {
+                visual = builder(root.transform);
+                if (visual == null)
+                    return false;
+
+                visual.name = "Y4NGZ_" + config.Id + "_Visual";
+                visual.SetActive(true);
+                StripToMeshComponents(visual);
+                foreach (Transform child in visual.GetComponentsInChildren<Transform>(true))
+                    child.gameObject.layer = root.layer;
+
+                MeshFilter[] filters = visual.GetComponentsInChildren<MeshFilter>(true);
+                MeshRenderer renderer = null;
+                foreach (MeshFilter filter in filters)
+                {
+                    MeshRenderer candidate = filter != null && filter.sharedMesh != null
+                        ? filter.GetComponent<MeshRenderer>()
+                        : null;
+                    if (candidate == null)
+                        continue;
+                    renderer = candidate;
+                    break;
+                }
+
+                if (renderer == null || !TryGetRootMeshBounds(root.transform, filters, out Bounds bounds))
+                {
+                    UnityEngine.Object.DestroyImmediate(visual);
+                    return false;
+                }
+
+                float scale = Mathf.Max(0.01f, config.TargetWorldSize) /
+                    Mathf.Max(0.00001f, WeaponAssetLoader.LongestAxis(bounds.size));
+                visual.transform.localScale *= scale;
+                TryGetRootMeshBounds(root.transform, filters, out bounds);
+
+                Vector3 shift = new Vector3(
+                    -bounds.center.x,
+                    VisualFloorClearance - PickupRootGroundOffset - bounds.min.y,
+                    -bounds.center.z);
+                visual.transform.localPosition += shift;
+                bounds.center += shift;
+
+                result = new VisualBuildResult(renderer, bounds);
+                return true;
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] {config.DisplayName} visual build failed: {e.Message}");
+                if (visual != null)
+                    UnityEngine.Object.DestroyImmediate(visual);
+                return false;
+            }
+        }
+
         /// <summary>
         /// Removes everything but Transform, MeshFilter and MeshRenderer. Immediately, not deferred:
         /// this runs inside prefab registration, and a deferred Destroy would leave a collider or a
@@ -723,6 +811,9 @@ namespace Y4NGZUpgrades.Weapons
                 item.name = "Y4NGZ_" + config.Id + "_Item";
                 item.itemName = config.DisplayName;
                 item.spawnPositionTypes = new List<ItemGroup>();
+                // SyncScrapValuesClientRpc reads both lengths even for items with a single visual.
+                item.meshVariants = Array.Empty<Mesh>();
+                item.materialVariants = Array.Empty<Material>();
                 item.twoHanded = false;
                 item.twoHandedAnimation = config.HoldTwoHandedAnimation;
                 item.canBeGrabbedBeforeGameStart = true;
@@ -757,8 +848,10 @@ namespace Y4NGZUpgrades.Weapons
                 item.floorYOffset = 0;
                 item.allowDroppingAheadOfPlayer = true;
                 item.restingRotation = Vector3.zero;
-                item.positionOffset = config.HoldPositionOffset;
-                item.rotationOffset = config.HoldRotationOffset;
+                BoxCollider box = prefab.GetComponent<BoxCollider>();
+                AmmoPickupPose.OnHolder(config, box.center, box.size, out Vector3 offset, out Quaternion rotation);
+                item.positionOffset = offset;
+                item.rotationOffset = rotation.eulerAngles;
                 item.meshOffset = false;
                 item.canBeInspected = true;
                 item.hideFlags = HideFlags.HideAndDontSave;

@@ -1080,6 +1080,39 @@ namespace Y4NGZUpgrades.Weapons
         /// same axis (<see cref="ServerWorldContact"/>), on its own: it never arms or moves the
         /// damage gate, nothing in it stops or delays a cut, and a cut that throws does not cost it.
         /// </summary>
+        /// <summary>Creature/player cut forgiveness (BetterArmory#11): pulls the bar capsule back
+        /// toward the eye so point-blank enemies right in front of the player are never in a dead zone,
+        /// extends the reach slightly to match melee combat spacing, and widens the creature overlap
+        /// radius while keeping world-surface contacts on the exact visible bar.</summary>
+        private const float CreatureCutMinRadiusMetres = 0.35f;
+        private const float CreatureCutTipExtendMetres = 0.30f;
+        private const float CreatureCutMinBaseDepthMetres = 0.20f;
+        private const float CreatureCutViewFallbackEndDepthMetres = 1.65f;
+        private const float PointBlankOcclusionSkipMetres = 0.45f;
+
+        private static void ResolveCreatureCutCapsule(
+            in CutAxis axis, float baseRadius, out Vector3 start, out Vector3 end, out float effectiveRadius)
+        {
+            effectiveRadius = Mathf.Max(baseRadius, CreatureCutMinRadiusMetres);
+            start = axis.Start;
+            end = axis.End;
+            Vector3 bar = end - start;
+            float len = bar.magnitude;
+            if (len > 1e-4f)
+            {
+                Vector3 dir = bar / len;
+                end += dir * CreatureCutTipExtendMetres;
+                float startDepth = DepthAlongView(in axis, start);
+                if (startDepth > CreatureCutMinBaseDepthMetres)
+                {
+                    float pullBack = Mathf.Min(startDepth - CreatureCutMinBaseDepthMetres, 0.65f);
+                    Vector3 pulled = start - dir * pullBack;
+                    if (DepthAlongView(in axis, pulled) >= 0.05f)
+                        start = pulled;
+                }
+            }
+        }
+
         private void ServerDamageTick(PlayerControllerB holder, bool isLocalHolder, float now, bool probeDamage, bool worldTick)
         {
             if (holder == null)
@@ -1102,11 +1135,15 @@ namespace Y4NGZUpgrades.Weapons
 
                 int enemyMask = EnemiesLayerMask();
                 int playerMask = StartOfRound.Instance != null ? StartOfRound.Instance.playersMask : 0;
+                int sweepMask = enemyMask | playerMask | MapHazardsLayerMask();
                 // A world pass alone queries nothing here: the cut loop below then has no candidate.
                 if (probeDamage)
+                {
+                    ResolveCreatureCutCapsule(in axis, radius, out Vector3 cutStart, out Vector3 cutEnd, out float cutRadius);
                     count = Physics.OverlapCapsuleNonAlloc(
-                        axis.Start, axis.End, radius, SweepColliders, enemyMask | playerMask | MapHazardsLayerMask(),
+                        cutStart, cutEnd, cutRadius, SweepColliders, sweepMask,
                         QueryTriggerInteraction.Collide);
+                }
 
                 TickEnemies.Clear();
                 TickPlayers.Clear();
@@ -1154,6 +1191,36 @@ namespace Y4NGZUpgrades.Weapons
 
                     if (TouchDamageable(collider, holder, in axis, tuning.DamageTickInterval, now))
                         struck = true;
+                }
+
+                // If the hip-offset bar capsule missed creatures (e.g., short enemies like Hoarding Bugs
+                // or Snare Fleas right under the crosshair, or enemies slightly above the bar), sweep a
+                // view-centered forward capsule so aiming directly at an enemy reliably cuts it (BetterArmory#11).
+                if (probeDamage && TickEnemies.Count == 0 && tuning.EnemyDamagePerTick > 0 && axis.Forward.sqrMagnitude > 1e-6f)
+                {
+                    Vector3 fwd = axis.Forward.normalized;
+                    Vector3 viewStart = axis.Eye + fwd * CreatureCutMinBaseDepthMetres;
+                    Vector3 viewEnd = axis.Eye + fwd * CreatureCutViewFallbackEndDepthMetres;
+                    int viewCount = Physics.OverlapCapsuleNonAlloc(
+                        viewStart, viewEnd, CreatureCutMinRadiusMetres, SweepColliders, enemyMask,
+                        QueryTriggerInteraction.Collide);
+                    count = Mathf.Max(count, viewCount);
+                    for (int i = 0; i < viewCount; i++)
+                    {
+                        Collider collider = SweepColliders[i];
+                        SweepColliders[i] = null;
+                        if (collider == null)
+                            continue;
+
+                        EnemyAI enemy = FlamethrowerStreamDriver.ResolveEnemyFromCollider(collider);
+                        if (enemy != null
+                            && CutEnemy(collider, enemy, holder, in axis, tuning.EnemyDamagePerTick,
+                                tuning.DamageTickInterval, now))
+                        {
+                            _revCuts++;
+                            struck = true;
+                        }
+                    }
                 }
 
                 if (probeDamage)
@@ -1217,7 +1284,9 @@ namespace Y4NGZUpgrades.Weapons
             if (!IsAheadOfEye(in axis, contact))
                 return false;
             // The raycast is the dearest check, so it runs last (ClassifyEnemy's Occluded).
-            if (FlamethrowerStreamDriver.IsWorldOccluded(eye, contact, enemy))
+            // Skip world occlusion when point-blank (matching vanilla Shovel.cs:186).
+            if (Vector3.Distance(eye, contact) > PointBlankOcclusionSkipMetres
+                && FlamethrowerStreamDriver.IsWorldOccluded(eye, contact, enemy))
                 return false;
 
             TickEnemies.Add(enemy);
@@ -1289,7 +1358,8 @@ namespace Y4NGZUpgrades.Weapons
             if (!IsAheadOfEye(in axis, contact))
                 return false;
             // The raycast is the dearest check, so it runs last (ClassifyPlayer's Occluded).
-            if (FlamethrowerStreamDriver.IsWorldOccluded(eye, contact, null))
+            if (Vector3.Distance(eye, contact) > PointBlankOcclusionSkipMetres
+                && FlamethrowerStreamDriver.IsWorldOccluded(eye, contact, null))
                 return false;
 
             TickPlayers.Add(player);
@@ -1628,8 +1698,9 @@ namespace Y4NGZUpgrades.Weapons
             int count = 0;
             try
             {
+                ResolveCreatureCutCapsule(in axis, radius, out Vector3 cutStart, out Vector3 cutEnd, out float cutRadius);
                 count = Physics.OverlapCapsuleNonAlloc(
-                    axis.Start, axis.End, radius, SweepColliders, enemyMask | playerMask | MapHazardsLayerMask(),
+                    cutStart, cutEnd, cutRadius, SweepColliders, enemyMask | playerMask | MapHazardsLayerMask(),
                     QueryTriggerInteraction.Collide);
                 for (int i = 0; i < count; i++)
                 {
@@ -2601,7 +2672,11 @@ namespace Y4NGZUpgrades.Weapons
                 worldBarFound = TryResolveWorldBar(search, out Vector3 worldBase, out Vector3 worldTip);
                 if (search && !worldBarFound)
                     _nextWorldBarSearchAt = now + Mathf.Max(interval, ChainsawRules.MinTickIntervalSeconds);
-                worldBar = worldBarFound && TryBarCutCapsule(worldBase, worldTip, tipPad, out start, out end);
+                worldBar = worldBarFound
+                    && TryBarCutCapsule(worldBase, worldTip, tipPad, out start, out end)
+                    && ChainsawCutAxisRules.IsWorldBarUsableForCut(
+                        eye.x, eye.y, eye.z, forward.x, forward.y, forward.z,
+                        start.x, start.y, start.z, end.x, end.y, end.z);
             }
 
             ChainsawCutAxisSource source = ChainsawCutAxisRules.SelectCutAxisSource(holderIsLocal, fpBar, ownerPose, worldBar);
@@ -2945,9 +3020,9 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (_enemiesLayerMask == 0)
             {
-                _enemiesLayerMask = LayerMask.GetMask("Enemies");
+                _enemiesLayerMask = LayerMask.GetMask("Enemies", "EnemiesNotRendered");
                 if (_enemiesLayerMask == 0)
-                    _enemiesLayerMask = 1 << 19;
+                    _enemiesLayerMask = (1 << 19) | (1 << 23);
             }
             return _enemiesLayerMask;
         }

@@ -623,17 +623,18 @@ namespace Y4NGZUpgrades.Weapons
 
         // Config ranges and defaults, applied when the config is read and again where used.
         internal const float MinChargeSeconds = 1f, MaxChargeSeconds = 120f, DefaultChargeSeconds = 12f;
-        internal const float MinRangeMetres = 2f, MaxRangeMetres = 12f, DefaultRangeMetres = 8f;
+        internal const float MinRangeMetres = 2f, MaxRangeMetres = 12f, DefaultRangeMetres = 8.5f;
         internal const float MinSlowMultiplier = 0.1f, MaxSlowMultiplier = 1f, DefaultSlowMultiplier = 0.5f;
         internal const float MinSlowSeconds = 0.5f, MaxSlowSeconds = 15f, DefaultSlowSeconds = 3f;
 
         /// <summary>Seconds a spray hit keeps a target from being set alight again. Not a config key.</summary>
         internal const float DouseSeconds = 3f;
 
-        /// <summary>The flame thrower's cone (<c>FlamethrowerStreamDriver.MuzzleRadius</c> and
-        /// <c>EndRadius</c>, at its 8 m). The end radius scales with the configured range, so the
-        /// cone keeps the flame thrower's angle; see <see cref="EndRadiusFor"/>.</summary>
-        internal const float MuzzleRadius = 0.2f, EndRadius = 0.9f;
+        /// <summary>Wider billowing extinguisher cone: starts at 0.25 m and opens to 1.45 m at the
+        /// 8 m reference range, scaling proportionally with configured range (<see cref="EndRadiusFor"/>),
+        /// plus a 0.35 m point-blank tolerance behind the muzzle so lunging enemies cannot slip past it.</summary>
+        internal const float MuzzleRadius = 0.25f, EndRadius = 1.45f;
+        internal const float PointBlankTolerance = 0.35f;
 
         /// <summary>The flame thrower's tank-swap take (<c>flamethrower_reload_tank_swap.ogg</c>): its
         /// last sound ends this far into the clip (#680; doc 26).</summary>
@@ -655,9 +656,8 @@ namespace Y4NGZUpgrades.Weapons
             return Math.Min(Math.Max(delaySeconds, 0f), latest);
         }
 
-        /// <summary>Seconds between host sweeps of the cone: the flame thrower's
-        /// <c>DamageScanInterval</c>.</summary>
-        internal const float SweepIntervalSeconds = 0.25f;
+        /// <summary>Seconds between host sweeps of the cone (fast sweep for wide billowing coverage).</summary>
+        internal const float SweepIntervalSeconds = 0.15f;
 
         /// <summary>The holder sends Aim this often while spraying; the server stops a spray that has
         /// heard none for <see cref="AimTimeoutSeconds"/>, and refuses a start sooner than
@@ -699,11 +699,52 @@ namespace Y4NGZUpgrades.Weapons
         // DisplayStatusEffect every frame). The host decides who and until when; only the victim's
         // client presents it.
 
-        /// <summary>Server to the victim's client only: one blind.</summary>
-        internal const string BlindMessage = "Y4NGZ_Extinguisher_Blind_v1";
-        /// <summary>Blind: ulong victimClientId (<c>actualClientId</c>) at 0, float expiryServerTime at
-        /// 8, both little-endian; see <see cref="EncodeBlindPayload"/>.</summary>
-        internal const int BlindPayloadBytes = 12;
+        /// <summary>Server to the victim's client only: one blind with spray source world position
+        /// for Y4NGZUI directional visor bloom.</summary>
+        internal const string BlindMessage = "Y4NGZ_Extinguisher_Blind_v2";
+        /// <summary>Blind v2: ulong victimClientId (0), float expiryServerTime (8), float source.xyz (12..23),
+        /// all little-endian; see <see cref="EncodeBlindPayload"/>.</summary>
+        internal const int BlindPayloadBytes = 24;
+
+        /// <summary>Server to all clients: one monster blinded by spray (breaks visual LOS).</summary>
+        internal const string MonsterBlindMessage = "Y4NGZ_Extinguisher_MonsterBlind_v1";
+        /// <summary>Monster blind: ulong enemyNetworkObjectId (0), float expiryServerTime (8).</summary>
+        internal const int MonsterBlindPayloadBytes = 12;
+        internal const float MinMonsterBlindSeconds = 0.5f, MaxMonsterBlindSeconds = 12f, DefaultMonsterBlindSeconds = 3.5f;
+        internal const float MinMonsterBlindResendSeconds = 0.2f;
+
+        internal static float ClampMonsterBlindSeconds(float v) =>
+            IsFinite(v) ? Clamp(v, MinMonsterBlindSeconds, MaxMonsterBlindSeconds, DefaultMonsterBlindSeconds) : DefaultMonsterBlindSeconds;
+
+        internal static bool EncodeMonsterBlindPayload(byte[] destination, ulong enemyNetworkObjectId, float expiryServerTime)
+        {
+            if (destination == null || destination.Length < MonsterBlindPayloadBytes || enemyNetworkObjectId == 0UL || !IsFinite(expiryServerTime))
+                return false;
+
+            Span<byte> block = new Span<byte>(destination, 0, MonsterBlindPayloadBytes);
+            BinaryPrimitives.WriteUInt64LittleEndian(block, enemyNetworkObjectId);
+            BinaryPrimitives.WriteInt32LittleEndian(block.Slice(8), BitConverter.SingleToInt32Bits(expiryServerTime));
+            return true;
+        }
+
+        internal static bool TryDecodeMonsterBlindPayload(
+            byte[] source, int length, out ulong enemyNetworkObjectId, out float expiryServerTime)
+        {
+            enemyNetworkObjectId = 0UL;
+            expiryServerTime = 0f;
+            if (source == null || length != MonsterBlindPayloadBytes || source.Length < MonsterBlindPayloadBytes)
+                return false;
+
+            ReadOnlySpan<byte> block = new ReadOnlySpan<byte>(source, 0, MonsterBlindPayloadBytes);
+            ulong id = BinaryPrimitives.ReadUInt64LittleEndian(block);
+            float expiry = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(block.Slice(8)));
+            if (id == 0UL || !IsFinite(expiry))
+                return false;
+
+            enemyNetworkObjectId = id;
+            expiryServerTime = expiry;
+            return true;
+        }
 
         /// <summary>Range and default of the <c>Blind Seconds</c> key.</summary>
         internal const float BlindSecondsMin = 0.5f, BlindSecondsMax = 10f, DefaultBlindSeconds = 1f;
@@ -747,40 +788,55 @@ namespace Y4NGZUpgrades.Weapons
             return BlindTargetVerdict.Accept;
         }
 
-        /// <summary>Writes one Blind payload into the first <see cref="BlindPayloadBytes"/> of
-        /// <paramref name="destination"/>; false, writing nothing, when it is null or shorter. The
-        /// float crosses as its bit pattern.</summary>
-        internal static bool EncodeBlindPayload(byte[] destination, ulong victimClientId, float expiryServerTime)
+        /// <summary>Writes one Blind v2 payload into the first <see cref="BlindPayloadBytes"/> of
+        /// <paramref name="destination"/>; false, writing nothing, when it is null, shorter, or non-finite.</summary>
+        internal static bool EncodeBlindPayload(
+            byte[] destination, ulong victimClientId, float expiryServerTime, ExtinguisherVec3 sourceWorld = default)
         {
-            if (destination == null || destination.Length < BlindPayloadBytes)
+            if (destination == null || destination.Length < BlindPayloadBytes
+                || !IsFinite(expiryServerTime) || !sourceWorld.IsFinite)
                 return false;
 
             Span<byte> block = new Span<byte>(destination, 0, BlindPayloadBytes);
             BinaryPrimitives.WriteUInt64LittleEndian(block, victimClientId);
             BinaryPrimitives.WriteInt32LittleEndian(block.Slice(8), BitConverter.SingleToInt32Bits(expiryServerTime));
+            BinaryPrimitives.WriteInt32LittleEndian(block.Slice(12), BitConverter.SingleToInt32Bits(sourceWorld.X));
+            BinaryPrimitives.WriteInt32LittleEndian(block.Slice(16), BitConverter.SingleToInt32Bits(sourceWorld.Y));
+            BinaryPrimitives.WriteInt32LittleEndian(block.Slice(20), BitConverter.SingleToInt32Bits(sourceWorld.Z));
             return true;
         }
 
-        /// <summary>Reads one Blind payload of <paramref name="length"/> bytes. False, with both outs
-        /// zero, unless <paramref name="length"/> is exactly <see cref="BlindPayloadBytes"/>,
-        /// <paramref name="source"/> holds that many and the expiry is finite.</summary>
+        /// <summary>Reads one Blind v2 payload of <paramref name="length"/> bytes.</summary>
         internal static bool TryDecodeBlindPayload(
-            byte[] source, int length, out ulong victimClientId, out float expiryServerTime)
+            byte[] source, int length, out ulong victimClientId, out float expiryServerTime, out ExtinguisherVec3 sourceWorld)
         {
             victimClientId = 0UL;
             expiryServerTime = 0f;
+            sourceWorld = default;
             if (source == null || length != BlindPayloadBytes || source.Length < BlindPayloadBytes)
                 return false;
 
             ReadOnlySpan<byte> block = new ReadOnlySpan<byte>(source, 0, BlindPayloadBytes);
             ulong victim = BinaryPrimitives.ReadUInt64LittleEndian(block);
             float expiry = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(block.Slice(8)));
-            if (!IsFinite(expiry))
+            float sx = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(block.Slice(12)));
+            float sy = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(block.Slice(16)));
+            float sz = BitConverter.Int32BitsToSingle(BinaryPrimitives.ReadInt32LittleEndian(block.Slice(20)));
+            var pos = new ExtinguisherVec3(sx, sy, sz);
+            if (!IsFinite(expiry) || !pos.IsFinite)
                 return false;
 
             victimClientId = victim;
             expiryServerTime = expiry;
+            sourceWorld = pos;
             return true;
+        }
+
+        /// <summary>Convenience overload ignoring the source world position.</summary>
+        internal static bool TryDecodeBlindPayload(
+            byte[] source, int length, out ulong victimClientId, out float expiryServerTime)
+        {
+            return TryDecodeBlindPayload(source, length, out victimClientId, out expiryServerTime, out _);
         }
 
         /// <summary>The range <see cref="EndRadius"/> was measured at: the flame thrower's.</summary>
@@ -818,18 +874,18 @@ namespace Y4NGZUpgrades.Weapons
         internal const float SprayFollowsNozzleMin = 0f, SprayFollowsNozzleMax = 1f, DefaultSprayFollowsNozzle = 0.25f;
 
         /// <summary>The cloud's start size range in metres, at density 1.</summary>
-        internal const float CloudStartSizeMin = 0.35f, CloudStartSizeMax = 0.7f;
+        internal const float CloudStartSizeMin = 0.45f, CloudStartSizeMax = 0.85f;
 
-        /// <summary>The cloud's start colour is random between these two (soft white and a cool grey).</summary>
-        internal static readonly ExtinguisherRgba CloudStartColorA = new ExtinguisherRgba(0.94f, 0.95f, 0.97f, 0.75f);
-        internal static readonly ExtinguisherRgba CloudStartColorB = new ExtinguisherRgba(0.80f, 0.82f, 0.86f, 0.60f);
+        // Cool grey for the visible spray and residual puffs. Shaders reading vertex colour
+        // also get the lifetime fade. HDRP/Unlit reads a single tint from the material.
+        internal static readonly ExtinguisherRgba CloudStartColorA = new ExtinguisherRgba(0.38f, 0.41f, 0.45f, 0.14f);
+        internal static readonly ExtinguisherRgba CloudStartColorB = new ExtinguisherRgba(0.29f, 0.32f, 0.36f, 0.09f);
+        internal const float CloudMaterialAlpha = 0.085f;
 
-        /// <summary>
-        /// The real tint of the cloud's and veil's material (<c>_UnlitColor</c> of the vanilla HDRP/Unlit
-        /// additive Steam material, which ignores particle colour): rgb of <see cref="CloudStartColorA"/> and
-        /// these alphas (vanilla: 0.877, 0.855, 0.840 at alpha 0.0706).
-        /// </summary>
-        internal const float CloudMaterialAlpha = 0.16f, VeilMaterialAlpha = 0.05f;
+        // The status marker and local blindness veil keep their original additive look.
+        internal static readonly ExtinguisherRgba MistStartColorA = new ExtinguisherRgba(0.94f, 0.95f, 0.97f, 0.78f);
+        internal static readonly ExtinguisherRgba MistStartColorB = new ExtinguisherRgba(0.80f, 0.82f, 0.86f, 0.62f);
+        internal const float MistMaterialAlpha = 0.19f, VeilMaterialAlpha = 0.05f;
 
         /// <summary>The cloud's colour over lifetime is white; its alpha keys fade the cloud only on shaders that read
         /// vertex colour (the fallback built-in shaders). On the HDRP/Unlit clone the size curve's shrink to 0 does it.</summary>
@@ -840,11 +896,21 @@ namespace Y4NGZUpgrades.Weapons
         };
 
         /// <summary>Particles per second and the particle cap at density 1.</summary>
-        internal const float CloudBaseRate = 220f;
-        internal const int CloudBaseMaxParticles = 600;
+        internal const float CloudBaseRate = 260f;
+        internal const int CloudBaseMaxParticles = 750;
 
-        /// <summary>The drawn cone is this much wider than the hit cone, so the cloud reads as a plume.</summary>
-        internal const float CloudConeWidening = 1.5f;
+        /// <summary>The drawn cone is this much wider than the hit cone, so the cloud reads as a wide billowing plume.</summary>
+        internal const float CloudConeWidening = 1.65f;
+
+        /// <summary>Lingering vanilla-steam puff banks spawned along the spray / against surfaces.</summary>
+        internal const float LingeringCloudSpawnIntervalSeconds = 0.22f;
+        internal const float LingeringCloudEmitSeconds = 0.55f;
+        internal const float LingeringCloudLifetimeMin = 2.2f;
+        internal const float LingeringCloudLifetimeMax = 3.0f;
+        internal const float LingeringCloudRadius = 1.2f;
+        internal const int LingeringCloudMaxLive = 20;
+        internal const float LingeringCloudBaseRate = 24f;
+        internal const int LingeringCloudMaxParticles = 36;
 
         /// <summary>The size-over-lifetime multiplier at birth; it grows to <see cref="CloudSizeGrowth"/> (see <see cref="CloudSizeOverLifetime"/>).</summary>
         internal const float CloudSizeBirthScale = 0.5f;
@@ -1030,10 +1096,11 @@ namespace Y4NGZUpgrades.Weapons
             float reach = ClampRangeMetres(range);
             ExtinguisherVec3 delta = ExtinguisherVec3.Sub(point, origin);
             float along = ExtinguisherVec3.Dot(delta, dir);
-            if (!(along >= 0f) || along > reach)
+            if (!(along >= -PointBlankTolerance) || along > reach)
                 return false;
 
-            float radius = MuzzleRadius + (EndRadiusFor(reach) - MuzzleRadius) * (along / reach);
+            float alongClamped = along < 0f ? 0f : along;
+            float radius = MuzzleRadius + (EndRadiusFor(reach) - MuzzleRadius) * (alongClamped / reach);
             ExtinguisherVec3 lateral = ExtinguisherVec3.Sub(delta, ExtinguisherVec3.Scale(dir, along));
             return lateral.SqrMagnitude <= radius * radius;
         }
@@ -1229,5 +1296,96 @@ namespace Y4NGZUpgrades.Weapons
                 return min;
             return value > max ? max : value;
         }
+    }
+
+    /// <summary>Host-only table of monsters blinded by Fire Extinguisher spray (pure BCL).</summary>
+    internal sealed class HostMonsterBlindTable
+    {
+        private struct Entry
+        {
+            public float Expiry;
+            public bool Sent;
+            public float SentExpiry;
+        }
+
+        private readonly Dictionary<ulong, Entry> _entries = new Dictionary<ulong, Entry>();
+        private readonly List<ulong> _pruned = new List<ulong>();
+
+        internal int Count => _entries.Count;
+
+        internal bool Mark(ulong enemyId, float now, float seconds, out float expiry)
+        {
+            if (enemyId == 0UL || !ExtinguisherRules.IsFinite(now))
+            {
+                expiry = 0f;
+                return false;
+            }
+
+            float marked = now + ExtinguisherRules.ClampMonsterBlindSeconds(seconds);
+            bool known = _entries.TryGetValue(enemyId, out Entry entry);
+            if (!known || marked > entry.Expiry)
+                entry.Expiry = marked;
+            expiry = entry.Expiry;
+
+            bool due = !entry.Sent || entry.Expiry - entry.SentExpiry >= ExtinguisherRules.MinMonsterBlindResendSeconds;
+            if (due)
+            {
+                entry.Sent = true;
+                entry.SentExpiry = entry.Expiry;
+            }
+
+            _entries[enemyId] = entry;
+            return due;
+        }
+
+        internal void Prune(float now)
+        {
+            if (_entries.Count == 0)
+                return;
+            _pruned.Clear();
+            foreach (KeyValuePair<ulong, Entry> pair in _entries)
+            {
+                if (!(now < pair.Value.Expiry))
+                    _pruned.Add(pair.Key);
+            }
+            for (int i = 0; i < _pruned.Count; i++)
+                _entries.Remove(_pruned[i]);
+            _pruned.Clear();
+        }
+
+        internal void Clear() => _entries.Clear();
+    }
+
+    /// <summary>Peer-side table of currently blinded monsters (every peer receives broadcasts).</summary>
+    internal sealed class PeerMonsterBlindTable
+    {
+        private readonly Dictionary<ulong, float> _expiries = new Dictionary<ulong, float>();
+
+        internal int Count => _expiries.Count;
+
+        internal bool Apply(ulong enemyId, float expiry, float now)
+        {
+            if (enemyId == 0UL || !ExtinguisherRules.IsFinite(expiry) || !ExtinguisherRules.IsFinite(now) || !(expiry > now))
+                return false;
+            float clamped = Math.Min(expiry, now + ExtinguisherRules.MaxMonsterBlindSeconds + 1f);
+            if (_expiries.TryGetValue(enemyId, out float existing) && !(clamped > existing))
+                return true;
+            _expiries[enemyId] = clamped;
+            return true;
+        }
+
+        internal bool IsBlinded(ulong enemyId, float now) =>
+            enemyId != 0UL && _expiries.TryGetValue(enemyId, out float expiry) && now < expiry;
+
+        internal void CopyIdsTo(List<ulong> destination)
+        {
+            destination.Clear();
+            foreach (ulong id in _expiries.Keys)
+                destination.Add(id);
+        }
+
+        internal void Remove(ulong enemyId) => _expiries.Remove(enemyId);
+
+        internal void Clear() => _expiries.Clear();
     }
 }

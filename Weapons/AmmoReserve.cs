@@ -73,6 +73,18 @@ namespace Y4NGZUpgrades.Weapons
         /// <see cref="smallCaliberRounds"/>. The name is the JSON key and is never renamed.</summary>
         public int molotovs;
 
+        /// <summary>Road Flare throwable reserve.</summary>
+        public int flares;
+
+        /// <summary>Cryo Grenade throwable reserve.</summary>
+        public int cryoGrenades;
+
+        /// <summary>40mm Grenade Rounds reserve for the MGL-6 Grenade Launcher.</summary>
+        public int grenadeRounds;
+
+        /// <summary>Snare Cartridges reserve for the Net Gun.</summary>
+        public int netCartridges;
+
         public int Get(WeaponAmmoType t)
         {
             switch (t)
@@ -84,6 +96,10 @@ namespace Y4NGZUpgrades.Weapons
                 case WeaponAmmoType.HeavyCaliberRounds: return heavyRounds;
                 case WeaponAmmoType.Rockets: return rockets;
                 case WeaponAmmoType.Molotovs: return molotovs;
+                case WeaponAmmoType.Flares: return flares;
+                case WeaponAmmoType.CryoGrenades: return cryoGrenades;
+                case WeaponAmmoType.GrenadeRounds: return grenadeRounds;
+                case WeaponAmmoType.NetCartridges: return netCartridges;
                 default: return 0;
             }
         }
@@ -102,6 +118,10 @@ namespace Y4NGZUpgrades.Weapons
                 case WeaponAmmoType.HeavyCaliberRounds: heavyRounds = v; break;
                 case WeaponAmmoType.Rockets: rockets = v; break;
                 case WeaponAmmoType.Molotovs: molotovs = v; break;
+                case WeaponAmmoType.Flares: flares = v; break;
+                case WeaponAmmoType.CryoGrenades: cryoGrenades = v; break;
+                case WeaponAmmoType.GrenadeRounds: grenadeRounds = v; break;
+                case WeaponAmmoType.NetCartridges: netCartridges = v; break;
             }
         }
     }
@@ -266,7 +286,15 @@ namespace Y4NGZUpgrades.Weapons
             if (amount <= 0)
                 return;
 
-            AmmoReserveData d = Load();
+            ReturnUnspentTo(Load(), t, amount);
+        }
+
+        // Disconnect runs after the game may have lost its save identity. Return the
+        // debit only to its original reserve, without resolving a new key or buffer.
+        internal static void ReturnUnspentTo(AmmoReserveData d, WeaponAmmoType t, int amount)
+        {
+            if (amount <= 0 || d == null || !ReferenceEquals(d, _data))
+                return;
             d.Set(t, (int)Math.Min(int.MaxValue, (long)d.Get(t) + amount));
             Save();
             Changed?.Invoke();
@@ -761,6 +789,9 @@ namespace Y4NGZUpgrades.Weapons
         /// family's starting reserve is zero — otherwise turning the setting on later would top up
         /// a save that is already mid-run, which is the one thing "starting" rules out.
         ///
+        /// A family kept as inventory items at that first load (<see cref="AmmoStorage.UsesInventory"/>)
+        /// gets nothing: its reserve stays exactly as the file holds it, and the save is still marked.
+        ///
         /// Runs inside <see cref="Load"/> beside <see cref="MigrateRetiredFamilies"/> and for the
         /// same reason: <see cref="Save"/> needs <c>_data</c> and <c>_key</c> both set, so a grant
         /// made any earlier would apply in memory and never persist.
@@ -779,7 +810,7 @@ namespace Y4NGZUpgrades.Weapons
                     continue;
 
                 int amount = ArmoryContentConfig.StartingReserve(pickup.AmmoType);
-                if (amount <= 0)
+                if (amount <= 0 || AmmoStorage.UsesInventory(pickup.AmmoType))
                     continue;
 
                 // Set, not add: this is the save's opening balance. It is raised to the starting

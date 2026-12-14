@@ -52,6 +52,8 @@ namespace Y4NGZUpgrades.Weapons
 
         internal bool Released => _releasedAt >= 0f;
 
+        internal Transform HandProp => _throwable != null ? _throwable.transform : null;
+
         /// <summary>
         /// Starts the pack in its Hold and mounts the props; null with the reason when the pack is
         /// not shipped, fails to register or the body is busy (the caller falls back to vanilla).
@@ -75,11 +77,13 @@ namespace Y4NGZUpgrades.Weapons
             return presentation;
         }
 
-        /// <summary>The molotov's rag catches at the thrower's ignite beat.</summary>
+        /// <summary>Light the mounted prop at the thrower's ignite beat.</summary>
         internal void Ignite()
         {
             if (_kind == ThrowableKind.Molotov && _throwable != null)
                 MolotovProjectile.LightRag(_throwable.transform);
+            else if (_kind == ThrowableKind.Flare && _throwable != null)
+                FlareContentAssets.IgniteInHand(_throwable.transform);
         }
 
         /// <summary>The thrower released: plays the Throw; <see cref="Tick"/> hides the throwable on
@@ -141,15 +145,21 @@ namespace Y4NGZUpgrades.Weapons
             WeaponThirdPersonAnimation.StopThrowable(_handle, ThrowableIdFor(_kind), natural);
             _handle = InteractionAnimationHandle.Empty;
             if (_throwable != null)
+            {
+                _throwable.SetActive(false);
                 Object.Destroy(_throwable);
+            }
             _throwable = null;
             if (_lighter != null)
+            {
+                _lighter.SetActive(false);
                 Object.Destroy(_lighter);
+            }
             _lighter = null;
         }
 
         private static string ThrowableIdFor(ThrowableKind kind) =>
-            kind == ThrowableKind.Molotov ? AmmoPickupCatalog.MolotovId : AmmoPickupCatalog.GrenadeId;
+            ThrowableBodyThrowRules.UsesLighter(kind) ? AmmoPickupCatalog.MolotovId : AmmoPickupCatalog.GrenadeId;
 
         /// <summary>The body's throwing hand (hand.R), the bone the thrown prop is mounted on; the
         /// local release reads it while the first-person arms are hidden. Null without a body.</summary>
@@ -167,9 +177,17 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             int layer = player.thisPlayerModel != null ? player.thisPlayerModel.gameObject.layer : rightHand.gameObject.layer;
-            if (_kind == ThrowableKind.Molotov)
+            if (ThrowableBodyThrowRules.UsesLighter(_kind))
             {
-                _throwable = Seat(MolotovContentAssets.CreateWorldVisual(rightHand), BottleSeatPosition, BottleSeatRotation, layer);
+                if (_kind == ThrowableKind.Flare)
+                    _throwable = SeatFlare(rightHand, BottleSeatPosition + BottleSeatRotation * BottleGrip,
+                        BottleSeatRotation, layer);
+                else
+                {
+                    _throwable = Seat(MolotovContentAssets.CreateWorldVisual(rightHand), BottleSeatPosition, BottleSeatRotation, layer);
+                    if (_throwable != null)
+                        MatchBottleSize(_throwable.transform);
+                }
                 Transform leftHand = FindHand(body, LeftHandPath, "hand.L");
                 GameObject lighterPrefab = MolotovContentAssets.LoadLighterPrefab();
                 if (leftHand != null && lighterPrefab != null)
@@ -179,10 +197,82 @@ namespace Y4NGZUpgrades.Weapons
                     _lighter = Seat(lighter, LighterSeatPosition, LighterSeatRotation, layer);
                 }
             }
+            else if (_kind == ThrowableKind.CryoGrenade)
+            {
+                _throwable = SeatCryo(rightHand, GrenadeSeatPosition, GrenadeSeatRotation, layer);
+            }
             else
             {
                 _throwable = Seat(GrenadeContentAssets.CreateWorldVisual(rightHand), GrenadeSeatPosition, GrenadeSeatRotation, layer);
             }
+        }
+
+        // Both bottle prefabs use the same 23 cm +Y mesh, but the FP manifest and the
+        // body seat supply different scales. Match the pickup's height in world space,
+        // keeping the grip at the lower body of the bottle instead of moving its base.
+        internal static void MatchBottleSize(Transform prop)
+        {
+            MeshFilter bottle = prop != null ? prop.GetComponentInChildren<MeshFilter>(true) : null;
+            if (bottle == null || bottle.sharedMesh == null)
+                return;
+            Bounds bounds = bottle.sharedMesh.bounds;
+            Transform model = bottle.transform;
+            float height = model.TransformVector(Vector3.up * bounds.size.y).magnitude;
+            if (height < 1e-4f)
+                return;
+            Vector3 contact = Vector3.up * (bounds.min.y + bounds.size.y * 0.37f);
+            Vector3 grip = model.TransformPoint(contact);
+            prop.localScale *= AmmoPickupCatalog.Molotov.TargetWorldSize / height;
+            prop.position += grip - model.TransformPoint(contact);
+        }
+
+        // The baked lighter touches RagFlame at the ignition beat. Aim the tube
+        // from the grip at that contact, preserving the wrist and lighter curves.
+        private static readonly Vector3 BottleGrip = Vector3.up * (0.23f * 0.37f);
+        private static readonly Vector3 RagContact = new Vector3(0.0004f, 0.1928f, -0.0262f);
+
+        private static GameObject SeatFlare(Transform parent, Vector3 grip, Quaternion rotation, int layer)
+        {
+            GameObject tube = FlareContentAssets.CreateWorldVisual(parent, out bool alongZ);
+            Vector3 reach = (RagContact - BottleGrip) * (AmmoPickupCatalog.Molotov.TargetWorldSize / 0.23f);
+            Vector3 axis = alongZ ? Vector3.forward : Vector3.up;
+            Quaternion seat = rotation * Quaternion.FromToRotation(axis, reach);
+            Vector3 position = grip + rotation * reach - seat * axis * FlareContentAssets.TipOffset;
+            return Seat(tube, position, seat, layer);
+        }
+
+        internal static Transform ReplaceBottleWithFlare(Transform anchor)
+        {
+            if (anchor == null)
+                return null;
+            MatchBottleSize(anchor);
+            Renderer[] originals = anchor.GetComponentsInChildren<Renderer>(true);
+            GameObject tube = SeatFlare(anchor, BottleGrip * anchor.lossyScale.x,
+                Quaternion.identity, anchor.gameObject.layer);
+            foreach (Renderer original in originals)
+                original.forceRenderingOff = true;
+            return tube != null ? tube.transform : null;
+        }
+
+        internal static Transform ReplaceGrenadeWithCryo(Transform anchor)
+        {
+            if (anchor == null)
+                return null;
+            Renderer[] originals = anchor.GetComponentsInChildren<Renderer>(true);
+            GameObject replacement = SeatCryo(anchor, Vector3.zero,
+                Quaternion.Euler(0f, 0f, 90f), anchor.gameObject.layer);
+            if (replacement != null)
+                foreach (Renderer original in originals)
+                    original.forceRenderingOff = true;
+            return replacement != null ? replacement.transform : anchor;
+        }
+
+        private static GameObject SeatCryo(Transform parent, Vector3 position, Quaternion rotation, int layer)
+        {
+            GameObject visual = CryoContentAssets.CreateWorldVisual(parent, out bool alongZ);
+            if (alongZ)
+                rotation *= Quaternion.Euler(-90f, 0f, 0f);
+            return Seat(visual, position, rotation, layer);
         }
 
         /// <summary>Seats an instantiated prop (already parented to its hand) at its world-size

@@ -44,6 +44,10 @@ authoring evidence, not included in this package or reproducible from Git alone.
 (wood, metal, concrete, creature flesh), made under the ElevenLabs Starter commercial-use plan.
 These assets are not CC0. No voices are included.
 
+The Cryo Grenade's four sounds (`cryo_detonate.ogg`, `cryo_freeze_crack.ogg`, `cryo_shatter.ogg`,
+`cryo_thaw_hiss.ogg`) were generated with ElevenLabs under the ElevenLabs Starter commercial-use
+plan. These assets are not CC0.
+
 ## Fire Extinguisher
 
 Creator: [Loïc (loichuet1)](https://sketchfab.com/loichuet1)

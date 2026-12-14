@@ -50,6 +50,8 @@ namespace Y4NGZUpgrades.Weapons
             /// auto-scale matches longest axes, which would render a revolver shotgun-length.</summary>
             public float WorldSizeFraction = 1f;
             public Mesh Mesh;
+            public Mesh FixedBody;
+            public Mesh Pump;
             public Material Material;
             public bool LoadAttempted;
             public float AutoScale = 1f;
@@ -203,7 +205,21 @@ namespace Y4NGZUpgrades.Weapons
             model.layer = visualRoot.layer;
 
             var filter = model.AddComponent<MeshFilter>();
-            filter.sharedMesh = spec.Mesh;
+            if (configId == WeaponCatalog.HeavyShotgunId)
+            {
+                if (spec.FixedBody == null && spec.Pump == null)
+                    SplitShotgunMesh(spec);
+
+                if (spec.Pump != null)
+                {
+                    var pump = new GameObject("pump");
+                    pump.transform.SetParent(model.transform, false);
+                    pump.layer = model.layer;
+                    pump.AddComponent<MeshFilter>().sharedMesh = spec.Pump;
+                    pump.AddComponent<MeshRenderer>().sharedMaterial = spec.Material;
+                }
+            }
+            filter.sharedMesh = spec.FixedBody ?? spec.Mesh;
             var renderer = model.AddComponent<MeshRenderer>();
             renderer.sharedMaterial = spec.Material;
 
@@ -211,6 +227,36 @@ namespace Y4NGZUpgrades.Weapons
                 $"[Y4NGZWeapons] Mounted native {spec.Label} from loose '{spec.FilePrefix}' assets " +
                 $"({spec.Mesh.vertexCount} verts; landmark frame preserved).");
             return renderer;
+        }
+
+        // The loose export concatenates base, lid, pump, slug and trigger in one
+        // vertex buffer. Split its index list once for the native prefab. Leave
+        // the source intact for the other mounts, and fail closed on new topology.
+        private static void SplitShotgunMesh(VisualSpec spec)
+        {
+            Mesh source = spec.Mesh;
+            if (source.vertexCount != 9805 || source.GetIndexCount(0) != 8870 * 3)
+                return;
+
+            int[] indices = source.triangles;
+            const int start = 6930 * 3;
+            const int count = 1450 * 3;
+            for (int i = 0; i < indices.Length; i++)
+            {
+                bool pumpVertex = indices[i] >= 8145 && indices[i] < 9299;
+                if (pumpVertex != (i >= start && i < start + count))
+                    return;
+            }
+
+            var body = new int[indices.Length - count];
+            Array.Copy(indices, body, start);
+            Array.Copy(indices, start + count, body, start, body.Length - start);
+            var pump = new int[count];
+            Array.Copy(indices, start, pump, 0, count);
+            spec.FixedBody = UnityEngine.Object.Instantiate(source);
+            spec.FixedBody.triangles = body;
+            spec.Pump = UnityEngine.Object.Instantiate(source);
+            spec.Pump.triangles = pump;
         }
 
         /// <summary>Renderers of the weapon's own visible model, so a first-person prop can stand in

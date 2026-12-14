@@ -50,7 +50,7 @@ namespace Y4NGZUpgrades.Weapons
         /// that it is blinded until <paramref name="expiryServerTime"/> (server clock). Nothing goes
         /// to the host itself or to a client that is not connected.
         /// </summary>
-        internal static void Send(ulong victimClientId, float expiryServerTime)
+        internal static void Send(ulong victimClientId, float expiryServerTime, ExtinguisherVec3 sourceWorld)
         {
             NetworkManager manager = NetworkManager.Singleton;
             CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
@@ -58,7 +58,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             if (victimClientId == manager.LocalClientId || !manager.ConnectedClients.ContainsKey(victimClientId))
                 return;
-            if (!ExtinguisherRules.EncodeBlindPayload(SendBlock, victimClientId, expiryServerTime))
+            if (!ExtinguisherRules.EncodeBlindPayload(SendBlock, victimClientId, expiryServerTime, sourceWorld))
                 return;
 
             var writer = new FastBufferWriter(ExtinguisherRules.BlindPayloadBytes, Allocator.Temp);
@@ -101,9 +101,10 @@ namespace Y4NGZUpgrades.Weapons
 
                 byte[] block = ReceiveBlock;
                 reader.ReadBytesSafe(ref block, length);
-                if (!ExtinguisherRules.TryDecodeBlindPayload(block, length, out ulong victimClientId, out float expiryServerTime))
+                if (!ExtinguisherRules.TryDecodeBlindPayload(
+                        block, length, out ulong victimClientId, out float expiryServerTime, out ExtinguisherVec3 sourceWorld))
                 {
-                    Channel.LogMalformed("blind", senderClientId, "non-finite expiry");
+                    Channel.LogMalformed("blind", senderClientId, "non-finite expiry or source position");
                     return;
                 }
 
@@ -113,7 +114,8 @@ namespace Y4NGZUpgrades.Weapons
                     return;
                 }
 
-                ExtinguisherBlind.VictimApply(expiryServerTime);
+                ExtinguisherBlind.VictimApply(
+                    expiryServerTime, new UnityEngine.Vector3(sourceWorld.X, sourceWorld.Y, sourceWorld.Z));
             }
             catch (Exception e)
             {

@@ -254,7 +254,12 @@ namespace Y4NGZUpgrades.Weapons
             networkObject.SceneMigrationSynchronization = true;
             networkObject.SpawnWithObservers = true;
             networkObject.DontDestroyWithOwner = true;
-            networkObject.AutoObjectParentSync = true;
+            // Must be false to match vanilla GrabbableObject prefabs (ShotgunItem, ShovelItem,
+            // FlashlightItem). AddComponent<NetworkObject>() defaults this to true, which causes
+            // Unity Netcode to throw NotServerException when vanilla SyncShipUnlockablesClientRpc
+            // or GrabObjectClientRpc reparents the item locally on clients (leaving ship weapons
+            // displaced outside the ship on join; BetterArmory#13).
+            networkObject.AutoObjectParentSync = false;
             AssignStableNetworkHash(networkObject, config);
 
             Rigidbody body = root.AddComponent<Rigidbody>();
@@ -287,6 +292,8 @@ namespace Y4NGZUpgrades.Weapons
             // the prefab on the same terms.
             if (config.FireMode == WeaponFireMode.ExtinguisherStream)
                 root.AddComponent<ExtinguisherStreamDriver>();
+            if (config.FireMode == WeaponFireMode.RiotShield)
+                root.AddComponent<RiotShieldDriver>();
             weapon.grabbable = true;
             weapon.grabbableToEnemies = true;
             weapon.deactivated = false;
@@ -617,6 +624,22 @@ namespace Y4NGZUpgrades.Weapons
                 : scale.Value;
         }
 
+        /// <summary>The "&lt;Name&gt; Visual Scale" dial of a weapon whose config is a delta
+        /// (<see cref="WeaponConfig.NativeVisualConfigIsDelta"/>) as a multiplier on its authored
+        /// size: 1 for any other weapon, an unbound id or a non-positive value.</summary>
+        internal static float DeltaVisualScaleMultiplier(string configId)
+        {
+            WeaponConfig config = WeaponCatalog.ById(configId);
+            return config != null
+                && config.Id == configId
+                && config.NativeVisualConfigIsDelta
+                && Plugin.TryGetNativeWeaponVisualConfig(configId, out _, out _, out var scale)
+                && scale != null
+                && scale.Value > 0f
+                ? scale.Value
+                : 1f;
+        }
+
         /// <summary>Runtime HDRP shader substitution. A placeholder does not warrant an
         /// authored material; the real weapon materials are gate 3's job.</summary>
         private static Material BuildPlaceholderMaterial()
@@ -706,6 +729,12 @@ namespace Y4NGZUpgrades.Weapons
             // The pellet-fire firearm (the Heavy Shotgun) reads as a shotgun, not a sidearm, whatever its grip.
             if (config.FireMode == WeaponFireMode.HitscanPellets)
                 return $"{config.MagazineSize}-shell shotgun";
+            if (config.FireMode == WeaponFireMode.GrenadeLauncherProjectile)
+                return $"{config.MagazineSize}-round grenade launcher";
+            if (config.FireMode == WeaponFireMode.NetProjectile)
+                return "single-shot net launcher";
+            if (config.FireMode == WeaponFireMode.RiotShield)
+                return "ballistic riot shield";
             return $"{config.MagazineSize}-round {(config.TwoHanded ? "two-handed" : "sidearm")}";
         }
 
@@ -720,6 +749,9 @@ namespace Y4NGZUpgrades.Weapons
             item.name = "Y4NGZ_" + config.Id + "_Item";
             item.itemName = config.DisplayName;
             item.spawnPositionTypes = new List<ItemGroup>();
+            // SyncScrapValuesClientRpc reads both lengths even for items with a single visual.
+            item.meshVariants = Array.Empty<Mesh>();
+            item.materialVariants = Array.Empty<Material>();
 
             item.canBeGrabbedBeforeGameStart = config.CanBeGrabbedBeforeGameStart;
             item.disallowUtilitySlot = config.DisallowUtilitySlot;
@@ -757,10 +789,11 @@ namespace Y4NGZUpgrades.Weapons
             bool melee = config.FireMode == WeaponFireMode.Melee;
             bool swing = config.FireMode == WeaponFireMode.MeleeSwing;
             bool spray = config.FireMode == WeaponFireMode.ExtinguisherStream;
+            bool shield = config.FireMode == WeaponFireMode.RiotShield;
             item.syncGrabFunction = true;
             item.syncUseFunction = false;
             item.syncDiscardFunction = true;
-            item.syncInteractLRFunction = !melee && !swing && !spray && !config.TriggerOnly;
+            item.syncInteractLRFunction = !melee && !swing && !spray && !shield && !config.TriggerOnly;
 
             item.saveItemVariable = true; // the magazine persists; see GetItemDataToSave
             // Full-auto weapons need the release event: with holdButtonUse set, LC calls
@@ -772,7 +805,8 @@ namespace Y4NGZUpgrades.Weapons
             // (#675) needs the release: it sprays while the use button is held
             // (GrabbableObject.UseItemOnClient, PlayerControllerB.ActivateItem_canceled).
             item.holdButtonUse = config.FireMode == WeaponFireMode.FullAutoHitscan
-                || config.FireMode == WeaponFireMode.ExtinguisherStream;
+                || config.FireMode == WeaponFireMode.ExtinguisherStream
+                || config.FireMode == WeaponFireMode.RiotShield;
             item.itemIsTrigger = false;   // itemIsTrigger drains insertedBattery, which we do not have
 
             // The tips are templates naming their actions, resolved with the live keys on each equip

@@ -34,21 +34,30 @@ namespace Y4NGZUpgrades.Weapons
             (WeaponAmmoType.Fuel, "FUEL"),
             (WeaponAmmoType.Grenades, "GRENADES"), // #543, the hand grenade's throwable reserve
             (WeaponAmmoType.Molotovs, "MOLOTOVS"), // #543, the molotov's throwable reserve
+            (WeaponAmmoType.Flares, "ROAD FLARES"),
+            (WeaponAmmoType.CryoGrenades, "CRYO GRENADES"),
             (WeaponAmmoType.SmallCaliberRounds, "SMALL CALIBER ROUNDS"),
             (WeaponAmmoType.HeavyCaliberRounds, "RIFLE ROUNDS"),
             (WeaponAmmoType.Rockets, "ROCKETS"), // #531, the RPG-7's family
+            (WeaponAmmoType.GrenadeRounds, "40MM GRENADES"),
+            (WeaponAmmoType.NetCartridges, "SNARE CARTRIDGES"),
         };
 
         private static readonly string[] NoIds = new string[0];
 
-        /// <summary>Family ids in display order.</summary>
+        /// <summary>Family ids in display order, leaving out every family <c>[Storage] Mode</c> keeps
+        /// as inventory items (<see cref="AmmoStorage.UsesInventory"/>): those have no reserve, and
+        /// their rounds already show in the player's slots.</summary>
         public static string[] GetAmmoFamilyIds()
         {
             try
             {
                 var ids = new List<string>(Families.Length);
                 for (int i = 0; i < Families.Length; i++)
-                    ids.Add(Families[i].Type.ToString());
+                {
+                    if (!AmmoStorage.UsesInventory(Families[i].Type))
+                        ids.Add(Families[i].Type.ToString());
+                }
                 return ids.ToArray();
             }
             catch (Exception ex)
@@ -66,7 +75,8 @@ namespace Y4NGZUpgrades.Weapons
             return Families[index].Label;
         }
 
-        /// <summary>The local player's banked rounds for a family, or 0.</summary>
+        /// <summary>The local player's banked rounds for a family, or 0, also for a family kept as
+        /// inventory items: its item rounds are never reported as reserve.</summary>
         public static int GetAmmoFamilyReserve(string familyId)
         {
             if (!TryResolve(familyId, out int index))
@@ -74,7 +84,8 @@ namespace Y4NGZUpgrades.Weapons
 
             try
             {
-                return AmmoReserve.Get(Families[index].Type);
+                WeaponAmmoType type = Families[index].Type;
+                return AmmoStorage.UsesInventory(type) ? 0 : AmmoStorage.Get(type);
             }
             catch (Exception ex)
             {

@@ -142,6 +142,38 @@ namespace Y4NGZUpgrades.Weapons
 
         private static AudioClip _caseOpenClip;
 
+        /// <summary>Named loose .ogg effect clips (e.g. Extinguisher pressurized SFX, Flare, Cryo,
+        /// Net Gun, Riot Shield) decoded once in the pool pass and fetched by cue key.</summary>
+        private static readonly (string Cue, string FileName)[] EffectClipManifest =
+        {
+            ("extinguisher_start_burst", "extinguisher_start_burst.ogg"),
+            ("extinguisher_spray_loop", "extinguisher_spray_loop.ogg"),
+            ("extinguisher_release_tail", "extinguisher_release_tail.ogg"),
+            ("extinguisher_empty_sputter", "extinguisher_empty_sputter.ogg"),
+            ("flare_strike_ignite", "flare_strike_ignite.ogg"),
+            ("flare_burn_loop", "flare_burn_loop.ogg"),
+            ("flare_throw_whoosh", "flare_throw_whoosh.ogg"),
+            ("cryo_detonate", "cryo_detonate.ogg"),
+            ("cryo_freeze_crack", "cryo_freeze_crack.ogg"),
+            ("cryo_shatter", "cryo_shatter.ogg"),
+            ("cryo_thaw_hiss", "cryo_thaw_hiss.ogg"),
+            ("gl_bounce", "gl_bounce.ogg"),
+            ("netgun_capture_wrap", "netgun_capture_wrap.ogg"),
+            ("netgun_struggle_creak", "netgun_struggle_creak.ogg"),
+            ("netgun_snap_free", "netgun_snap_free.ogg"),
+            ("shield_slide_open", "shield_slide_open.ogg"),
+            ("shield_slide_close", "shield_slide_close.ogg"),
+            ("shield_fold_stop", "shield_fold_stop.ogg"),
+            ("shield_brace_clack", "shield_brace_clack.ogg"),
+            ("shield_melee_block", "shield_melee_block.ogg"),
+            ("shield_bullet_ricochet", "shield_bullet_ricochet.ogg"),
+            ("shield_heavy_impact", "shield_heavy_impact.ogg"),
+            ("shield_bash", "shield_bash.ogg"),
+        };
+
+        private static readonly Dictionary<string, AudioClip> EffectClips =
+            new Dictionary<string, AudioClip>(StringComparer.Ordinal);
+
         /// <summary>Built-in sound sets, followed by external registrations. Append-only because
         /// the single decode coroutine can be suspended part way through any set.</summary>
         private static readonly List<WeaponSoundSet> Sets = new List<WeaponSoundSet>
@@ -267,6 +299,32 @@ namespace Y4NGZUpgrades.Weapons
             {
                 ConfigId = WeaponCatalog.MacheteId,
                 Label = "Machete",
+                Foley = FoleyFamily.LongGun,
+            },
+            new WeaponSoundSet
+            {
+                ConfigId = WeaponCatalog.GrenadeLauncherId,
+                Label = "MGL-6 Grenade Launcher",
+                Foley = FoleyFamily.LongGun,
+                FireFiles = new[] { "gl_fire_thump.ogg" },
+                NoAmmoFile = "shotgun_no_ammo.ogg",
+                ReloadStartFile = "gl_drum_open.ogg",
+                ReloadFinishFile = "gl_drum_close.ogg",
+                ReloadStageLoopFile = "gl_round_insert.ogg",
+            },
+            new WeaponSoundSet
+            {
+                ConfigId = WeaponCatalog.NetGunId,
+                Label = "Net Gun",
+                Foley = FoleyFamily.LongGun,
+                FireFiles = new[] { "netgun_fire_thump.ogg" },
+                NoAmmoFile = "shotgun_no_ammo.ogg",
+                ReloadStartFile = "netgun_reload.ogg",
+            },
+            new WeaponSoundSet
+            {
+                ConfigId = WeaponCatalog.RiotShieldId,
+                Label = "Riot Shield",
                 Foley = FoleyFamily.LongGun,
             },
             // The remaining clone's stream stays bundled; its tank-swap cue is loose and read by
@@ -563,6 +621,10 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>The wall case's open sound, or null until it has decoded.</summary>
         internal static AudioClip CaseOpenClip => _caseOpenClip;
+
+        /// <summary>A loose .ogg effect clip by cue name, or null if absent/not yet decoded.</summary>
+        internal static AudioClip GetEffectClip(string cue) =>
+            cue != null && EffectClips.TryGetValue(cue, out AudioClip clip) ? clip : null;
 
         /// <summary>
         /// What a family's <c>pocketSFX</c> (and a built-in weapon's <c>grabSFX</c>) should hold:
@@ -940,6 +1002,19 @@ namespace Y4NGZUpgrades.Weapons
                         clip => HolsterClips[slot] = clip);
                 }
                 yield return LoadClip(directory, CaseOpenFile, "Wall case", clip => _caseOpenClip = clip);
+                for (int i = 0; i < EffectClipManifest.Length; i++)
+                {
+                    string cue = EffectClipManifest[i].Cue;
+                    string file = EffectClipManifest[i].FileName;
+                    string fullPath = Path.Combine(directory, file);
+                    if (!File.Exists(fullPath))
+                        continue;
+                    yield return LoadClip(directory, file, "Effect " + cue, clip =>
+                    {
+                        if (clip != null)
+                            EffectClips[cue] = clip;
+                    });
+                }
             }
 
             while (_nextSetToLoad < Sets.Count)

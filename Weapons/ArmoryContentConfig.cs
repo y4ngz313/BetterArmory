@@ -91,6 +91,29 @@ namespace Y4NGZUpgrades.Weapons
         internal HostSetting<float> ExtinguisherSlowSeconds;
         internal HostSetting<bool> ExtinguisherBlindEnabled;
         internal HostSetting<float> ExtinguisherBlindSeconds;
+
+        /// <summary>40mm Grenade Launcher tuning bound inside its own section.</summary>
+        internal HostSetting<float> GrenadeArmingDistance;
+        internal HostSetting<float> GrenadeFallbackFuse;
+        internal HostSetting<float> GrenadeKillRange;
+        internal HostSetting<float> GrenadeDamageRange;
+        internal HostSetting<int> GrenadePlayerDamage;
+        internal HostSetting<int> GrenadeDirectHitEnemyDamage;
+        internal HostSetting<bool> GrenadeSelfDamage;
+
+        /// <summary>Pneumatic Net Gun tuning bound inside its own section.</summary>
+        internal HostSetting<float> NetRangeMeters;
+        internal HostSetting<float> NetEnemyDurationSeconds;
+        internal HostSetting<float> NetPlayerBreakSeconds;
+        internal HostSetting<float> NetPlayerSlowMultiplier;
+
+        /// <summary>Ballistic Riot Shield tuning bound inside its own section.</summary>
+        internal HostSetting<float> ShieldBlockHalfAngleDegrees;
+        internal HostSetting<float> ShieldBracedMoveMultiplier;
+        internal HostSetting<float> ShieldBracedTurnMultiplier;
+        internal HostSetting<float> ShieldKnockbackScale;
+        internal HostSetting<float> ShieldStaminaDrainScale;
+        internal HostSetting<float> ShieldBashCooldownSeconds;
     }
 
     /// <summary>Per-ammo-family settings, one section per <see cref="WeaponAmmoType"/>.</summary>
@@ -209,6 +232,17 @@ namespace Y4NGZUpgrades.Weapons
         /// before <see cref="Bind"/>.</summary>
         internal static bool WallMounts => _wallMounts == null || _wallMounts.Value;
 
+        private static HostSetting<StorageMode> _storageMode;
+
+        /// <summary><c>[Storage] Mode</c>, the value the last catalog pass pinned
+        /// (<see cref="HostSetting{T}.Apply"/>), so every reader plays one mode until the next pass.
+        /// A lobby client plays its host's mode, or Reserve while none has arrived
+        /// (<see cref="StorageModeRules.InUse"/>). Reserve before <see cref="Bind"/>.</summary>
+        internal static StorageMode Storage =>
+            _storageMode != null
+                ? StorageModeRules.InUse(_storageMode.Value, ArmoryHostSettings.LobbyClient, _storageMode.UsingHost)
+                : StorageMode.Reserve;
+
         // -----------------------------------------------------------------------------------------
         // Family display names and shop defaults. The ammo section follows the family name;
         // ArmoryConfigMigration.RenamedSections moves a renamed family's saved values once.
@@ -225,6 +259,10 @@ namespace Y4NGZUpgrades.Weapons
                 case WeaponAmmoType.Grenades: return "Grenades";
                 case WeaponAmmoType.Rockets: return "Rockets";
                 case WeaponAmmoType.Molotovs: return "Molotovs";
+                case WeaponAmmoType.Flares: return "Road Flares";
+                case WeaponAmmoType.CryoGrenades: return "Cryo Grenades";
+                case WeaponAmmoType.GrenadeRounds: return "40mm Grenade Rounds";
+                case WeaponAmmoType.NetCartridges: return "Snare Cartridges";
                 default: return type.ToString();
             }
         }
@@ -241,7 +279,11 @@ namespace Y4NGZUpgrades.Weapons
                 // #531, Lawson-tunable: one rocket per pickup, priced like the one-grenade pickup.
                 // ArmoryConfigMigration.RetuneRocketAmmoDefaults moves an untouched 2-at-80 pair once.
                 case WeaponAmmoType.Rockets: return 40;
-                case WeaponAmmoType.Molotovs: return MolotovRules.DefaultShopPrice; // #543, two bottles per pickup
+                case WeaponAmmoType.Molotovs: return MolotovRules.DefaultShopPrice;
+                case WeaponAmmoType.Flares: return FlareRules.DefaultShopPrice;
+                case WeaponAmmoType.CryoGrenades: return CryoGrenadeRules.DefaultShopPrice;
+                case WeaponAmmoType.GrenadeRounds: return GrenadeLauncherRules.DefaultAmmoShopPrice;
+                case WeaponAmmoType.NetCartridges: return NetGunRules.DefaultAmmoShopPrice;
                 default: return 20;
             }
         }
@@ -260,6 +302,10 @@ namespace Y4NGZUpgrades.Weapons
                 case WeaponAmmoType.Grenades: return 2;
                 case WeaponAmmoType.Rockets: return 6;
                 case WeaponAmmoType.Molotovs: return MolotovRules.DefaultMaxReserve;
+                case WeaponAmmoType.Flares: return FlareRules.DefaultMaxReserve;
+                case WeaponAmmoType.CryoGrenades: return CryoGrenadeRules.DefaultMaxReserve;
+                case WeaponAmmoType.GrenadeRounds: return GrenadeLauncherRules.DefaultMaxReserve;
+                case WeaponAmmoType.NetCartridges: return NetGunRules.DefaultMaxReserve;
                 default: return 0;
             }
         }
@@ -289,7 +335,8 @@ namespace Y4NGZUpgrades.Weapons
                 "Show the throwable row below ammo in the bottom right: the active icon, xN count " +
                 "(including one), and the swap key, with a short sound on swap. While holding a " +
                 "throwable, highlight it and dim the last weapon's ammo. The row fades out at zero. " +
-                "Off hides it entirely; throw and swap keys still work. Local to this player.");
+                "Off hides it entirely; throw and swap keys still work. Local to this player. " +
+                "Hidden while 'Storage / Mode' keeps throwables in the inventory.");
 
             // A new key, so every existing config file simply gains it at Both.
             _acquisitionMode = config.BindHostSetting("Acquisition", "Mode", AcquisitionMode.Both,
@@ -307,6 +354,17 @@ namespace Y4NGZUpgrades.Weapons
                 "Weapons found inside the facility hang on a wall mount behind a case in a dead-end room instead of " +
                 "lying on the floor. Hold E to open the case. A weapon with no fitting room lies on the floor. The " +
                 "host's value is used; a change applies at the next landing.");
+
+            // A new key, so every existing config file simply gains it at Reserve.
+            _storageMode = config.BindHostSetting("Storage", "Mode", StorageMode.Reserve,
+                "Where ammunition and throwables are kept. Reserve: each player's own reserve; left click " +
+                "loads a box into it, weapons reload from it, and the throw key throws from it. Firearms: " +
+                "firearm ammunition boxes stay ordinary items in your slots; a reload takes rounds from the " +
+                "matching boxes and an emptied box disappears. Throwables: grenades, Molotovs, flares and " +
+                "cryo grenades stay ordinary items; hold one and left click to throw it. Both: Firearms and " +
+                "Throwables together. A family kept as items leaves its stored reserve untouched; it comes " +
+                "back when the mode returns to Reserve. In a lobby the host's value applies; with a host " +
+                "that does not send it, every player plays Reserve. A change applies at once.");
 
             Weapons.Clear();
             BoundWeapons.Clear();
@@ -450,6 +508,9 @@ namespace Y4NGZUpgrades.Weapons
                 // nothing on any of them; their own keys replace them. Not binding them keeps an
                 // inert dial out of their sections.
                 bool hitscan = weapon.FireMode != WeaponFireMode.RocketProjectile &&
+                    weapon.FireMode != WeaponFireMode.GrenadeLauncherProjectile &&
+                    weapon.FireMode != WeaponFireMode.NetProjectile &&
+                    weapon.FireMode != WeaponFireMode.RiotShield &&
                     weapon.FireMode != WeaponFireMode.Melee &&
                     weapon.FireMode != WeaponFireMode.MeleeSwing &&
                     weapon.FireMode != WeaponFireMode.ExtinguisherStream &&
@@ -463,6 +524,7 @@ namespace Y4NGZUpgrades.Weapons
                 bool fires = weapon.FireMode != WeaponFireMode.Melee &&
                     weapon.FireMode != WeaponFireMode.MeleeSwing &&
                     weapon.FireMode != WeaponFireMode.ExtinguisherStream &&
+                    weapon.FireMode != WeaponFireMode.RiotShield &&
                     !weapon.TriggerOnly;
                 if (hitscan)
                 {
@@ -573,13 +635,12 @@ namespace Y4NGZUpgrades.Weapons
             {
                 settings.FlameEnemyDamagePerSecond = config.BindHostSetting(section, "Enemy Damage Per Second",
                     FlamethrowerStreamDriver.DefaultDamagePerSecond,
-                    "Damage per second the flamethrower deals to a CREATURE it is touching, on " +
+                    "Direct damage per second the flamethrower deals to a CREATURE it is touching, on " +
                     "Lethal Company's enemy scale (a shovel hits for 1; most creatures have between " +
                     "1 and 10 hit points). The stream and its lingering ground fire share this ONE " +
-                    "rate - a creature standing in both still takes it once, not twice - and the " +
-                    "burning effect set on a creature is visual only. Applied as 1 force every " +
-                    "(1 / rate) seconds: the shipped 0.5 is 1 every 2 s, so a 5 hit-point creature " +
-                    "dies after about 8 s in the flame. Rates under 0.1 clamp to 0.1; 0 disables " +
+                    "direct rate, paired with a burn (1 force every 1.5 s, lasting 5 s after the flame). " +
+                    "Applied as 1 force every (1 / rate) seconds: the shipped 1.0 deals about 1.7 HP/s total " +
+                    "while held in the flame. Rates under 0.1 clamp to 0.1; 0 disables " +
                     "enemy damage. HOST-AUTHORITATIVE: the stream is resolved on the server.");
                 // #675 D7: the stream burns players like a molotov pool. Host-resolved like the
                 // creature rate; only the host's two values are ever read.
@@ -770,6 +831,100 @@ namespace Y4NGZUpgrades.Weapons
                         new AcceptableValueRange<float>(ExtinguisherRules.BlindSecondsMin, ExtinguisherRules.BlindSecondsMax)));
             }
 
+            if (weapon.GrenadeLauncher != null)
+            {
+                GrenadeLauncherTuning gl = weapon.GrenadeLauncher;
+                settings.GrenadeArmingDistance = config.BindHostSetting(section, "Arming Distance Metres",
+                    GrenadeLauncherRules.ClampArmingDistance(gl.ArmingDistanceMeters),
+                    new ConfigDescription(
+                        "Minimum flight distance in metres before a 40mm grenade round detonates on impact; " +
+                        "closer hits bounce onto 'Fallback Fuse Seconds' instead of insta-killing the shooter. Decided by the host.",
+                        new AcceptableValueRange<float>(0f, 15f)));
+                settings.GrenadeFallbackFuse = config.BindHostSetting(section, "Fallback Fuse Seconds",
+                    GrenadeLauncherRules.ClampFallbackFuse(gl.FallbackFuseSeconds),
+                    new ConfigDescription(
+                        "Fuse in seconds after a point-blank sub-arming bounce before the round detonates. Decided by the host.",
+                        new AcceptableValueRange<float>(0.25f, 5f)));
+                settings.GrenadeKillRange = config.BindHostSetting(section, "Explosion Kill Range", gl.KillRangeMeters,
+                    new ConfigDescription(
+                        "Radius in metres inside which the 40mm blast kills a player outright. Decided by the host.",
+                        new AcceptableValueRange<float>(0f, 15f)));
+                settings.GrenadeDamageRange = config.BindHostSetting(section, "Explosion Damage Range", gl.DamageRangeMeters,
+                    new ConfigDescription(
+                        "Radius in metres inside which the 40mm blast deals 'Explosion Player Damage'. Decided by the host.",
+                        new AcceptableValueRange<float>(0f, 25f)));
+                settings.GrenadePlayerDamage = config.BindHostSetting(section, "Explosion Player Damage", gl.PlayerDamage,
+                    new ConfigDescription(
+                        "Player health (out of 100) taken inside 'Explosion Damage Range' outside 'Explosion Kill Range'. Decided by the host.",
+                        new AcceptableValueRange<int>(0, 100)));
+                settings.GrenadeDirectHitEnemyDamage = config.BindHostSetting(section, "Direct Hit Enemy Damage", gl.DirectHitEnemyDamage,
+                    new ConfigDescription(
+                        "Extra HitEnemy force dealt to a creature struck directly by an armed 40mm round on top of the blast. Decided by the host.",
+                        new AcceptableValueRange<int>(0, 50)));
+                settings.GrenadeSelfDamage = config.BindHostSetting(section, "Self Damage", gl.SelfDamage,
+                    "Whether the blast can hurt or kill the player who fired the 40mm grenade. Decided by the host.");
+            }
+
+            if (weapon.NetGun != null)
+            {
+                NetGunTuning ng = weapon.NetGun;
+                settings.NetRangeMeters = config.BindHostSetting(section, "Range Metres",
+                    NetGunRules.ClampRange(ng.MaxRangeMeters),
+                    new ConfigDescription(
+                        "Effective range in metres of the expanding capture net before it drops harmlessly. Decided by the host.",
+                        new AcceptableValueRange<float>(4f, NetGunRules.MaxRangeMeters)));
+                settings.NetEnemyDurationSeconds = config.BindHostSetting(section, "Enemy Snare Seconds",
+                    NetGunRules.ClampEnemyDuration(ng.EnemyDurationSeconds),
+                    new ConfigDescription(
+                        "Seconds a non-immune creature stays pinned in place by the net before breaking out. Decided by the host.",
+                        new AcceptableValueRange<float>(1f, 20f)));
+                settings.NetPlayerBreakSeconds = config.BindHostSetting(section, "Player Break Seconds",
+                    NetGunRules.ClampPlayerBreakSeconds(ng.PlayerActiveBreakSeconds),
+                    new ConfigDescription(
+                        "Seconds of holding movement keys for a snared player to snap free (hands stay free); standing still takes 20/7 as long. Decided by the host.",
+                        new AcceptableValueRange<float>(1.5f, Control.ControlRules.NetPlayerMaxBreakSeconds)));
+                settings.NetPlayerSlowMultiplier = config.BindHostSetting(section, "Player Slow Multiplier",
+                    NetGunRules.ClampSlowMultiplier(ng.PlayerSlowMultiplier),
+                    new ConfigDescription(
+                        "Movement speed multiplier on a snared player while struggling free. Decided by the host.",
+                        new AcceptableValueRange<float>(0.05f, 0.95f)));
+            }
+
+            if (weapon.RiotShield != null)
+            {
+                RiotShieldTuning rs = weapon.RiotShield;
+                settings.ShieldBlockHalfAngleDegrees = config.BindHostSetting(section, "Block Half Angle Degrees",
+                    RiotShieldRules.ClampBlockHalfAngle(rs.BlockHalfAngleDegrees),
+                    new ConfigDescription(
+                        "Frontal half-angle in degrees covered by the braced shield (67.5 = 135 degree frontal cone; flanking outside bypasses). Decided by the host.",
+                        new AcceptableValueRange<float>(30f, 90f)));
+                settings.ShieldBracedMoveMultiplier = config.BindHostSetting(section, "Braced Move Multiplier",
+                    RiotShieldRules.ClampMoveMultiplier(rs.BracedMoveMultiplier),
+                    new ConfigDescription(
+                        "Walk speed multiplier while bracing the shield forward (sprint is disabled while braced). Decided by the host.",
+                        new AcceptableValueRange<float>(0.20f, 1.0f)));
+                settings.ShieldBracedTurnMultiplier = config.BindHostSetting(section, "Braced Turn Multiplier",
+                    RiotShieldRules.ClampTurnMultiplier(rs.BracedTurnMultiplier),
+                    new ConfigDescription(
+                        "Look speed multiplier (turning and looking up or down) while bracing the shield forward; 1 turns at full speed. Decided by the host.",
+                        new AcceptableValueRange<float>(0.10f, 1.0f)));
+                settings.ShieldKnockbackScale = config.BindHostSetting(section, "Knockback Scale",
+                    RiotShieldRules.ClampKnockbackScale(rs.KnockbackScale),
+                    new ConfigDescription(
+                        "Multiplier on the backward pushback force received when monsters or projectiles strike the braced shield. Decided by the host.",
+                        new AcceptableValueRange<float>(0f, 3f)));
+                settings.ShieldStaminaDrainScale = config.BindHostSetting(section, "Stamina Drain Scale",
+                    RiotShieldRules.ClampStaminaDrainScale(rs.StaminaDrainScale),
+                    new ConfigDescription(
+                        "Multiplier on stamina drained per blocked attack. Decided by the host.",
+                        new AcceptableValueRange<float>(0f, 3f)));
+                settings.ShieldBashCooldownSeconds = config.BindHostSetting(section, "Bash Cooldown Seconds",
+                    RiotShieldRules.ClampBashCooldown(rs.BashCooldownSeconds),
+                    new ConfigDescription(
+                        "Cooldown in seconds between Q shove bashes. Decided by the host.",
+                        new AcceptableValueRange<float>(0.4f, 6f)));
+            }
+
             Weapons[weapon.Id] = settings;
             BoundWeapons.Add(weapon);
         }
@@ -788,6 +943,7 @@ namespace Y4NGZUpgrades.Weapons
                   (pickup.AmmoType == WeaponAmmoType.ShotgunShells
                       ? ", or while 'Vanilla Shotgun Shares Shell Reserve' is on."
                       : ".");
+            const string inventoryNote = " No effect while 'Storage / Mode' keeps this family as inventory items.";
             var settings = new AmmoFamilySettings
             {
                 PurchasableInShop = config.BindHostSetting(section, "Purchasable In Shop", true,
@@ -796,11 +952,17 @@ namespace Y4NGZUpgrades.Weapons
                     " Re-read on each terminal redraw."),
                 ShopPrice = config.BindHostSetting(section, "Shop Price", DefaultShopPrice(pickup.AmmoType),
                     "Terminal store price in credits for one " + pickup.DisplayName + " pickup, " +
-                    "before 'Shop / Shop Price Multiplier'. One purchase delivers one pickup, which " +
-                    "grants 'Rounds Per Box' rounds when collected."),
-                RoundsPerBox = config.BindHostSetting(section, "Rounds Per Box", pickup.DefaultRoundsGranted,
-                    "Reserve rounds granted when one " + pickup.DisplayName + " pickup is collected. " +
-                    "Each player consumes their own pickup locally."),
+                    "before 'Shop / Shop Price Multiplier'. " + (pickup.IsThrowable
+                        ? "Each pickup gives one throw."
+                        : "One pickup grants 'Rounds Per Box' rounds when collected.")),
+                // Keep the host key stable for existing profiles. Old pack sizes cannot change
+                // a throwable's value in either inventory mode.
+                RoundsPerBox = pickup.IsThrowable
+                    ? config.BindHostSetting(section, "Rounds Per Box", 1,
+                        new ConfigDescription("One use per throwable in every storage mode.",
+                            new AcceptableValueList<int>(1)))
+                    : config.BindHostSetting(section, "Rounds Per Box", pickup.DefaultRoundsGranted,
+                        "Rounds one " + pickup.DisplayName + " pickup adds to the reserve or holds in a slot."),
                 SpawnsInInteriors = config.BindHostSetting(section, "Spawns In Interiors", true,
                     "Let " + pickup.DisplayName + " spawn as interior loot. On by default - this is " +
                     "how ammunition has always been distributed." + followsWeapons +
@@ -816,12 +978,12 @@ namespace Y4NGZUpgrades.Weapons
                     "Most of this family one player can carry in reserve. 0 means unlimited. " +
                     "Pickups, purchase deliveries and the starting reserve stop at it. A reserve " +
                     "already above it is kept and spent normally; nothing more is collected until " +
-                    "it drops below. In a lobby the host's value applies."),
+                    "it drops below. In a lobby the host's value applies." + inventoryNote),
                 StartingReserve = config.BindHostSetting(section, "Starting Reserve", 0,
                     "Reserve rounds of this family granted ONCE per save file, the first time that " +
                     "save's reserve is loaded. Raising it later does not re-grant; a save that has " +
                     "already been granted is marked as such in its reserve file. Clamped by 'Max " +
-                    "Reserve Per Player'."),
+                    "Reserve Per Player'." + inventoryNote),
             };
 
             if (pickup.AmmoType == WeaponAmmoType.ShotgunShells)
@@ -830,19 +992,20 @@ namespace Y4NGZUpgrades.Weapons
                     "Vanilla Shotgun Shares Shell Reserve", true,
                     "Let Lethal Company's own shotgun use this reserve. Off keeps the shell reserve " +
                     "exclusively for Y4NGZ weapons and leaves the vanilla shotgun, its hotbar shells " +
-                    "and its HUD exactly vanilla.");
+                    "and its HUD exactly vanilla." + inventoryNote);
                 settings.VanillaShellsBecomeReserve = config.BindHostSetting(section, "Vanilla Shells Become Reserve", true,
                     "While 'Vanilla Shotgun Shares Shell Reserve' is on: picking up a vanilla shotgun " +
                     "shell banks it into this reserve and the item vanishes, shells already in your " +
                     "hotbar convert the same way, the vanilla shotgun reloads only from this reserve, " +
                     "and the ammo panel shows loaded / reserve for it. Off restores the older behaviour: " +
                     "hotbar shells first, this reserve only as the fallback, no ammo panel on the " +
-                    "vanilla shotgun. In a lobby the host's value applies.");
+                    "vanilla shotgun. In a lobby the host's value applies." + inventoryNote);
                 settings.RoundsPerVanillaShell = config.BindHostSetting(section, "Rounds Per Vanilla Shell",
                     VanillaShellRules.DefaultRoundsPerShell,
                     new ConfigDescription(
                         "Reserve rounds one vanilla shotgun shell item gives when it is collected or " +
-                        "converted, before the ammo-multiplier upgrade. Vanilla loads one shell per item.",
+                        "converted, before the ammo-multiplier upgrade. Vanilla loads one shell per item." +
+                        inventoryNote,
                         new AcceptableValueRange<int>(VanillaShellRules.MinRoundsPerShell,
                             VanillaShellRules.MaxRoundsPerShell)));
             }
@@ -867,6 +1030,8 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static void ApplyToCatalogs()
         {
+            StorageMode storageBefore = Storage;
+            _storageMode?.Apply();
             for (int i = 0; i < BoundWeapons.Count; i++)
             {
                 WeaponConfig weapon = BoundWeapons[i];
@@ -876,6 +1041,9 @@ namespace Y4NGZUpgrades.Weapons
                 ApplyWeapon(weapon, s);
                 WeaponApplied?.Invoke(weapon);
             }
+            // A held box's tip names what the mode does with it.
+            if (Storage != storageBefore)
+                AmmoStorage.RaiseChanged();
         }
 
         /// <summary>Writes one weapon's gameplay numbers in use onto its <see cref="WeaponConfig"/>,
@@ -990,6 +1158,52 @@ namespace Y4NGZUpgrades.Weapons
                         extinguisher.BlindEnabled = s.ExtinguisherBlindEnabled.Apply();
                     if (s.ExtinguisherBlindSeconds != null)
                         extinguisher.BlindSeconds = ExtinguisherRules.ClampBlindSeconds(s.ExtinguisherBlindSeconds.Apply());
+                }
+                if (weapon.GrenadeLauncher != null)
+                {
+                    GrenadeLauncherTuning gl = weapon.GrenadeLauncher;
+                    if (s.GrenadeArmingDistance != null)
+                        gl.ArmingDistanceMeters = GrenadeLauncherRules.ClampArmingDistance(s.GrenadeArmingDistance.Apply());
+                    if (s.GrenadeFallbackFuse != null)
+                        gl.FallbackFuseSeconds = GrenadeLauncherRules.ClampFallbackFuse(s.GrenadeFallbackFuse.Apply());
+                    if (s.GrenadeKillRange != null)
+                        gl.KillRangeMeters = Mathf.Clamp(s.GrenadeKillRange.Apply(), 0f, 15f);
+                    if (s.GrenadeDamageRange != null)
+                        gl.DamageRangeMeters = Mathf.Clamp(s.GrenadeDamageRange.Apply(), 0f, 25f);
+                    if (s.GrenadePlayerDamage != null)
+                        gl.PlayerDamage = Mathf.Clamp(s.GrenadePlayerDamage.Apply(), 0, 100);
+                    if (s.GrenadeDirectHitEnemyDamage != null)
+                        gl.DirectHitEnemyDamage = Mathf.Clamp(s.GrenadeDirectHitEnemyDamage.Apply(), 0, 50);
+                    if (s.GrenadeSelfDamage != null)
+                        gl.SelfDamage = s.GrenadeSelfDamage.Apply();
+                }
+                if (weapon.NetGun != null)
+                {
+                    NetGunTuning ng = weapon.NetGun;
+                    if (s.NetRangeMeters != null)
+                        ng.MaxRangeMeters = NetGunRules.ClampRange(s.NetRangeMeters.Apply());
+                    if (s.NetEnemyDurationSeconds != null)
+                        ng.EnemyDurationSeconds = NetGunRules.ClampEnemyDuration(s.NetEnemyDurationSeconds.Apply());
+                    if (s.NetPlayerBreakSeconds != null)
+                        ng.PlayerActiveBreakSeconds = NetGunRules.ClampPlayerBreakSeconds(s.NetPlayerBreakSeconds.Apply());
+                    if (s.NetPlayerSlowMultiplier != null)
+                        ng.PlayerSlowMultiplier = NetGunRules.ClampSlowMultiplier(s.NetPlayerSlowMultiplier.Apply());
+                }
+                if (weapon.RiotShield != null)
+                {
+                    RiotShieldTuning rs = weapon.RiotShield;
+                    if (s.ShieldBlockHalfAngleDegrees != null)
+                        rs.BlockHalfAngleDegrees = RiotShieldRules.ClampBlockHalfAngle(s.ShieldBlockHalfAngleDegrees.Apply());
+                    if (s.ShieldBracedMoveMultiplier != null)
+                        rs.BracedMoveMultiplier = RiotShieldRules.ClampMoveMultiplier(s.ShieldBracedMoveMultiplier.Apply());
+                    if (s.ShieldBracedTurnMultiplier != null)
+                        rs.BracedTurnMultiplier = RiotShieldRules.ClampTurnMultiplier(s.ShieldBracedTurnMultiplier.Apply());
+                    if (s.ShieldKnockbackScale != null)
+                        rs.KnockbackScale = RiotShieldRules.ClampKnockbackScale(s.ShieldKnockbackScale.Apply());
+                    if (s.ShieldStaminaDrainScale != null)
+                        rs.StaminaDrainScale = RiotShieldRules.ClampStaminaDrainScale(s.ShieldStaminaDrainScale.Apply());
+                    if (s.ShieldBashCooldownSeconds != null)
+                        rs.BashCooldownSeconds = RiotShieldRules.ClampBashCooldown(s.ShieldBashCooldownSeconds.Apply());
                 }
                 if (s.MagazineSize != null)
                     weapon.MagazineSize = Mathf.Max(1, s.MagazineSize.Apply());
@@ -1152,10 +1366,15 @@ namespace Y4NGZUpgrades.Weapons
             return s?.StartingReserve != null ? Math.Max(0, s.StartingReserve.Value) : 0;
         }
 
+        /// <summary>'Vanilla Shotgun Shares Shell Reserve', false while shotgun shells are inventory
+        /// items: Better Armory shell boxes then never feed the stock shotgun, which reloads from
+        /// vanilla shells only.</summary>
         internal static bool VanillaShotgunSharesShellReserve
         {
             get
             {
+                if (AmmoStorage.UsesInventory(WeaponAmmoType.ShotgunShells))
+                    return false;
                 AmmoFamilySettings s = ForFamily(WeaponAmmoType.ShotgunShells);
                 return s?.VanillaShotgunSharesReserve == null || s.VanillaShotgunSharesReserve.Value;
             }

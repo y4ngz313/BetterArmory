@@ -399,6 +399,21 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 velocity = VelocityAt(t);
             Vector3 heading = velocity.sqrMagnitude > 1e-6f ? velocity.normalized : _direction;
 
+            Vector3 stepDelta = position - _lastPosition;
+            float stepLen = stepDelta.magnitude;
+            if (stepLen >= MinSegmentMeters
+                && RiotShieldDriver.TryIntersectBracedBarrier(
+                    _lastPosition, stepDelta / stepLen, stepLen, _shooterRoot,
+                    out Vector3 shieldPt, out _, out _, out RiotShieldDriver hitShield)
+                && hitShield != null)
+            {
+                // Every copy stops at the shield; the authoritative copy decides the block.
+                if (_role == CopyRole.Authoritative)
+                    hitShield.ServerBlockProjectile(RiotShieldImpactKind.Heavy, shieldPt);
+                Impact(shieldPt - heading * SurfaceStandoffMeters, heading, null, null);
+                return;
+            }
+
             if (TryCast(_lastPosition, position, _lastAge, out Vector3 hitPoint, out EnemyAI enemy, out Collider hitCollider))
             {
                 Impact(hitPoint - heading * SurfaceStandoffMeters, heading, enemy, hitCollider);

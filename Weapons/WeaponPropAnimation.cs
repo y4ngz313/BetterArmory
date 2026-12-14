@@ -38,7 +38,7 @@ namespace Y4NGZUpgrades.Weapons
         private static readonly int RestHash = Animator.StringToHash(RestState);
         private static readonly int FireHash = Animator.StringToHash(FireState);
         private static readonly int LockedHash = Animator.StringToHash(LockedState);
-        private static readonly int ReloadEmptyHash = Animator.StringToHash(ReloadEmptyState);
+        internal static readonly int ReloadEmptyHash = Animator.StringToHash(ReloadEmptyState);
         private static readonly int[] ReloadRoundHashes =
         {
             0,
@@ -58,38 +58,32 @@ namespace Y4NGZUpgrades.Weapons
         private static readonly int FireTriggerHash = Animator.StringToHash(FireTrigger);
         private static readonly int ReloadTriggerHash = Animator.StringToHash(ReloadTrigger);
 
-        /// <summary>Descendant whose renderers show the rocket seated in the tube (#531).</summary>
+        /// <summary>The RPG-7's seat node: its renderers show the rocket seated in the tube
+        /// (<see cref="WeaponModelAssetSet.SeatNodeNames"/>) and its origin is the rocket's spawn
+        /// anchor.</summary>
         internal const string RocketSeatName = "RocketSeat";
-        /// <summary>While the seat's renderers are unresolved, <see cref="SetRocketSeatVisible"/>
-        /// searches for them no sooner than this (unscaled time) after the last miss.</summary>
-        private const float RocketSeatRetrySeconds = 0.5f;
 
         // Layer-0 states of a launcher world prop (BA_RPG7_Prop, #531). Only FireOut parks the
         // rocket out of the tube; Hold and Reload keep it on the seat. Checked with HasState on
         // first use (EnsureLauncherRocketSeated) rather than trusted.
         private const string LauncherHoldState = "Hold";
-        private const string LauncherReloadState = "Reload";
+        private const string ReloadState = "Reload";
         private const string LauncherFireOutState = "FireOut";
         private static readonly int LauncherHoldHash = Animator.StringToHash(LauncherHoldState);
-        private static readonly int LauncherReloadHash = Animator.StringToHash(LauncherReloadState);
+        internal static readonly int ReloadStateHash = Animator.StringToHash(ReloadState);
         private static readonly int LauncherFireOutHash = Animator.StringToHash(LauncherFireOutState);
 
         private Animator _animator;
         private float _fireLength = 0.05f;
         private bool _hasLocked;
         private bool _hasReloadEmpty;
+        private bool _hasPistolReload;
         private bool _hasRest;
         private bool _hasFireOutTrigger;
         private bool _hasReloadTrigger;
         /// <summary>The fire dispatch selected once from the asset opt-in and Trigger parameters.</summary>
         private WeaponPropFireMode _fireMode;
         private readonly bool[] _hasReloadRounds = new bool[5];
-        private Renderer[] _rocketSeatRenderers;
-        /// <summary>The <c>Time.unscaledTime</c> before which a missing seat is not searched for again.</summary>
-        private float _rocketSeatRetryAt;
-        /// <summary>The seat state <see cref="SetRocketSeatVisible"/> last wrote in full, valid once
-        /// the seat's renderers are resolved.</summary>
-        private bool _rocketSeatWantedVisible;
         /// <summary>The <c>RocketSeat</c> transform, resolved only for <see cref="DescribeRocketSeat"/>.</summary>
         private Transform _rocketSeatTransform;
         private bool _launcherStatesResolved;
@@ -117,6 +111,9 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>Trigger parameters <see cref="SetTrigger"/> has looked up, the same way
         /// (#531 chainsaw <c>Pull</c>).</summary>
         private System.Collections.Generic.Dictionary<string, int> _triggerParameters;
+        /// <summary>Float parameters <see cref="SetFloat"/> has looked up, the same way (Riot Shield
+        /// <c>Expansion</c>).</summary>
+        private System.Collections.Generic.Dictionary<string, int> _floatParameters;
         private const int MissingParameter = 0;
 
         /// <summary>
@@ -156,6 +153,8 @@ namespace Y4NGZUpgrades.Weapons
             prop._hasRest = animator.HasState(0, RestHash);
             prop._hasLocked = animator.HasState(0, LockedHash);
             prop._hasReloadEmpty = animator.HasState(0, ReloadEmptyHash);
+            prop._hasPistolReload = weapon.ConfigId == WeaponCatalog.X18Id &&
+                animator.HasState(0, ReloadStateHash);
             for (int rounds = 1; rounds <= 4; rounds++)
                 prop._hasReloadRounds[rounds] = animator.HasState(0, ReloadRoundHashes[rounds]);
 
@@ -184,64 +183,39 @@ namespace Y4NGZUpgrades.Weapons
             return prop;
         }
 
-        /// <summary>
-        /// Show or hide the rocket seated in the tube: every renderer under the descendant named
-        /// exactly <c>RocketSeat</c> (#531). Uses <see cref="Renderer.forceRenderingOff"/>, not
-        /// <c>enabled</c>, so it composes with vanilla's pocketing and the first-person hide of
-        /// the held model, which both write <c>enabled</c> and restore it later. The full state is
-        /// written only when <paramref name="visible"/> flips or the renderers were just resolved.
-        /// On any other frame only the hide direction is repaired: while hidden, a renderer some
-        /// other writer turned back on is forced off again. Showing is never re-applied, because
-        /// Y4NGZUpgrades' Camo Shell cloak hides a cloaked holder's item renderers through the same
-        /// flag on observers and must win. While the seat is not found (the model can mount after
-        /// this component) it is searched for again at most every
-        /// <see cref="RocketSeatRetrySeconds"/>; a model without a <c>RocketSeat</c> therefore
-        /// costs one hierarchy walk per interval and is otherwise ignored.
-        /// </summary>
-        internal void SetRocketSeatVisible(bool visible)
-        {
-            bool resolved = false;
-            if (_rocketSeatRenderers == null)
-            {
-                float now = Time.unscaledTime;
-                if (now < _rocketSeatRetryAt)
-                    return;
-                _rocketSeatRenderers = FindRocketSeatRenderers(transform);
-                if (_rocketSeatRenderers == null)
-                {
-                    _rocketSeatRetryAt = now + RocketSeatRetrySeconds;
-                    return;
-                }
-                resolved = true;
-            }
-
-            if (resolved || visible != _rocketSeatWantedVisible)
-            {
-                _rocketSeatWantedVisible = visible;
-                ApplyRocketSeatVisible(_rocketSeatRenderers, visible);
-            }
-            else if (!visible)
-            {
-                ApplyRocketSeatVisible(_rocketSeatRenderers, false);
-            }
-        }
-
         /// <summary>Renderers under the first descendant of <paramref name="root"/> named exactly
-        /// <see cref="RocketSeatName"/>, or null when there is no such descendant or it carries no
-        /// renderer. Shared with the first-person prop.</summary>
-        internal static Renderer[] FindRocketSeatRenderers(Transform root)
+        /// each of <paramref name="nodeNames"/>, in that order, or null when none of them is found
+        /// or carries a renderer. Shared by the world model and the first-person prop.</summary>
+        internal static Renderer[] FindSeatRenderers(Transform root, string[] nodeNames)
         {
-            Transform seat = FindDescendantByExactName(root, RocketSeatName);
-            if (seat == null)
-                return null;
+            Renderer[] found = null;
+            for (int i = 0; i < nodeNames.Length; i++)
+            {
+                Transform node = FindDescendantByExactName(root, nodeNames[i]);
+                if (node == null)
+                    continue;
 
-            Renderer[] renderers = seat.GetComponentsInChildren<Renderer>(true);
-            return renderers.Length > 0 ? renderers : null;
+                Renderer[] renderers = node.GetComponentsInChildren<Renderer>(true);
+                if (renderers.Length == 0)
+                    continue;
+
+                if (found == null)
+                {
+                    found = renderers;
+                    continue;
+                }
+
+                int start = found.Length;
+                System.Array.Resize(ref found, start + renderers.Length);
+                System.Array.Copy(renderers, 0, found, start, renderers.Length);
+            }
+
+            return found;
         }
 
         /// <summary>Sets <see cref="Renderer.forceRenderingOff"/> to <c>!visible</c> on every live
-        /// renderer whose flag differs. Shared with the first-person prop.</summary>
-        internal static void ApplyRocketSeatVisible(Renderer[] renderers, bool visible)
+        /// renderer whose flag differs. Shared by the world model and the first-person prop.</summary>
+        internal static void ApplySeatVisible(Renderer[] renderers, bool visible)
         {
             bool forcedOff = !visible;
             for (int i = 0; i < renderers.Length; i++)
@@ -288,7 +262,7 @@ namespace Y4NGZUpgrades.Weapons
                 case RocketSeatPoseCorrection.Reload:
                     _animator.ResetTrigger(ReloadTriggerHash);
                     _animator.Play(
-                        LauncherReloadHash, 0,
+                        ReloadStateHash, 0,
                         RocketRules.ReloadPoseNormalizedTime(reloadClipSeconds, _launcherReloadClipLength));
                     _launcherSeatCorrected = true;
                     return true;
@@ -313,7 +287,7 @@ namespace Y4NGZUpgrades.Weapons
 
             _launcherStatesResolved = true;
             _hasLauncherStates = _animator.HasState(0, LauncherHoldHash)
-                && _animator.HasState(0, LauncherReloadHash)
+                && _animator.HasState(0, ReloadStateHash)
                 && _animator.HasState(0, LauncherFireOutHash);
             _launcherReloadClipLength = 0f;
             RuntimeAnimatorController controller = _animator.runtimeAnimatorController;
@@ -334,10 +308,11 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// One line describing the world seat for the RPG-7's seat receipt: the prop's layer-0
-        /// state, the seat's first renderer's flags, and the local position of the seat's parent
-        /// (the <c>Rocket</c> bone the takes move). Allocates; call only when something changed.
+        /// state, how many <paramref name="seatRenderers"/> the world seat has (null while
+        /// unresolved) and the first one's flags, and the local position of the seat's parent (the
+        /// <c>Rocket</c> bone the takes move). Allocates; call only when something changed.
         /// </summary>
-        internal string DescribeRocketSeat()
+        internal string DescribeRocketSeat(Renderer[] seatRenderers)
         {
             string state = "other";
             bool inTransition = false;
@@ -346,15 +321,15 @@ namespace Y4NGZUpgrades.Weapons
                 int hash = _animator.GetCurrentAnimatorStateInfo(0).shortNameHash;
                 if (hash == LauncherHoldHash)
                     state = LauncherHoldState;
-                else if (hash == LauncherReloadHash)
-                    state = LauncherReloadState;
+                else if (hash == ReloadStateHash)
+                    state = ReloadState;
                 else if (hash == LauncherFireOutHash)
                     state = LauncherFireOutState;
                 inTransition = _animator.IsInTransition(0);
             }
 
-            Renderer first = _rocketSeatRenderers != null ? _rocketSeatRenderers[0] : null;
-            string renderers = _rocketSeatRenderers != null ? _rocketSeatRenderers.Length.ToString() : "none";
+            Renderer first = seatRenderers != null ? seatRenderers[0] : null;
+            string renderers = seatRenderers != null ? seatRenderers.Length.ToString() : "none";
             string forcedOff = first != null ? first.forceRenderingOff.ToString() : "-";
             string enabled = first != null ? first.enabled.ToString() : "-";
 
@@ -465,6 +440,14 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            // X18 has a single unnumbered Reload state. Its part motion
+            // ends before the arms do, so retain the existing gameplay clock.
+            if (!wasEmpty && _hasPistolReload)
+            {
+                _animator.Play(ReloadStateHash, 0, 0f);
+                return;
+            }
+
             int rounds = Mathf.Clamp(roundsDrawn, 1, 4);
             if (_hasReloadRounds[rounds])
             {
@@ -535,6 +518,22 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
 
             _animator.SetBool(hash, value);
+            return true;
+        }
+
+        /// <summary>
+        /// Set an authored Animator float, such as the Riot Shield's <c>Expansion</c>, under the same
+        /// rules as <see cref="SetBool"/>: only a controller that declares a Float parameter of
+        /// exactly that name is touched, the lookup is done once per name and cached, an
+        /// uninitialised controller is scanned again on the next call, and false means nothing was
+        /// written.
+        /// </summary>
+        internal bool SetFloat(string name, float value)
+        {
+            if (!TryResolveParameter(ref _floatParameters, name, AnimatorControllerParameterType.Float, out int hash))
+                return false;
+
+            _animator.SetFloat(hash, value);
             return true;
         }
 

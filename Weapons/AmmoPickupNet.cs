@@ -27,6 +27,9 @@ namespace Y4NGZUpgrades.Weapons
     /// slots and claims it, answers with <see cref="LoadedMessage"/>, and the holder removes the box
     /// through vanilla before it banks.
     ///
+    /// <b>Box counts</b> (a family kept as inventory items). See AmmoPickupNet.Rounds.cs: the holder
+    /// spends rounds from a box in its slots, the host keeps the count and removes an emptied box.
+    ///
     /// <b>Named messages</b> for the reason in <see cref="Y4NGZWeaponNet"/>: an RPC on a plugin
     /// type is never weaved. The reserve itself stays client-local; the host decides only who gets
     /// the box.
@@ -40,6 +43,11 @@ namespace Y4NGZUpgrades.Weapons
         private const string SoundMessage = "Y4NGZ_Ammo_Sound_v1";
         private const string LoadMessage = "Y4NGZ_Ammo_Load_v1";
         private const string LoadedMessage = "Y4NGZ_Ammo_Loaded_v1";
+        private const string BoxClearedMessage = "Y4NGZ_Ammo_BoxCleared_v1";
+
+        /// <summary>Ordered on the same NGO channel as GrabObjectClientRpc / DestroyObjectMessage
+        /// so ammo load/clear messages never reorder across grabs or despawns (BetterArmory#12).</summary>
+        private const NetworkDelivery MessageDelivery = NetworkDelivery.ReliableFragmentedSequenced;
 
         /// <summary>One request in flight across collect and load.</summary>
         private static readonly AmmoCollectRequestGate Gate = new AmmoCollectRequestGate();
@@ -61,7 +69,12 @@ namespace Y4NGZUpgrades.Weapons
                 messaging.RegisterNamedMessageHandler(SoundMessage, OnSoundMessage);
                 messaging.RegisterNamedMessageHandler(LoadMessage, OnLoadMessage);
                 messaging.RegisterNamedMessageHandler(LoadedMessage, OnLoadedMessage);
-                Plugin.Log?.LogInfo("[Y4NGZAmmo] Ammo collect and load named-message handlers registered.");
+                messaging.RegisterNamedMessageHandler(BoxClearedMessage, OnBoxClearedMessage);
+                messaging.RegisterNamedMessageHandler(SpendMessage, OnSpendMessage);
+                messaging.RegisterNamedMessageHandler(RoundsMessage, OnRoundsMessage);
+                messaging.RegisterNamedMessageHandler(RoundsSnapshotRequestMessage, OnRoundsSnapshotRequest);
+                messaging.RegisterNamedMessageHandler(RoundsSnapshotMessage, OnRoundsSnapshotMessage);
+                Plugin.Log?.LogInfo("[Y4NGZAmmo] Ammo collect, load and box count named-message handlers registered.");
             }
             catch (Exception e)
             {
@@ -71,7 +84,7 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>Called on disconnect: disarm the latch, forget any in-flight request, a load
-        /// deferred by a grab and the host's claimed boxes.</summary>
+        /// deferred by a grab, the host's claimed boxes and its snapshot answers.</summary>
         internal static void Reset()
         {
             Latch.Disarm();
@@ -79,6 +92,8 @@ namespace Y4NGZUpgrades.Weapons
             _hasDeferredLoad = false;
             _deferredLoadConfigId = null;
             ClaimedBoxes.Clear();
+            ClearedByHostBoxIds.Clear();
+            RoundsSnapshotRequests.Clear();
         }
 
         // -----------------------------------------------------------------------------------------
@@ -132,7 +147,7 @@ namespace Y4NGZUpgrades.Weapons
             try
             {
                 writer.WriteValueSafe(pickupId);
-                messaging.SendNamedMessage(message, NetworkManager.ServerClientId, writer);
+                messaging.SendNamedMessage(message, NetworkManager.ServerClientId, writer, MessageDelivery);
             }
             catch (Exception e)
             {
@@ -348,6 +363,7 @@ namespace Y4NGZUpgrades.Weapons
                 // A vanilla shell has no ConsumptionStarted; the claim flag and the synchronous
                 // despawn below arbitrate it alone.
                 facts.ClaimedOnServer = grabbable.heldByPlayerOnServer || (pickup != null && pickup.ConsumptionStarted);
+                facts.KeptAsItem = pickup != null && AmmoStorage.UsesInventory(pickup.Config.AmmoType);
             }
             if (facts.PickupFound && picker != null)
             {
@@ -426,7 +442,7 @@ namespace Y4NGZUpgrades.Weapons
                 writer.WriteValueSafe(pickupId);
                 writer.WriteValueSafe((byte)verdict);
                 writer.WriteValueSafe(configId);
-                messaging.SendNamedMessage(message, clientId, writer);
+                messaging.SendNamedMessage(message, clientId, writer, MessageDelivery);
             }
             catch (Exception e)
             {
@@ -472,7 +488,7 @@ namespace Y4NGZUpgrades.Weapons
                 {
                     writer.WriteValueSafe(picker.NetworkObjectId);
                     writer.WriteValueSafe(configId);
-                    messaging.SendNamedMessage(SoundMessage, clientId, writer);
+                    messaging.SendNamedMessage(SoundMessage, clientId, writer, MessageDelivery);
                 }
                 catch (Exception e)
                 {

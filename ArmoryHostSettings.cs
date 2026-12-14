@@ -41,6 +41,12 @@ namespace BetterArmory
         /// <summary>True from a snapshot that applied until <see cref="UseOwnSettings"/>.</summary>
         internal static bool UsingHostSettings { get; private set; }
 
+        /// <summary>True on a lobby client from joining until it leaves, set by
+        /// <see cref="ArmoryHostSettingsNet"/> before it starts the lobby's settings. A key whose host
+        /// sent no value then plays its default instead of this player's own where a split lobby would
+        /// break (<see cref="StorageModeRules.InUse"/>).</summary>
+        internal static bool LobbyClient { get; set; }
+
         /// <summary>Changes each time the values the game reads change.</summary>
         internal static int Revision { get; private set; }
 

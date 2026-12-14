@@ -56,7 +56,7 @@ namespace BetterArmory
     {
         public const string Guid = "com.y4ngz.betterarmory";
         public const string Name = "BetterArmory";
-        public const string Version = "1.1.4";
+        public const string Version = "1.2.0";
 
         internal static Plugin Instance { get; private set; }
         internal static ManualLogSource Log { get; private set; }
@@ -101,6 +101,7 @@ namespace BetterArmory
         public static ConfigEntry<string> WeaponsFpPropRotDelta;
         public static ConfigEntry<float> WeaponsFpPropScaleMult;
         public static ConfigEntry<bool> WeaponsFingerCurlDiagnostics;
+        public static ConfigEntry<float> WeaponsNetRopeWidthScale;
         public static ConfigEntry<bool> WeaponsLegacyEnemySpherecast;
         public static ConfigEntry<bool> WeaponsHitResolutionDiagnostics;
         public static ConfigEntry<bool> WeaponsBulletHoleDecalsEnabled;
@@ -482,13 +483,13 @@ namespace BetterArmory
             WeaponsHsVisualRot = DevConfig.Bind("Weapons", "Heavy Shotgun Visual Rot", "0,0,0",
                 "Heavy Shotgun native visual-root euler nudge 'x,y,z' on top of its accepted grip mount. Re-read on each spawn.");
             WeaponsHsVisualScale = DevConfig.Bind("Weapons", "Heavy Shotgun Visual Scale", 1f,
-                "Heavy Shotgun native visual-root scale multiplier on top of its accepted 1.5523 base scale. Re-read on each spawn.");
+                "Developer only. Heavy Shotgun size multiplier on its accepted 1.3195 base scale (1.168 m): scales the dropped/world size and the third-person carried size together; 0.887 gives 1.036 m. First person is unaffected. Re-read on each spawn and each equip.");
             WeaponsRevolverVisualPos = DevConfig.Bind("Weapons", "Revolver Visual Pos", "0,0,0",
                 "Revolver native visual-root position nudge 'x,y,z' on top of its accepted grip mount. Re-read on each spawn.");
             WeaponsRevolverVisualRot = DevConfig.Bind("Weapons", "Revolver Visual Rot", "0,0,0",
                 "Revolver native visual-root euler nudge 'x,y,z' on top of its accepted grip mount. Re-read on each spawn.");
             WeaponsRevolverVisualScale = DevConfig.Bind("Weapons", "Revolver Visual Scale", 1f,
-                "Revolver native visual-root scale multiplier on top of its accepted 1.4427 base scale. Re-read on each spawn.");
+                "Developer only. Revolver size multiplier on its accepted 1.4427 base scale: scales the dropped/world size and the third-person carried size together. First person is unaffected. Re-read on each spawn and each equip.");
             // Zero in shipped builds. Y4NGZWeaponBase.TryDevGrantReserve runs it on every equip, so a
             // non-zero value gives a player who picks up a scrap-spawned weapon with an empty reserve
             // a free magazine.
@@ -512,6 +513,8 @@ namespace BetterArmory
                 "First-person Heavy Shotgun prop local scale multiplier. Re-read on each interaction start.");
             WeaponsFingerCurlDiagnostics = DevConfig.Bind("Weapons", "Finger Curl Diagnostics", false,
                 "Diagnostic-only: log the live first-person finger, fingertip, and thumb curl deltas every two seconds while a weapon is held. Off by default; enable only when tuning the hand pose.");
+            WeaponsNetRopeWidthScale = DevConfig.Bind("Weapons", "Net Rope Width Scale", NetGunRules.DefaultRopeWidthScale,
+                "Rope thickness multiplier for the Net Gun's flying and wrapped nets; each net keeps its size. Read on each new net.");
             WeaponsHitResolutionDiagnostics = DevConfig.Bind("Weapon Debug", "Hit Resolution", false,
                 "Diagnostic-only: log every pellet's enemy hit resolution (cast origin, each enemy-layer candidate and why it was kept or rejected, the chosen one) as [Y4NGZHitRes] lines, for diagnosing missed enemy hits. Very verbose; leave off in play.");
             WeaponsBulletHoleDecalsEnabled = Config.Bind("Weapons", "Bullet Hole Decals", true,

@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
 using System.Text.RegularExpressions;
 
@@ -7,8 +8,8 @@ namespace Y4NGZUpgrades.Weapons
     /// <summary>
     /// Hold-to-throw rules for both throwables (#543), kept free of Unity, Netcode and BepInEx so a
     /// console check can link this file (with <see cref="MolotovRules"/>) on its own. The throw key
-    /// winds the throw up to the clip's ready pose, the throw stays there while the key is held (at
-    /// most <see cref="MaxHoldSeconds"/>) and goes on when it is let go. The grenade's timing comes
+    /// winds the throw up to the clip's ready pose, which stays pinned until key-up.
+    /// The grenade's timing comes
     /// from its manifest's top-level keys (<see cref="ResolveManifestTiming"/>); the molotov's from
     /// its three first-person clips (<see cref="TryReadFirstPersonClips"/>,
     /// <see cref="TryResolveClipTiming"/>). The manifest helpers read and rewrite the throw
@@ -20,8 +21,8 @@ namespace Y4NGZUpgrades.Weapons
         internal const float StowSeconds = 0.28f;
         /// <summary>Release to the end of the throw for a clip that ends sooner.</summary>
         internal const float RestoreAfterReleaseSeconds = 0.80f;
-        /// <summary>Longest time pinned at the ready pose before the throw goes on its own.</summary>
-        internal const float MaxHoldSeconds = 6f;
+        /// <summary>While pinned, renew the same throw before its bounded leases expire.</summary>
+        internal const float RenewalSeconds = 4f;
         /// <summary>A manifest without a usable <c>readyTime</c> holds this far before its release.</summary>
         internal const float ReadyFallbackLeadSeconds = 0.05f;
         /// <summary>The clip end is kept within this of the release, so a long clip cannot stretch the throw.</summary>
@@ -32,23 +33,25 @@ namespace Y4NGZUpgrades.Weapons
         internal const float ThrowDeadlineMarginSeconds = 1.5f;
         /// <summary>Host ticket slack over the latest release, for latency.</summary>
         internal const float TicketSlackSeconds = 1.5f;
-        /// <summary>The library's own wall-clock end sits this far past the longest held clip; a
-        /// backstop only, the consumer ends the session first.</summary>
-        internal const float ManifestBackstopSlackSeconds = 3f;
         /// <summary>The vanilla PullGrenadePin upper-body emote a remote observer sees at the release.</summary>
         internal const float VanillaThrowSeconds = 1.16f;
         /// <summary>The molotov Draw's authored lid flick and lighter flame, before rag ignition.</summary>
         internal const float MolotovLighterSeconds = 0.4f;
 
-        /// <summary>The host's ticket outlives the latest possible release (stow, the longest
-        /// release, a full hold) plus slack. Bounded, never renewed: a new start replaces it.</summary>
+        // These budgets apply from the start or most recent renewal. A dead routine can no
+        // longer renew, so losing an owner leaves a bounded ticket and a bounded stow.
         internal const float TicketLifetimeSeconds =
-            StowSeconds + MolotovRules.MaxReleaseSeconds + MaxHoldSeconds + TicketSlackSeconds;
-
-        /// <summary>The longest local throw <see cref="LocalDeadlineSeconds"/> can return.</summary>
+            StowSeconds + MolotovRules.MaxReleaseSeconds + RenewalSeconds + TicketSlackSeconds;
         internal const float MaxLocalThrowSeconds =
             StowSeconds + (MolotovRules.MaxReleaseSeconds + MaxFollowThroughSeconds + ExitGraceSeconds) +
-            MaxHoldSeconds + ThrowDeadlineMarginSeconds;
+            RenewalSeconds + ThrowDeadlineMarginSeconds;
+
+        // One monotonically increasing throw ID per owner each round. A repeated Start can
+        // extend the live throw only. A completed, expired or superseded ID stays spent.
+        internal static bool AcceptStartId(uint incoming, uint previous, bool sameLiveThrow) =>
+            incoming != 0 && (previous == 0 || (incoming == previous
+                ? sameLiveThrow
+                : unchecked((int)(incoming - previous)) > 0));
 
         /// <summary>A remote observer stops waiting for a release once the host's ticket could no
         /// longer accept one and the release message has had time to arrive.</summary>
@@ -201,7 +204,7 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>
         /// True on the tick a throw leaves its hold decision, the moment the molotov's Throw trigger
-        /// goes: the tick of <see cref="ThrowHoldEvents.ExitHold"/> (key up or the cap), or for a tap
+        /// goes: the tick of <see cref="ThrowHoldEvents.ExitHold"/> (key up), or for a tap
         /// any tick after the clip has started with the key let go (the Draw then runs to its end
         /// before the Throw plays). The caller sends the trigger on the first such tick only.
         /// </summary>
@@ -224,10 +227,10 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>The janitor's budget for one local throw: the stow, the clip to its finish, a
-        /// full hold and slack.</summary>
+        /// renewal interval and slack.</summary>
         internal static float LocalDeadlineSeconds(in ThrowTiming t)
         {
-            return StowSeconds + FinishSeconds(t) + MaxHoldSeconds + ThrowDeadlineMarginSeconds;
+            return StowSeconds + FinishSeconds(t) + RenewalSeconds + ThrowDeadlineMarginSeconds;
         }
 
         /// <summary>The reticle shows from the throw's start until the release.</summary>
@@ -285,27 +288,41 @@ namespace Y4NGZUpgrades.Weapons
             return TryGetObjectText(json, objectKey, out string block) && TryReadString(block, key, out value);
         }
 
-        /// <summary>
-        /// The manifest the Interactions library is given for a held throw. The library ends its
-        /// session by wall clock at <c>durationSeconds</c> and releases the prop at
-        /// <c>releaseSeconds</c>, neither of which knows about the hold. The backstop is
-        /// <paramref name="clipEnd"/> plus a full hold plus <see cref="ManifestBackstopSlackSeconds"/>
-        /// (the consumer ends the session first): it replaces the first <c>durationSeconds</c>, or is
-        /// inserted as the first top-level key when the manifest has none (the molotov's). Every
-        /// <c>releaseSeconds</c> becomes 0 (the consumer hides the prop at its own release). Every
-        /// other byte is kept.
-        /// </summary>
-        internal static string RewriteManifestForHold(string json, float clipEnd)
+        // A zero duration is an explicitly stopped interaction. Both the clip and the hand
+        // prop follow the throw clock, including interruptions, irrespective of time held.
+        internal static string RewriteManifestForHold(string json)
         {
             if (string.IsNullOrEmpty(json))
                 return json;
 
-            string backstop = (clipEnd + MaxHoldSeconds + ManifestBackstopSlackSeconds)
-                .ToString("0.0###", CultureInfo.InvariantCulture);
             string rewritten = DurationValue.IsMatch(json)
-                ? DurationValue.Replace(json, match => match.Groups[1].Value + backstop, 1)
-                : InsertFirstKey(json, "\"durationSeconds\": " + backstop);
+                ? DurationValue.Replace(json, match => match.Groups[1].Value + "0", 1)
+                : InsertFirstKey(json, "\"durationSeconds\": 0");
             return PropReleaseValue.Replace(rewritten, match => match.Groups[1].Value + "0");
+        }
+
+        // For a hotbar throw the incoming arm layer starts below the viewport. Crossfade
+        // from the equipped hands through those frames. End before the lighter cue.
+        internal const float HeldDrawSeconds = 0.36f;
+        // On an FP controller swap the live rig's wrist sweeps up and out during
+        // the first three 30 Hz frames. Start easing after those poses have passed.
+        private const float WristSettleSeconds = 0.10f;
+
+        internal static float HeldDrawWeight(float elapsed, bool firstPerson)
+        {
+            float start = firstPerson ? WristSettleSeconds : 0f;
+            float t = Math.Max(0f, Math.Min(1f, (elapsed - start) / (HeldDrawSeconds - start)));
+            return t * t * (3f - 2f * t);
+        }
+
+        internal static string HeldInteractionId(string id) => id + ".held";
+
+        internal static string RewriteHeldDraw(string holdJson, string id)
+        {
+            string held = holdJson.Replace("\"" + id + "\"", "\"" + HeldInteractionId(id) + "\"");
+            return Regex.Replace(held, "(" + KeyPattern("enterLayerFadeSeconds") + ")" + NumberPattern,
+                match => match.Groups[1].Value + HeldDrawSeconds.ToString(CultureInfo.InvariantCulture),
+                RegexOptions.CultureInvariant);
         }
 
         // `member` right after the root object's opening brace, with a comma unless the object is
@@ -441,6 +458,36 @@ namespace Y4NGZUpgrades.Weapons
         }
     }
 
+    /// <summary>
+    /// Owner-side requests awaiting a host Release or Cancel. An uncertain request survives
+    /// animation cleanup without retaining a player, item or coroutine. Round reset clears it.
+    /// </summary>
+    internal sealed class ThrowReleaseReceipts
+    {
+        private readonly Dictionary<uint, (ulong player, byte kind, Action refund)> _pending =
+            new Dictionary<uint, (ulong, byte, Action)>();
+
+        internal void Request(uint id, ulong player, byte kind, Action refund) =>
+            _pending.Add(id, (player, kind, refund));
+
+        internal bool Resolve(uint id, ulong player, byte kind, bool accepted)
+        {
+            if (!_pending.TryGetValue(id, out var request) || request.player != player || request.kind != kind)
+                return false;
+
+            _pending.Remove(id);
+            // The original debit stays reserved across animation cleanup. Only a definite
+            // refusal or failed send gives it back. Hotbar requests have no refund.
+            if (!accepted)
+                request.refund?.Invoke();
+            return true;
+        }
+
+        // An unanswered release may already have spawned on the host. Neither a round
+        // boundary nor a disconnect is proof of rejection.
+        internal void Clear() => _pending.Clear();
+    }
+
     internal enum ThrowHoldPhase
     {
         Stowing,
@@ -464,6 +511,7 @@ namespace Y4NGZUpgrades.Weapons
         BeginExit = 1 << 5,
         Finish = 1 << 6,
         Lighter = 1 << 7,
+        Renew = 1 << 8,
     }
 
     /// <summary>
@@ -482,7 +530,7 @@ namespace Y4NGZUpgrades.Weapons
         internal bool IgniteFired;
         internal bool LighterFired;
         internal bool ExitBegun;
-        internal bool ReleasedByCap;
+        private float _sinceRenewal;
 
         internal static ThrowHoldMachine Start()
         {
@@ -545,9 +593,11 @@ namespace Y4NGZUpgrades.Weapons
                 HoldElapsed += dt;
                 if (!KeyReleased)
                 {
-                    if (HoldElapsed < ThrowHoldRules.MaxHoldSeconds)
+                    _sinceRenewal += dt;
+                    if (_sinceRenewal < ThrowHoldRules.RenewalSeconds)
                         return events;
-                    ReleasedByCap = true;
+                    _sinceRenewal = 0f;
+                    return events | ThrowHoldEvents.Renew;
                 }
                 Phase = ThrowHoldPhase.Releasing;
                 clipTicked = true;

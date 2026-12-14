@@ -1,4 +1,5 @@
 using System;
+using BetterArmory.Ui;
 using GameNetcodeStuff;
 using Unity.Netcode;
 using UnityEngine;
@@ -46,6 +47,7 @@ namespace Y4NGZUpgrades.Weapons
 
         private static readonly HostBlindTable HostTable = new HostBlindTable();
         private static readonly VictimBlindState Victim = new VictimBlindState();
+        private static Vector3 _spraySourceWorld;
 
         private static ExtinguisherBlindRunner _runner;
         private static GameObject _veil;
@@ -64,7 +66,7 @@ namespace Y4NGZUpgrades.Weapons
         /// (server clock), or longer if it already is. Ignores null, every call on a client and every
         /// player <see cref="ExtinguisherRules.EvaluateBlindTarget"/> refuses.
         /// </summary>
-        internal static void HostMark(PlayerControllerB victim, PlayerControllerB holder)
+        internal static void HostMark(PlayerControllerB victim, PlayerControllerB holder, Vector3 sourceWorld)
         {
             if (victim == null)
                 return;
@@ -89,9 +91,10 @@ namespace Y4NGZUpgrades.Weapons
 
             // The host never messages itself: when it is the victim it applies the blind here.
             if (victimClientId == manager.LocalClientId)
-                VictimApply(expiry);
+                VictimApply(expiry, sourceWorld);
             else
-                ExtinguisherBlindNet.Send(victimClientId, expiry);
+                ExtinguisherBlindNet.Send(
+                    victimClientId, expiry, new ExtinguisherVec3(sourceWorld.x, sourceWorld.y, sourceWorld.z));
         }
 
         /// <summary>
@@ -100,7 +103,7 @@ namespace Y4NGZUpgrades.Weapons
         /// message whose expiry has passed starts nothing, and nothing starts while the local player
         /// is dead or not controlled.
         /// </summary>
-        internal static void VictimApply(float expiryServerTime)
+        internal static void VictimApply(float expiryServerTime, Vector3 sourceWorld)
         {
             NetworkManager manager = NetworkManager.Singleton;
             if (manager == null || !manager.IsListening)
@@ -114,8 +117,17 @@ namespace Y4NGZUpgrades.Weapons
             if (result != BlindApplyResult.Started && result != BlindApplyResult.Refreshed)
                 return;
 
+            _spraySourceWorld = sourceWorld;
             EnsureRunner();
-            ShowVeil(local);
+            if (VisorExternalBridge.IsVisorFogActive)
+            {
+                VisorExternalBridge.ReportSteamSpray(sourceWorld, 1f, 0.45f);
+                ReleaseVeil();
+            }
+            else
+            {
+                ShowVeil(local);
+            }
         }
 
         /// <summary>
@@ -124,9 +136,11 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static void ResetAll()
         {
+            bool wasEngaged = Victim.Stop();
             HostTable.Clear();
-            Victim.Stop();
             DestroyVeil();
+            if (wasEngaged)
+                VisorExternalBridge.ClearAll();
         }
 
         /// <summary>Creates the hidden, persistent runner on first use. Idempotent.</summary>
@@ -193,10 +207,21 @@ namespace Y4NGZUpgrades.Weapons
             {
                 Victim.Stop();
                 ClearVeil();
+                VisorExternalBridge.ClearAll();
                 return;
             }
 
-            ShowVeil(local);
+            // Drive Y4NGZUI's HDRP visor fog/condensation/beads/directional bloom when active;
+            // keep vanilla helmet condensation + camera veil fallback when standalone or visor fog is off.
+            if (VisorExternalBridge.IsVisorFogActive)
+            {
+                VisorExternalBridge.ReportSteamSpray(_spraySourceWorld, 1f, 0.45f);
+                ReleaseVeil();
+            }
+            else
+            {
+                ShowVeil(local);
+            }
 
             HUDManager hud = HUDManager.Instance;
             if (hud != null)

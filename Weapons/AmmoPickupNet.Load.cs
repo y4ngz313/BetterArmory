@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using GameNetcodeStuff;
+using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
 
@@ -32,8 +33,14 @@ namespace Y4NGZUpgrades.Weapons
     /// </summary>
     internal static partial class AmmoPickupNet
     {
-        /// <summary>Host only: boxes a load claimed that are still spawned.</summary>
+        /// <summary>Host only: claimed boxes (a load, or the spend that emptied one) still spawned.</summary>
         private static readonly List<GrabbableObject> ClaimedBoxes = new List<GrabbableObject>();
+
+        /// <summary>Client only: box NetworkObjectIds already cleared and despawned by a 1.1.6+ host
+        /// via <see cref="BoxClearedMessage"/> so <see cref="RemoveLoadedBox"/> never runs vanilla's
+        /// throwingObject-locking <c>DespawnHeldObject</c> path (BetterArmory#12).</summary>
+        private static readonly HashSet<ulong> ClearedByHostBoxIds = new HashSet<ulong>();
+        private const int MaxClearedByHostHistory = 64;
 
         private static bool _tickFailureLogged;
 
@@ -166,21 +173,29 @@ namespace Y4NGZUpgrades.Weapons
             PlayGrabSound(LocalPlayer(), configId);
         }
 
-        /// <summary>False only when the box is in one of the local player's slots and vanilla's
-        /// removal left it there.</summary>
+        /// <summary>False only when an older host did not despawn the box and fallback removal left it
+        /// sitting in a local slot.</summary>
         private static bool RemoveLoadedBox(ulong boxId, AmmoPickupConfig config)
         {
             PlayerControllerB local = LocalPlayer();
             NetworkManager manager = NetworkManager.Singleton;
-            GrabbableObject box = null;
-            if (manager != null && manager.SpawnManager != null
-                && manager.SpawnManager.SpawnedObjects.TryGetValue(boxId, out NetworkObject networkObject)
-                && networkObject != null)
+            GrabbableObject box = ResolveSpawnedBox(manager, boxId);
+
+            bool clearedByHost = ClearedByHostBoxIds.Remove(boxId);
+            if (clearedByHost || box == null || !box.IsSpawned)
             {
-                box = networkObject.GetComponent<GrabbableObject>();
+                // Host-authoritative path (1.1.6+, BetterArmory#12): the host already cleared the
+                // box on its side, broadcast BoxClearedMessage and despawned the NetworkObject. Run
+                // an idempotent local clear to guarantee empty hands/slot/weight/HUD and never enter
+                // vanilla's throwingObject-locking DespawnHeldObject().
+                if (local != null)
+                    ClearBoxFromPlayer(local, box, boxId, isLocalOwner: true);
+                return true;
             }
 
-            int slot = box != null && local != null && local.ItemSlots != null ? Array.IndexOf(local.ItemSlots, box) : -1;
+            // Legacy fallback only when connected to an older host (< 1.1.6) that did not send
+            // BoxClearedMessage or despawn the box itself.
+            int slot = local != null && local.ItemSlots != null ? Array.IndexOf(local.ItemSlots, box) : -1;
             if (slot < 0)
             {
                 Plugin.Log?.LogInfo(
@@ -189,31 +204,260 @@ namespace Y4NGZUpgrades.Weapons
                 return true;
             }
 
-            if (slot == local.currentItemSlot && local.currentlyHeldObjectServer == box)
+            try
             {
-                // Vanilla's consume of a used key: the owner clears its slot, the host despawns the
-                // box and every other peer clears its copy of the slot. It never discards the box, so
-                // a box loaded inside the ship does not count as scrap brought aboard. It leaves the
-                // box's control tips up, which nothing else would clear while the hands stay empty.
-                local.DespawnHeldObject();
-                HUDManager hud = HUDManager.Instance;
-                if (hud != null)
-                    hud.ClearControlTips();
+                if (slot == local.currentItemSlot && local.currentlyHeldObjectServer == box)
+                {
+                    // Guard against extra-slot / backpack mods where HUDManager.itemSlotIcons is
+                    // shorter than PlayerControllerB.ItemSlots (BetterArmory#12).
+                    HUDManager hud = HUDManager.Instance;
+                    bool hudSlotSafe = slot == 50
+                        || (hud != null && hud.itemSlotIcons != null && slot >= 0 && slot < hud.itemSlotIcons.Length);
+                    if (hudSlotSafe)
+                    {
+                        local.DespawnHeldObject();
+                        if (hud != null)
+                            hud.ClearControlTips();
+                    }
+                    else
+                    {
+                        ClearBoxFromPlayer(local, box, boxId, isLocalOwner: true);
+                    }
+                }
+                else
+                {
+                    local.DestroyItemInSlotAndSync(slot);
+                    VanillaShellConversion.ClearSlotIcon(slot);
+                }
             }
-            else
+            catch (Exception e)
             {
-                // Pocketed: the destroy vanilla's shotgun reload uses for a shell in another slot.
-                local.DestroyItemInSlotAndSync(slot);
-                VanillaShellConversion.ClearSlotIcon(slot);
+                Plugin.Log?.LogWarning(
+                    $"[Y4NGZAmmo] Fallback removal of {config.DisplayName} (box {boxId}) threw; clearing slot safely: {e.Message}");
+                ClearBoxFromPlayer(local, box, boxId, isLocalOwner: true);
             }
 
-            if (local.ItemSlots[slot] != null)
+            if (local.ItemSlots != null && slot >= 0 && slot < local.ItemSlots.Length && local.ItemSlots[slot] != null)
             {
                 Plugin.Log?.LogWarning(
                     $"[Y4NGZAmmo] The loaded {config.DisplayName} in slot {slot} was not removed; nothing banked.");
                 return false;
             }
             return true;
+        }
+
+        private static GrabbableObject ResolveSpawnedBox(NetworkManager manager, ulong boxId)
+        {
+            if (manager != null && manager.SpawnManager != null
+                && manager.SpawnManager.SpawnedObjects.TryGetValue(boxId, out NetworkObject networkObject)
+                && networkObject != null)
+            {
+                return networkObject.GetComponent<GrabbableObject>();
+            }
+            return null;
+        }
+
+        private static void OnBoxClearedMessage(ulong senderClientId, FastBufferReader reader)
+        {
+            try
+            {
+                NetworkManager manager = NetworkManager.Singleton;
+                if (manager == null || manager.IsServer || senderClientId != NetworkManager.ServerClientId)
+                    return;
+
+                reader.ReadValueSafe(out ulong holderNetworkObjectId);
+                reader.ReadValueSafe(out ulong boxId);
+
+                PlayerControllerB holder = null;
+                if (manager.SpawnManager != null
+                    && manager.SpawnManager.SpawnedObjects.TryGetValue(holderNetworkObjectId, out NetworkObject holderObj)
+                    && holderObj != null)
+                {
+                    holder = holderObj.GetComponent<PlayerControllerB>();
+                }
+
+                GrabbableObject box = ResolveSpawnedBox(manager, boxId);
+                PlayerControllerB local = LocalPlayer();
+                bool isLocalOwner = holder != null && local != null && holder == local;
+                if (isLocalOwner)
+                {
+                    if (ClearedByHostBoxIds.Count >= MaxClearedByHostHistory)
+                        ClearedByHostBoxIds.Clear();
+                    ClearedByHostBoxIds.Add(boxId);
+                }
+
+                if (holder != null)
+                    ClearBoxFromPlayer(holder, box, boxId, isLocalOwner);
+            }
+            catch (Exception e)
+            {
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Malformed box-cleared message from {senderClientId}: {e.Message}");
+            }
+        }
+
+        private static void BroadcastBoxCleared(NetworkManager manager, PlayerControllerB holder, ulong boxId)
+        {
+            CustomMessagingManager messaging = manager != null ? manager.CustomMessagingManager : null;
+            if (messaging == null || holder == null)
+                return;
+
+            ulong holderNetId = holder.NetworkObjectId;
+            foreach (ulong clientId in manager.ConnectedClientsIds)
+            {
+                if (clientId == manager.LocalClientId)
+                    continue;
+
+                var writer = new FastBufferWriter(sizeof(ulong) * 2, Allocator.Temp);
+                try
+                {
+                    writer.WriteValueSafe(holderNetId);
+                    writer.WriteValueSafe(boxId);
+                    messaging.SendNamedMessage(BoxClearedMessage, clientId, writer, MessageDelivery);
+                }
+                catch (Exception e)
+                {
+                    Plugin.Log?.LogWarning($"[Y4NGZAmmo] Box-cleared broadcast to client {clientId} failed: {e.Message}");
+                }
+                finally
+                {
+                    writer.Dispose();
+                }
+            }
+        }
+
+        /// <summary>
+        /// Null-safe, bounds-safe removal of a loaded ammo box from <paramref name="player"/> on any
+        /// peer (host, holder client or observer). Never sets <c>throwingObject</c>, never indexes
+        /// <c>HUDManager.itemSlotIcons</c> out of bounds (safe with extra-slot / backpack mods), and
+        /// clears both live and already-destroyed object references so the box can never stick in a
+        /// player's hand or softlock their inventory (BetterArmory#12).
+        /// </summary>
+        private static void ClearBoxFromPlayer(
+            PlayerControllerB player, GrabbableObject box, ulong boxId, bool isLocalOwner)
+        {
+            if (player == null)
+                return;
+
+            HUDManager hud = isLocalOwner ? HUDManager.Instance : null;
+            bool wasCurrentSlot = false;
+            bool clearedAny = false;
+            float weightDelta = box != null && box.itemProperties != null
+                ? box.itemProperties.weight - 1f
+                : 0f;
+
+            GrabbableObject[] slots = player.ItemSlots;
+            if (slots != null)
+            {
+                for (int i = 0; i < slots.Length; i++)
+                {
+                    GrabbableObject slotItem = slots[i];
+                    if (!MatchesLoadedBox(slotItem, box, boxId))
+                        continue;
+
+                    if (weightDelta == 0f && slotItem != null && slotItem.itemProperties != null)
+                        weightDelta = slotItem.itemProperties.weight - 1f;
+
+                    slots[i] = null;
+                    clearedAny = true;
+                    if (i == player.currentItemSlot)
+                        wasCurrentSlot = true;
+
+                    if (hud != null && hud.itemSlotIcons != null && i >= 0 && i < hud.itemSlotIcons.Length
+                        && hud.itemSlotIcons[i] != null)
+                    {
+                        hud.itemSlotIcons[i].enabled = false;
+                    }
+                }
+            }
+
+            if (MatchesLoadedBox(player.ItemOnlySlot, box, boxId))
+            {
+                if (weightDelta == 0f && player.ItemOnlySlot != null && player.ItemOnlySlot.itemProperties != null)
+                    weightDelta = player.ItemOnlySlot.itemProperties.weight - 1f;
+                player.ItemOnlySlot = null;
+                clearedAny = true;
+                if (player.currentItemSlot == 50)
+                    wasCurrentSlot = true;
+                if (hud != null && hud.itemOnlySlotIcon != null)
+                    hud.itemOnlySlotIcon.enabled = false;
+            }
+
+            bool wasHeld = MatchesLoadedBox(player.currentlyHeldObjectServer, box, boxId)
+                || MatchesLoadedBox(player.currentlyHeldObject, box, boxId)
+                || wasCurrentSlot;
+
+            if (wasHeld)
+            {
+                GrabbableObject heldRef = box != null ? box : player.currentlyHeldObjectServer;
+                if (weightDelta == 0f && heldRef != null && heldRef.itemProperties != null)
+                    weightDelta = heldRef.itemProperties.weight - 1f;
+
+                if (heldRef != null)
+                {
+                    try
+                    {
+                        player.SetSpecialGrabAnimationBool(false, heldRef);
+                    }
+                    catch
+                    {
+                    }
+                }
+
+                if (player.playerBodyAnimator != null)
+                {
+                    player.playerBodyAnimator.SetBool("cancelHolding", true);
+                    player.playerBodyAnimator.SetBool("Grab", false);
+                    player.playerBodyAnimator.SetBool("GrabValidated", false);
+                    player.playerBodyAnimator.SetBool("GrabInvalidated", false);
+                }
+
+                player.currentlyHeldObjectServer = null;
+                player.currentlyHeldObject = null;
+                player.isHoldingObject = false;
+                player.twoHanded = false;
+                player.twoHandedAnimation = false;
+                player.activatingItem = false;
+                player.IsInspectingItem = false;
+                player.throwingObject = false;
+
+                if (hud != null)
+                {
+                    if (hud.holdingTwoHandedItem != null)
+                        hud.holdingTwoHandedItem.enabled = false;
+                    hud.ClearControlTips();
+                }
+
+                clearedAny = true;
+            }
+
+            if (clearedAny && weightDelta != 0f)
+            {
+                player.carryWeight = Mathf.Clamp(player.carryWeight - weightDelta, 1f, 10f);
+                if (isLocalOwner && player.isPlayerControlled && StartOfRound.Instance != null)
+                    StartOfRound.Instance.SendChangedWeightEvent();
+            }
+
+            if (box != null)
+            {
+                box.isHeld = false;
+                box.isPocketed = false;
+                box.parentObject = null;
+                box.playerHeldBy = null;
+            }
+        }
+
+        private static bool MatchesLoadedBox(GrabbableObject candidate, GrabbableObject box, ulong boxId)
+        {
+            if (ReferenceEquals(candidate, null))
+                return false;
+            if (box != null && ReferenceEquals(candidate, box))
+                return true;
+            // Unity destroyed-object check: if the host's Despawn(true) arrived before BoxClearedMessage,
+            // the slot holds a non-null C# reference whose native Unity object is destroyed (candidate == null).
+            if (candidate == null)
+                return box == null;
+            NetworkObject netObj = candidate.NetworkObject;
+            return netObj != null && netObj.NetworkObjectId == boxId;
         }
 
         // -----------------------------------------------------------------------------------------
@@ -242,9 +486,11 @@ namespace Y4NGZUpgrades.Weapons
             AmmoCollectVerdict verdict = AmmoCollectVerdict.PickupMissing;
             string configId = string.Empty;
             PlayerControllerB holder = null;
+            GrabbableObject box = null;
+            NetworkObject boxNetObject = null;
             try
             {
-                verdict = TryClaimLoad(manager, senderClientId, boxId, out holder, out configId);
+                verdict = TryClaimLoad(manager, senderClientId, boxId, out holder, out configId, out box, out boxNetObject);
             }
             catch (Exception e)
             {
@@ -252,7 +498,10 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             if (verdict == AmmoCollectVerdict.Accepted)
+            {
                 BroadcastGrabSound(manager, holder, configId, senderClientId);
+                RemoveFromHolder(manager, holder, box, boxId, boxNetObject);
+            }
 
             if (senderClientId == manager.LocalClientId)
                 ApplyLoadAnswer(boxId, verdict, configId);
@@ -260,17 +509,51 @@ namespace Y4NGZUpgrades.Weapons
                 SendAnswer(manager, LoadedMessage, senderClientId, boxId, verdict, configId);
         }
 
+        /// <summary>
+        /// Host-authoritative removal of a box the host claimed (BetterArmory#12): clears it from
+        /// <paramref name="holder"/> here, tells every client on the ordered channel to clear it
+        /// (<see cref="BoxClearedMessage"/>), then despawns it, so no peer ever runs vanilla's
+        /// throwingObject-locking <c>DespawnHeldObject()</c>. A box that does not despawn waits for
+        /// <see cref="TickHost"/>.
+        /// </summary>
+        private static void RemoveFromHolder(
+            NetworkManager manager, PlayerControllerB holder, GrabbableObject box, ulong boxId, NetworkObject boxNetObject)
+        {
+            ClearBoxFromPlayer(holder, box, boxId, holder != null && holder == LocalPlayer());
+            BroadcastBoxCleared(manager, holder, boxId);
+
+            bool despawned = false;
+            if (boxNetObject != null && boxNetObject.IsSpawned)
+            {
+                try
+                {
+                    if (box != null && box.transform.parent != null)
+                        box.transform.SetParent(null, worldPositionStays: true);
+                    boxNetObject.Despawn(true);
+                    despawned = true;
+                }
+                catch (Exception e)
+                {
+                    Plugin.Log?.LogWarning($"[Y4NGZAmmo] Host despawn of box {boxId} threw safely: {e.Message}");
+                }
+            }
+            if (!despawned && box != null && !ClaimedBoxes.Contains(box))
+                ClaimedBoxes.Add(box);
+        }
+
         private static AmmoCollectVerdict TryClaimLoad(
             NetworkManager manager, ulong senderClientId, ulong boxId,
-            out PlayerControllerB holder, out string configId)
+            out PlayerControllerB holder, out string configId,
+            out GrabbableObject box, out NetworkObject networkObject)
         {
             holder = FindPlayerByClientId(senderClientId);
             configId = string.Empty;
+            box = null;
+            networkObject = null;
 
-            GrabbableObject box = null;
             AmmoPickupItem pickup = null;
             if (manager.SpawnManager != null
-                && manager.SpawnManager.SpawnedObjects.TryGetValue(boxId, out NetworkObject networkObject)
+                && manager.SpawnManager.SpawnedObjects.TryGetValue(boxId, out networkObject)
                 && networkObject != null
                 && networkObject.IsSpawned)
             {
@@ -279,6 +562,13 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             bool found = box != null && pickup != null;
+            bool inSenderSlots = false;
+            if (found && holder != null)
+            {
+                inSenderSlots = (holder.ItemSlots != null && Array.IndexOf(holder.ItemSlots, box) >= 0)
+                    || holder.ItemOnlySlot == box
+                    || holder.currentlyHeldObjectServer == box;
+            }
             var facts = new AmmoLoadFacts
             {
                 PickupFound = found,
@@ -286,8 +576,8 @@ namespace Y4NGZUpgrades.Weapons
                 SenderAlive = holder != null && !holder.isPlayerDead,
                 SenderControlled = holder != null && holder.isPlayerControlled,
                 Consumed = found && pickup.ConsumptionStarted,
-                InSenderSlots = found && holder != null && holder.ItemSlots != null
-                    && Array.IndexOf(holder.ItemSlots, box) >= 0,
+                KeptAsItem = found && AmmoStorage.UsesInventory(pickup.Config.AmmoType),
+                InSenderSlots = inSenderSlots,
             };
 
             AmmoCollectVerdict verdict = AmmoPickupCollectModel.JudgeLoad(facts);
@@ -298,11 +588,10 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             pickup.ConsumptionStarted = true;
-            // Keeps the box out of the ship scrap total (StartOfRound.GetValueOfAllScrap). The ship save
-            // skips it only when DawnLib's [Dawn Save System] Item Saving is disabled; Dawn's own save, the
-            // default, ignores this flag and still saves a claimed box.
+            // Keeps the box out of the ship scrap total (StartOfRound.GetValueOfAllScrap) and blocks
+            // any concurrent vanilla grab while we despawn it.
             box.itemUsedUp = true;
-            ClaimedBoxes.Add(box);
+            box.heldByPlayerOnServer = true;
             configId = pickup.ConfigId ?? string.Empty;
             Plugin.Log?.LogInfo(
                 $"[Y4NGZAmmo] Host accepted the load of {pickup.Config.DisplayName} (box {boxId}) for client {senderClientId}.");

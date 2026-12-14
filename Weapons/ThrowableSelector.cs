@@ -13,6 +13,11 @@ namespace Y4NGZUpgrades.Weapons
     /// Local state only, like the reserve it reads: the choice is persisted beside the rounds in
     /// the per-save reserve file (<see cref="AmmoReserveData.activeThrowable"/>), so death, round
     /// reset and disconnect never clear it. The rules live in <see cref="ThrowableSelectorModel"/>.
+    ///
+    /// The persisted kind belongs to the reserve: while throwables are inventory items
+    /// (<see cref="AmmoStorage.ThrowablesInInventory"/>) a held one is thrown with the item use, and
+    /// neither <see cref="Active"/> nor <see cref="TickLocal"/> runs (their one caller,
+    /// <c>GrenadeThrowPatches.TickLocalPlayer</c>, rests), so the reserve file is never read for them.
     /// </summary>
     internal static class ThrowableSelector
     {
@@ -61,7 +66,7 @@ namespace Y4NGZUpgrades.Weapons
         internal static int LastActiveReserve { get; private set; }
 
         /// <summary>The kind the throw key uses now: the persisted kind, normalised against the
-        /// current reserves. It has a reserve exactly when any throwable does.</summary>
+        /// current reserves. It has a reserve exactly when any throwable does. Reserve storage only.</summary>
         internal static ThrowableKind Active
         {
             get
@@ -75,9 +80,10 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        /// <summary>The local reserve for one kind; 0 for a kind with no reserve family.</summary>
+        /// <summary>The local player's count of one kind, from wherever throwables are kept
+        /// (<see cref="AmmoStorage.Get"/>); 0 for a kind with no family.</summary>
         internal static int ReserveOf(ThrowableKind kind) =>
-            TryGetAmmoType(kind, out WeaponAmmoType ammo) ? AmmoReserve.Get(ammo) : 0;
+            TryGetAmmoType(kind, out WeaponAmmoType ammo) ? AmmoStorage.Get(ammo) : 0;
 
         /// <summary>The reserve family a kind draws from: Grenades for the grenade, Molotovs for the
         /// molotov (#543). False only for a value outside <see cref="ThrowableKind"/>.</summary>
@@ -91,16 +97,48 @@ namespace Y4NGZUpgrades.Weapons
                 case ThrowableKind.Molotov:
                     ammo = WeaponAmmoType.Molotovs;
                     return true;
+                case ThrowableKind.Flare:
+                    ammo = WeaponAmmoType.Flares;
+                    return true;
+                case ThrowableKind.CryoGrenade:
+                    ammo = WeaponAmmoType.CryoGrenades;
+                    return true;
                 default:
                     ammo = default;
                     return false;
             }
         }
 
+        /// <summary>The kind a throwable family's item throws: the inverse of
+        /// <see cref="TryGetAmmoType"/>. False for a family that is not a throwable.</summary>
+        internal static bool TryGetKind(WeaponAmmoType ammo, out ThrowableKind kind)
+        {
+            switch (ammo)
+            {
+                case WeaponAmmoType.Grenades:
+                    kind = ThrowableKind.Grenade;
+                    return true;
+                case WeaponAmmoType.Molotovs:
+                    kind = ThrowableKind.Molotov;
+                    return true;
+                case WeaponAmmoType.Flares:
+                    kind = ThrowableKind.Flare;
+                    return true;
+                case WeaponAmmoType.CryoGrenades:
+                    kind = ThrowableKind.CryoGrenade;
+                    return true;
+                default:
+                    kind = default;
+                    return false;
+            }
+        }
+
         /// <summary>
-        /// The input gates every throwable control shares: the throw and the switch are both
-        /// refused while dead, typing in chat, at the terminal, in the quick menu, mid special
-        /// interaction, grab, item use, throw or ladder climb, and in orbit.
+        /// The input gates every throwable control shares: the throw, the switch and the item use on
+        /// a held throwable item are refused while dead, typing in chat, at the terminal, in the
+        /// quick menu, mid special interaction, grab, item use, throw or ladder climb, and in orbit.
+        /// The item use passes them as the game sends it: a plain held item's use never sets
+        /// <c>activatingItem</c>.
         /// </summary>
         internal static bool CanUseThrowableInput(PlayerControllerB player)
         {
@@ -119,11 +157,11 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// Per-frame selector tick for the local owner. Runs before the throw-key edge, so a throw
-        /// in the same frame already uses the kind chosen here. Advances off an empty kind (or onto
-        /// the first kind with a reserve) and applies a Switch Throwable press, persisting and
-        /// stamping <see cref="LastChangedAt"/> only when the kind actually changes, and
-        /// <see cref="LastManualSwapAt"/> only when the press itself changed it.
+        /// Per-frame selector tick for the local owner, reserve storage only. Runs before the
+        /// throw-key edge, so a throw in the same frame already uses the kind chosen here. Advances
+        /// off an empty kind (or onto the first kind with a reserve) and applies a Switch Throwable
+        /// press, persisting and stamping <see cref="LastChangedAt"/> only when the kind actually
+        /// changes, and <see cref="LastManualSwapAt"/> only when the press itself changed it.
         /// </summary>
         internal static void TickLocal(PlayerControllerB local)
         {

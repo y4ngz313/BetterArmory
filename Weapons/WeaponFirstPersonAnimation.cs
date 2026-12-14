@@ -10,7 +10,7 @@ using Y4NGZInteractions.InteractionAnimationApi;
 namespace Y4NGZUpgrades.Weapons
 {
     [HarmonyPatch]
-    public static class WeaponFirstPersonAnimation
+    public static partial class WeaponFirstPersonAnimation
     {
         /// <summary>Everything about one weapon's FP interaction that used to be HeavyShotgun
         /// consts, plus the per-pack runtime state (registration + finger-pose cache) so weapons
@@ -33,6 +33,7 @@ namespace Y4NGZUpgrades.Weapons
             public string ArmsReloadEmptyTrigger = string.Empty;
             public string ArmsReloadRoundsTriggerPrefix = string.Empty;
             public string ArmsDrawTrigger;
+            public string ArmsDrawLayer;
             public string ArmsFiringBool = string.Empty;
             public string PropNameSubstring;
             public string PropFireTrigger;
@@ -108,6 +109,7 @@ namespace Y4NGZUpgrades.Weapons
             ArmsFireTrigger = "Y4NGZ_Revolver_Fire",
             ArmsReloadTrigger = "Y4NGZ_Revolver_Reload",
             ArmsDrawTrigger = "Y4NGZ_Revolver_Draw",
+            ArmsDrawLayer = "RevolverFirstPersonArms",
             PropNameSubstring = "Y4NGZ_FPSRevolverProp",
             PropFireTrigger = "Y4NGZ_RevolverProp_Fire",
             PropReloadTrigger = "Y4NGZ_RevolverProp_Reload",
@@ -165,10 +167,8 @@ namespace Y4NGZUpgrades.Weapons
             PropFireTrigger = "Y4NGZ_MX16A4Prop_Fire",
             PropReloadTrigger = "Y4NGZ_MX16A4Prop_Reload",
             PropReloadEmptyTrigger = "Y4NGZ_MX16A4Prop_ReloadEmpty",
-            // The authored hold is a REAL fore-end support grip (hands 0.337 m apart), but the
-            // fore-end is not a named prop child and no support landmark was measured, so the
-            // baked clip owns the left arm outright — same rule as the M1911 and Revolver.
-            LeftHandAnchorChildName = null,
+            // The support glove uses the prop frame for hold and Mag for the reload.
+            LeftHandAnchorChildName = "Mag",
             FingerPosesFileName = "y4ngz-mx16a4-fp-finger-poses.json",
             PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.MX16A4Id),
         };
@@ -401,6 +401,77 @@ namespace Y4NGZUpgrades.Weapons
             WallLift = false,
         };
 
+        /// <summary>
+        /// MGL-6 grenade launcher. The FP prop's Animator carries the same <c>GrenadeLauncher_Prop</c>
+        /// controller as <c>BA_GrenadeLauncher_World</c>: Trigger <c>Fire</c> turns the drum one
+        /// chamber, Trigger <c>Reload</c> plays the reload take (loading gate open, three
+        /// 120-degree drum beats, gate shut). One reload take serves both cases, so
+        /// <see cref="FpWeaponProfile.PropReloadEmptyTrigger"/> stays empty and an empty reload
+        /// falls back to <see cref="FpWeaponProfile.PropReloadTrigger"/>. A prop without an
+        /// Animator ignores both triggers.
+        /// </summary>
+        private static readonly FpWeaponProfile GrenadeLauncherFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.GrenadeLauncherId,
+            PackId = "y4ngz.upgrades.grenadelauncher.fp",
+            InteractionId = "y4ngz.grenadelauncher.livebody",
+            ManifestFileName = "ba-grenadelauncher-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ MGL-6 Grenade Launcher First Person",
+            ArmsFireTrigger = "Y4NGZ_GrenadeLauncher_Fire",
+            ArmsReloadTrigger = "Y4NGZ_GrenadeLauncher_Reload",
+            ArmsReloadEmptyTrigger = "Y4NGZ_GrenadeLauncher_Reload",
+            ArmsDrawTrigger = "Y4NGZ_GrenadeLauncher_Draw",
+            ArmsDrawLayer = "GrenadeLauncherFirstPersonArms",
+            PropNameSubstring = "Y4NGZ_FPSGrenadeLauncherProp",
+            PropFireTrigger = "Fire",
+            PropReloadTrigger = "Reload",
+            PropFiringBool = string.Empty,
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "ba-grenadelauncher-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.GrenadeLauncherId),
+            WallLift = false,
+        };
+
+        private static readonly FpWeaponProfile NetGunFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.NetGunId,
+            PackId = "y4ngz.upgrades.netgun.fp",
+            InteractionId = "y4ngz.netgun.livebody",
+            ManifestFileName = "ba-netgun-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Net Gun First Person",
+            ArmsFireTrigger = "Y4NGZ_NetGun_Fire",
+            ArmsReloadTrigger = "Y4NGZ_NetGun_Reload",
+            ArmsReloadEmptyTrigger = "Y4NGZ_NetGun_Reload",
+            ArmsDrawTrigger = "Y4NGZ_NetGun_Draw",
+            ArmsDrawLayer = "NetGunFirstPersonArms",
+            PropNameSubstring = "Y4NGZ_FPSNetGunProp",
+            PropFireTrigger = string.Empty,
+            PropReloadTrigger = string.Empty,
+            PropFiringBool = string.Empty,
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "ba-netgun-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.NetGunId),
+            WallLift = false,
+        };
+
+        private static readonly FpWeaponProfile RiotShieldFpProfile = new FpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.RiotShieldId,
+            PackId = "y4ngz.upgrades.riotshield.fp",
+            InteractionId = "y4ngz.riotshield.livebody",
+            ManifestFileName = "ba-riotshield-livebody.manifest.json",
+            PackDisplayName = "Y4NGZ Riot Shield First Person",
+            ArmsFireTrigger = "Y4NGZ_RiotShield_Bash",
+            ArmsFiringBool = "Y4NGZ_RiotShield_Bracing",
+            PropNameSubstring = "Y4NGZ_FPSRiotShieldProp",
+            PropFireTrigger = string.Empty,
+            PropReloadTrigger = string.Empty,
+            LeftHandAnchorChildName = null,
+            FingerPosesFileName = "ba-riotshield-fp-finger-poses.json",
+            PropMaterials = () => WeaponModelRuntimeAssets.LoadWeaponMaterials(WeaponCatalog.RiotShieldId),
+            WallLift = false,
+        };
+
         private static readonly FpWeaponProfile[] FpProfiles =
             {
                 HeavyShotgunFpProfile,
@@ -415,6 +486,9 @@ namespace Y4NGZUpgrades.Weapons
                 CrowbarFpProfile,
                 MacheteFpProfile,
                 ExtinguisherFpProfile,
+                GrenadeLauncherFpProfile,
+                NetGunFpProfile,
+                RiotShieldFpProfile,
             };
         private static FpWeaponProfile _activeProfile = HeavyShotgunFpProfile;
 
@@ -638,12 +712,8 @@ namespace Y4NGZUpgrades.Weapons
         /// <see cref="ForeignSettleHoldsStart"/>. Cleared by a session start (which logs the
         /// re-acquire), a settled hold with no weapon in it, death, and every immediate stop
         /// (discard, stow, disconnect, end of game).</summary>
-        private static bool _foreignYieldPending;
-        /// <summary>The owner the pending yield was for, for the re-acquire log line.</summary>
-        private static string _foreignYieldReason;
-        /// <summary>Unscaled time the foreign-owner predicate was first seen false after the yield;
-        /// negative while an owner still holds the body.</summary>
-        private static float _foreignOwnerClearSinceUnscaledTime = -1f;
+        private static ForeignYield _foreignYield;
+        private static bool _foreignYieldPending => _foreignYield != null;
         /// <summary>How long a pending yield's owner may hold the body, with a weapon in hand,
         /// before the <c>yield held</c> warning is written (#746).</summary>
         private const float ForeignYieldHeldLogSeconds = 10f;
@@ -654,6 +724,10 @@ namespace Y4NGZUpgrades.Weapons
 
         private static IY4NGZFpWeapon _activeWeapon;
         private static Animator _propAnimator;
+        /// <summary>The session's custom-suit body copy of the first-person prop and its Animator, as
+        /// <see cref="ResolvePropBodyCopyAnimator"/> last found them; cleared with the prop.</summary>
+        private static Transform _propBodyCopy;
+        private static Animator _propBodyCopyAnimator;
         private static Transform _propRoot;
         private static Vector3 _propBaseLocalPosition;
         private static Quaternion _propBaseLocalRotation = Quaternion.identity;
@@ -722,11 +796,12 @@ namespace Y4NGZUpgrades.Weapons
         private static bool _chainsawFpContactSent;
         private static bool _chainsawFpContactSentValid;
         /// <summary>The first-person arms root the bite's push and shake last moved
-        /// (<see cref="ShiftChainsawBiteArms"/>; null while no shift is live), its local position
-        /// before that shift and the one the shift left, for <see cref="RestoreChainsawBiteArms"/>.</summary>
-        private static Transform _chainsawBiteArms;
-        private static Vector3 _chainsawBiteArmsBaseLocal;
-        private static Vector3 _chainsawBiteArmsShiftedLocal;
+        /// (<see cref="ShiftPresentationArms"/>; null while no shift is live), its local position
+        /// before that shift and the one the shift left, for <see cref="RestorePresentationArms"/>.</summary>
+        private static Transform _presentationArms;
+        private static MeleeSleeve _leftSleeve, _rightSleeve;
+        private static Vector3 _presentationArmsBaseLocal;
+        private static Vector3 _presentationArmsShiftedLocal;
         /// <summary>The chainsaw bar as the local LateUpdate tick left it (#765 W9-BE,
         /// <see cref="CacheChainsawBar"/>): base and tip in the gameplay camera's local space once the
         /// wall lift, the contact pose, the arms shift and the left-hand solve are final, the camera,
@@ -761,16 +836,16 @@ namespace Y4NGZUpgrades.Weapons
         private static bool _leftHandGunAnchorTickFailureLogged;
         private static float _nextLeftHandGunAnchorDiagTime;
 
-        // SetPropRocketSeatVisible's cache, keyed on the prop instance it was resolved against.
-        private static Transform _rocketSeatPropRoot;
-        private static Renderer[] _rocketSeatPropRenderers;
-        private static bool _rocketSeatPropVisibleKnown;
-        private static bool _rocketSeatPropVisible;
-        /// <summary>While the FP prop is unresolved, SetPropRocketSeatVisible searches for it no
-        /// sooner than this (unscaled time), so a missing prop costs no hierarchy walk per frame.
-        /// Cleared with the prop state at every session start and end.</summary>
-        private static float _rocketSeatPropRetryAt;
-        private const float RocketSeatPropRetrySeconds = 0.5f;
+        // SetPropSeatVisible's cache, keyed on the prop instance it was resolved against.
+        private static Transform _seatPropRoot;
+        private static Renderer[] _seatPropRenderers;
+        private static bool _seatPropVisibleKnown;
+        private static bool _seatPropVisible;
+        /// <summary>While the FP prop is unresolved, <see cref="ResolvePropRootThrottled"/> searches
+        /// for it no sooner than this (unscaled time), so a missing prop costs no hierarchy walk per
+        /// frame. Cleared with the prop state at every session start and end.</summary>
+        private static float _propRetryAt;
+        private const float PropRetrySeconds = 0.5f;
 
         internal static void OnWeaponFired(
             IY4NGZFpWeapon weapon,
@@ -820,12 +895,8 @@ namespace Y4NGZUpgrades.Weapons
         /// parameter rather than re-deriving it here keeps one source of truth for "was the slide
         /// locked back", and the two can never disagree about which reload is playing.
         /// <paramref name="playbackSpeed"/> is Sleight of Hand's speed-up for a native weapon's
-        /// reload (#443); 1 leaves the authored pace alone. The arms clip plays through the
-        /// Interactions session, which has no playback-speed call in the current API;
-        /// <see cref="InteractionPlaybackSpeed"/> uses one when a build provides it
-        /// (Y4NGZInteractions#46). The prop follows the arms rather than the gameplay, because the
-        /// hands grip its moving parts: a prop running ahead of arms that cannot speed up would be
-        /// the more visible fault.
+        /// reload (#443). The prop follows the speed accepted by the arms session so the hands
+        /// stay in contact even if the presenter declines the speed change.
         /// </summary>
         internal static void OnWeaponReloadStarted(
             IY4NGZFpWeapon weapon,
@@ -916,6 +987,28 @@ namespace Y4NGZUpgrades.Weapons
                 if (animator != null)
                     animator.SetBool(_activeProfile.PropFiringBool, firing);
             }
+        }
+
+        /// <summary>
+        /// Write a Float of the first-person prop's controller, such as the Riot Shield's
+        /// <c>Expansion</c>, on the local <paramref name="holder"/>'s prop and on its custom-suit body
+        /// copy (<see cref="ResolvePropBodyCopyAnimator"/>). Safe every frame: like
+        /// <see cref="SetPropSeatVisible"/> the gates only read the session, so a suspended
+        /// session is left to the tick, and a missing prop is searched for at most every
+        /// <see cref="PropRetrySeconds"/>.
+        /// </summary>
+        internal static void SetPropFloat(IY4NGZFpWeapon weapon, PlayerControllerB holder, int parameterHash, float value)
+        {
+            if (!_activeHandle.IsValid || _exitRequested || !SameWeapon(_activeWeapon, weapon) || !IsLocalPlayer(holder))
+                return;
+
+            if (ResolvePropRootThrottled(holder) == null || _propAnimator == null)
+                return;
+
+            _propAnimator.SetFloat(parameterHash, value);
+            Animator bodyCopy = ResolvePropBodyCopyAnimator();
+            if (bodyCopy != null)
+                bodyCopy.SetFloat(parameterHash, value);
         }
 
         /// <summary>
@@ -1050,6 +1143,15 @@ namespace Y4NGZUpgrades.Weapons
         {
             try
             {
+                WeaponThirdPersonAnimation.TickPlayerLateUpdate(__instance);
+            }
+            catch (Exception tpEx)
+            {
+                Plugin.Log?.LogDebug("[Y4NGZWeapons.TP] LateUpdate tick failed safely: " + tpEx.Message);
+            }
+
+            try
+            {
                 if (!IsLocalPlayer(__instance))
                     return;
 
@@ -1074,7 +1176,13 @@ namespace Y4NGZUpgrades.Weapons
                 if (!TryGetWeapon(__instance, out IY4NGZFpWeapon weapon))
                     return;
 
+                if (__instance.TryGetComponent(out DropMotionVectors guard))
+                    guard.enabled = false;
+                if (__instance.TryGetComponent(out ThirdPersonDrop drop))
+                    drop.enabled = false;
+
                 PlayerControllerB player = __instance.playerHeldBy;
+                WeaponThirdPersonAnimation.OnWorldEquip(player, __instance);
                 if (!IsLocalPlayer(player))
                     return;
                 // Vanilla assigns currentlyHeldObjectServer only after EquipItem returns, so the
@@ -1114,6 +1222,41 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        // The owner releases its carrier when vanilla clears the grab flag.
+        // Only a same-frame floor drop below can consume this pose.
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.DiscardHeldObject))]
+        [HarmonyPrefix]
+        private static void RememberLocalDrop(PlayerControllerB __instance, bool placeObject)
+        {
+            GrabbableObject held = __instance.currentlyHeldObjectServer;
+            if (!placeObject && held != null && held.TryGetComponent(out WeaponThirdPersonVisualCarrier carrier))
+                carrier.RememberDropPose();
+        }
+
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.SetObjectAsNoLongerHeld))]
+        [HarmonyPostfix]
+        private static void StartWorldDrop(GrabbableObject dropObject)
+        {
+            if (dropObject == null)
+                return;
+            // Observers can still have their carrier at the replicated handoff.
+            if (dropObject.TryGetComponent(out WeaponThirdPersonVisualCarrier carrier))
+                carrier.RememberDropPose();
+            if (dropObject.TryGetComponent(out ThirdPersonDrop drop))
+                drop.Begin();
+        }
+
+        // The grab-flag handoff has already ended the animation here. Vanilla now enables
+        // the world meshes at the old hand transform, before FallWithCurve moves them.
+        [HarmonyPatch(typeof(PlayerControllerB), nameof(PlayerControllerB.SetObjectAsNoLongerHeld))]
+        [HarmonyPrefix]
+        private static void BeginLocalDrop(PlayerControllerB __instance, GrabbableObject dropObject)
+        {
+            if (IsLocalPlayer(__instance) && PresentsHeldWeapon(__instance, dropObject) &&
+                !ArmVisibilityOwner.IsDebugThirdPersonActive())
+                FirstPersonDrop.Begin(__instance, dropObject, WeaponVisuals.GetVisualRenderers(dropObject.gameObject));
+        }
+
         [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.DiscardItem))]
         [HarmonyPostfix]
         private static void DiscardItem_Postfix(GrabbableObject __instance)
@@ -1122,6 +1265,10 @@ namespace Y4NGZUpgrades.Weapons
             {
                 if (!TryGetWeapon(__instance, out IY4NGZFpWeapon weapon))
                     return;
+
+                // Both the legacy ShotgunItem clones and native items pass
+                // here. Remote viewers also see the parent change.
+                DropMotionVectors.Begin(__instance, weapon.FpConfigId);
 
                 PlayerControllerB player = __instance.playerHeldBy;
                 if (!IsLocalPlayer(player) && !SameWeapon(weapon, _activeWeapon))
@@ -1138,6 +1285,7 @@ namespace Y4NGZUpgrades.Weapons
 
         internal static void OnDisconnected()
         {
+            FirstPersonDrop.Clear();
             StopInteractionImmediate(InteractionAnimationStopReason.Requested);
             foreach (FpWeaponProfile profile in FpProfiles)
                 profile.PackRegistered = false;
@@ -1147,6 +1295,7 @@ namespace Y4NGZUpgrades.Weapons
 
         internal static void OnEndOfGame()
         {
+            FirstPersonDrop.Clear();
             StopInteractionImmediate(InteractionAnimationStopReason.Requested);
         }
 
@@ -1173,12 +1322,11 @@ namespace Y4NGZUpgrades.Weapons
             bool useThirdPerson = IsAlive(heldWeapon) && HandsToLocalThirdPerson(arms);
             if (useThirdPerson)
             {
-                if (_activeHandle.IsValid)
+                YieldToOrbitCamera(player);
+
+                if (player.performingEmote)
                 {
-                    Plugin.Log?.LogMessage(
-                        $"[Y4NGZWeapons.FP] yielding {heldWeapon.FpConfigId} body ownership to local " +
-                        "third-person presentation.");
-                    StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
+                    HideHeldVisuals(heldWeapon);
                 }
                 else if (HiddenRendererStates.Count > 0)
                 {
@@ -1202,7 +1350,7 @@ namespace Y4NGZUpgrades.Weapons
                     !player.isPlayerDead &&
                     ForeignBodyOwnership.TryGetOwner(player, out string heldOwnerReason))
                 {
-                    MarkForeignYield(heldOwnerReason);
+                    MarkForeignYield(player, heldOwnerReason);
                     ForeignBodyOwnership.LogYield(
                         ForeignBodyOwnership.KindFirstPerson, heldOwnerReason, "tick", player);
                 }
@@ -1243,8 +1391,10 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            if (LCInteractionAnimationAPI.TryGetInteractionInfo(_activeHandle, out InteractionAnimationSessionInfo activeInfo) &&
-                activeInfo.IsSuspended)
+            // Parked sessions are outside the active table. Avoid a second lookup on
+            // every animated frame, without caching across camera or ownership changes.
+            bool sessionActive = LCInteractionAnimationAPI.IsInteractionActive(_activeHandle);
+            if (!sessionActive && IsSessionSuspended())
             {
                 if (!IsEnabled() || player == null || player.isPlayerDead || !IsAlive(_activeWeapon))
                 {
@@ -1252,17 +1402,18 @@ namespace Y4NGZUpgrades.Weapons
                     return;
                 }
                 GrabbableObject suspendedGrabbable = _activeWeapon.FpGrabbable;
-                if (suspendedGrabbable == null ||
-                    suspendedGrabbable.playerHeldBy != player ||
-                    suspendedGrabbable.isPocketed ||
-                    player.currentlyHeldObjectServer != suspendedGrabbable)
+                if (!ForeignBodyOwnership.IsCurrentItem(player, suspendedGrabbable))
                 {
                     StopInteractionImmediate(InteractionAnimationStopReason.Requested);
+                }
+                else
+                {
+                    HideHeldVisuals(_activeWeapon);
                 }
                 return;
             }
 
-            if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+            if (!sessionActive)
             {
                 OnFirstPersonSessionLost(player);
                 return;
@@ -1379,6 +1530,18 @@ namespace Y4NGZUpgrades.Weapons
                    string.Equals(
                        configId,
                        WeaponCatalog.ExtinguisherId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.GrenadeLauncherId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.NetGunId,
+                       StringComparison.Ordinal) ||
+                   string.Equals(
+                       configId,
+                       WeaponCatalog.RiotShieldId,
                        StringComparison.Ordinal) ||
                    IsExternalProfile(configId) ||
                    string.Equals(
@@ -1579,20 +1742,17 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
-        private static void MarkForeignYield(string reason)
+        private static void MarkForeignYield(PlayerControllerB player, string reason)
         {
-            _foreignYieldPending = true;
-            _foreignYieldReason = reason;
-            _foreignOwnerClearSinceUnscaledTime = -1f;
+            _foreignYield ??= new ForeignYield();
+            _foreignYield.Observe(reason, player.performingEmote);
             _foreignYieldSinceUnscaledTime = Time.unscaledTime;
             _foreignYieldHeldLogged = false;
         }
 
         private static void ClearForeignYield()
         {
-            _foreignYieldPending = false;
-            _foreignYieldReason = null;
-            _foreignOwnerClearSinceUnscaledTime = -1f;
+            _foreignYield = null;
             _foreignYieldSinceUnscaledTime = -1f;
             _foreignYieldHeldLogged = false;
             if (!_activeHandle.IsValid && HiddenRendererStates.Count > 0)
@@ -1624,7 +1784,7 @@ namespace Y4NGZUpgrades.Weapons
                 ForeignBodyOwnership.TryGetOwner(player, out string reason))
             {
                 ClearInteractionState();
-                MarkForeignYield(reason);
+                MarkForeignYield(player, reason);
                 ForeignBodyOwnership.LogYield(
                     ForeignBodyOwnership.KindFirstPerson, reason, "interactions-autostop", player);
                 return;
@@ -1648,39 +1808,49 @@ namespace Y4NGZUpgrades.Weapons
             if (!_foreignYieldPending)
                 return false;
 
-            float now = Time.unscaledTime;
-            if (_foreignOwnerClearSinceUnscaledTime < 0f)
-            {
-                _foreignOwnerClearSinceUnscaledTime = now;
-                return true;
-            }
-
-            float settleSeconds = ResolveForeignSettleSeconds(_foreignYieldReason);
-            if (now - _foreignOwnerClearSinceUnscaledTime < settleSeconds)
+            bool settled = _foreignYield.Settled(Time.unscaledTime, out bool clearEmote);
+            if (clearEmote)
+                ClearResidualEmoteNumber(player);
+            if (!settled)
                 return true;
 
             Animator body = player.playerBodyAnimator;
             return body != null && body.IsInTransition(0);
         }
 
-        private static float ResolveForeignSettleSeconds(string reason)
+        internal static bool IsSuppressingWorldVisualsFor(PlayerControllerB player, GrabbableObject item)
         {
-            if (string.IsNullOrEmpty(reason))
-                return ForeignBodyOwnership.ForeignOwnerSettleSeconds;
+            if (!IsLocalPlayer(player) || item == null || item.isPocketed || item.playerHeldBy != player)
+                return false;
+            if (!TryGetWeapon(item, out IY4NGZFpWeapon weapon) || !IsAlive(weapon))
+                return false;
 
-            // Explicit body claims (such as Contracted's Payload Cart) do not run a vanilla exit
-            // animation on the Animator controller; once released and base-layer transition is
-            // clear, re-acquire immediately instead of leaving a 400 ms empty-hand gap.
-            if (reason.StartsWith("claim:", StringComparison.Ordinal)
-                || reason.StartsWith("interactions-claim:", StringComparison.Ordinal))
+            if (_activeHandle.IsValid &&
+                !_exitRequested &&
+                SameWeapon(_activeWeapon, weapon) &&
+                !HandsToLocalThirdPerson(ArmVisibilityOwner.DecideFor(player, item)))
             {
-                return 0.03f;
+                return true;
             }
 
-            if (string.Equals(reason, ForeignBodyOwnership.ReasonSpecialInteract, StringComparison.Ordinal))
-                return 0.15f;
+            return _foreignYieldPending && ForeignBodyOwnership.IsCurrentItem(player, item) &&
+                (!ArmVisibilityOwner.IsDebugThirdPersonActive() || player.performingEmote);
+        }
 
-            return ForeignBodyOwnership.ForeignOwnerSettleSeconds;
+        private static void ClearResidualEmoteNumber(PlayerControllerB player)
+        {
+            Animator body = player != null ? player.playerBodyAnimator : null;
+            if (body == null)
+                return;
+
+            try
+            {
+                if (body.GetInteger("emoteNumber") != 0)
+                    body.SetInteger("emoteNumber", 0);
+            }
+            catch
+            {
+            }
         }
 
         /// <summary>
@@ -1693,25 +1863,20 @@ namespace Y4NGZUpgrades.Weapons
             GrabbableObject heldObject,
             IY4NGZFpWeapon heldWeapon)
         {
-            bool holdingLiveWeapon =
-                IsAlive(heldWeapon) &&
-                heldObject != null &&
-                !heldObject.isPocketed &&
-                heldObject.playerHeldBy == player &&
-                !player.isPlayerDead;
+            bool holdingLiveWeapon = IsAlive(heldWeapon) && ForeignBodyOwnership.IsCurrentItem(player, heldObject);
 
             // Keep the uncalibrated world weapon mesh hidden while yielded in local first-person
             // so vanilla's terminal/lever exit never flashes a sideways weapon in localItemHolder
             // during the settle window. If the player switched to DebugThirdPerson or stopped
             // holding the weapon, restore it immediately.
-            if (holdingLiveWeapon && !ArmVisibilityOwner.IsDebugThirdPersonActive())
+            if (holdingLiveWeapon && (!ArmVisibilityOwner.IsDebugThirdPersonActive() || player.performingEmote))
                 HideHeldVisuals(heldWeapon);
             else if (HiddenRendererStates.Count > 0)
                 RestoreHeldVisuals();
 
             if (ForeignBodyOwnership.TryGetOwner(player, out string heldReason))
             {
-                _foreignOwnerClearSinceUnscaledTime = -1f;
+                _foreignYield.Observe(heldReason, player.performingEmote);
 
                 // A yield that never ends is otherwise silent (#746): name its owner once.
                 if (!_foreignYieldHeldLogged &&
@@ -1741,10 +1906,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             // Settled with no weapon in hand: nothing to re-acquire, and the next equip is ordinary.
-            if (!IsAlive(heldWeapon) ||
-                heldObject == null ||
-                heldObject.isPocketed ||
-                heldObject.playerHeldBy != player)
+            if (!holdingLiveWeapon)
             {
                 ClearForeignYield();
                 return;
@@ -1763,14 +1925,15 @@ namespace Y4NGZUpgrades.Weapons
 
             // Rejected (busy, pack missing): the yield stays pending; retry after another settle
             // window, not every frame.
-            _foreignOwnerClearSinceUnscaledTime = Time.unscaledTime;
+            if (_foreignYieldPending)
+                _foreignYield.DelayRetry(Time.unscaledTime);
         }
 
         private static void TickLocalPlayerLateUpdate(PlayerControllerB player)
         {
-            // First, before any early return: last frame's bite shift comes off the arms, so it never
+            // First, before any early return: last frame's presentation shift comes off the arms, so it never
             // outlives the tick that wrote it and the lift and bite below measure un-pushed arms.
-            RestoreChainsawBiteArms();
+            RestorePresentationArms();
 
             if (!IsEnabled())
                 return;
@@ -1801,7 +1964,61 @@ namespace Y4NGZUpgrades.Weapons
             if (IsLeftHandGunAnchorEnabled() && !string.IsNullOrEmpty(_activeProfile.LeftHandAnchorChildName))
                 ApplyLeftHandGunAnchor(player, propRoot);
 
+            bool custom = ExternalPlayerModelSyncBridge.HasActiveCustomViewModel(player);
             ApplyStaticFingerPoses(player, propRoot);
+            bool pistol = _activeProfile == X18FpProfile;
+            bool launcher = _activeProfile == GrenadeLauncherFpProfile;
+            bool flame = _activeProfile == FlamethrowerFpProfile;
+            bool saw = _activeProfile == ChainsawFpProfile;
+            bool melee = _activeProfile == FireAxeFpProfile || _activeProfile == CrowbarFpProfile ||
+                         _activeProfile == MacheteFpProfile;
+            if ((pistol || launcher || flame || melee || saw) && !custom && !LCInteractionAnimationAPI.TryGetActiveInteraction(
+                    player, InteractionAnimationPresentationKind.PlayableOverlay, out _))
+            {
+                if (saw)
+                {
+                    // The authored grip and the bar must stay fixed. Move only the left elbow,
+                    // after lift and contact have finished positioning the support wrist.
+                    if (player.gameplayCamera != null && _leftHandBone != null)
+                    {
+                        Transform camera = player.gameplayCamera.transform;
+                        float depth = Vector3.Dot(camera.forward, _leftHandBone.position - camera.position);
+                        _leftSleeve.Place(_leftHandBone, camera.TransformDirection(-0.8f, -1f, 0.5f),
+                            chainsawDepth: depth);
+                    }
+                }
+                else if (melee && player.gameplayCamera != null && _rightHandBone != null)
+                {
+                    Transform camera = player.gameplayCamera.transform;
+                    Vector3 wrist = Quaternion.Inverse(camera.rotation) * (_rightHandBone.position - camera.position);
+                    var shift = _activeProfile == FireAxeFpProfile
+                        ? MeleeFraming.Axe(wrist.x, wrist.y)
+                        : MeleeFraming.OneHand(wrist.y, wrist.z, _activeProfile == CrowbarFpProfile);
+                    ShiftPresentationArms(player, propRoot, camera.TransformDirection(shift.x, shift.y, shift.z));
+                    if (_presentationArms != null)
+                    {
+                        bool axe = _activeProfile == FireAxeFpProfile;
+                        _rightSleeve.Place(_rightHandBone, axe
+                            ? camera.TransformDirection(0.55f, -1f, -0.18f)
+                            : camera.TransformDirection(1f, -0.85f, 0.4f), oneHanded: !axe);
+                        if (axe)
+                            _leftSleeve.Place(_leftHandBone, camera.TransformDirection(-0.55f, -1f, -0.18f));
+                    }
+                }
+                else if (!melee && player.gameplayCamera != null)
+                {
+                    Vector3 offset = launcher ? new Vector3(0.035f, 0.028f, 0.045f) :
+                        flame ? new Vector3(0.028f, 0.012f, 0.035f) : Vector3.up * 0.055f;
+                    ShiftPresentationArms(player, propRoot, player.gameplayCamera.transform.TransformDirection(offset));
+                }
+                if (pistol)
+                    ApplyPistolStack(propRoot);
+            }
+            else
+                _pistolFingers?.Reset();
+
+            if (custom)
+                ExternalPlayerModelSyncBridge.SyncCustomViewModelFromVanillaArms(player);
 
             // Last, once nothing above moves the prop again: the bar this frame shows, for the cut
             // and the owner bar pose read in the next Update (TryGetFirstPersonChainsawBar).
@@ -1918,6 +2135,32 @@ namespace Y4NGZUpgrades.Weapons
                 if (binding.Bone != null)
                     binding.Bone.localRotation = _fingerPoseFinal[i];
             }
+
+            PlayerControllerB localPlayer =
+                GameNetworkManager.Instance?.localPlayerController ??
+                StartOfRound.Instance?.localPlayerController;
+            if (localPlayer != null && ExternalPlayerModelSyncBridge.HasActiveCustomViewModel(localPlayer))
+                ExternalPlayerModelSyncBridge.SyncCustomViewModelFromVanillaArms(localPlayer);
+        }
+
+        private static SupportFingerPose _pistolFingers;
+
+        private static void ApplyPistolStack(Transform propRoot)
+        {
+            if (_leftHandBone == null || _rightHandBone == null)
+                return;
+
+            _pistolFingers ??= new SupportFingerPose(_leftHandBone, SupportFingerPose.Grip.Pistol);
+            _pistolFingers.Apply(propRoot.rotation,
+                PistolPoseTiming.Stack(Vector3.Distance(_leftHandBone.position, _rightHandBone.position)));
+
+            // Before-render enforcement must replay the final blend, including the support pose.
+            for (int i = 0; i < _fingerPoseBindings.Count && i < _fingerPoseFinal.Count; i++)
+            {
+                Transform bone = _fingerPoseBindings[i].Bone;
+                if (bone != null)
+                    _fingerPoseFinal[i] = bone.localRotation;
+            }
         }
 
         private static void ApplyStaticFingerPoses(PlayerControllerB player, Transform propRoot)
@@ -1968,10 +2211,73 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        internal static FpWeaponProfile GetLoadedFingerPoseProfile(string configId)
+        {
+            if (string.IsNullOrEmpty(configId))
+                return null;
+
+            FpWeaponProfile matched = null;
+            foreach (FpWeaponProfile candidate in FpProfiles)
+            {
+                if (string.Equals(candidate.ConfigId, configId, StringComparison.Ordinal))
+                {
+                    matched = candidate;
+                    break;
+                }
+            }
+
+            if (matched == null)
+            {
+                for (int i = 0; i < _externalProfiles.Count; i++)
+                {
+                    if (string.Equals(_externalProfiles[i].ConfigId, configId, StringComparison.Ordinal))
+                    {
+                        matched = _externalProfiles[i];
+                        break;
+                    }
+                }
+            }
+
+            if (matched == null)
+                return null;
+
+            EnsureFingerPosesLoadedFor(matched);
+            return matched;
+        }
+
+        internal static Quaternion ComputeEnforcedFingerRotation(
+            FpWeaponProfile profile,
+            StaticFingerPose pose,
+            Quaternion currentBoneLocalRotation)
+        {
+            if (profile == null || pose == null)
+                return currentBoneLocalRotation;
+
+            int slash = pose.relativePath != null ? pose.relativePath.LastIndexOf('/') : -1;
+            string leafName = slash >= 0 ? pose.relativePath.Substring(slash + 1) : (pose.relativePath ?? string.Empty);
+            var binding = new FingerBinding
+            {
+                Bone = null,
+                LocalRotation = pose.localRotation,
+                CurlAxis = pose.curlAxis,
+                IsLeft = string.Equals(pose.hand, "hand.L", StringComparison.Ordinal),
+                IsTip = leafName.EndsWith(".001", StringComparison.Ordinal),
+                IsThumb = pose.relativePath != null && pose.relativePath.StartsWith("finger1", StringComparison.Ordinal),
+            };
+
+            return profile.FingerPosesAdditive
+                ? currentBoneLocalRotation * LiveCurlDelta(binding)
+                : binding.LocalRotation * LiveCurlDelta(binding);
+        }
+
         private static void EnsureFingerPosesLoaded()
         {
-            FpWeaponProfile profile = _activeProfile;
-            if (profile.FingerPosesLoadAttempted)
+            EnsureFingerPosesLoadedFor(_activeProfile);
+        }
+
+        private static void EnsureFingerPosesLoadedFor(FpWeaponProfile profile)
+        {
+            if (profile == null || profile.FingerPosesLoadAttempted)
                 return;
 
             profile.FingerPosesLoadAttempted = true;
@@ -2099,6 +2405,12 @@ namespace Y4NGZUpgrades.Weapons
             return string.Join("/", segments);
         }
 
+        // A parked session is deliberately absent from IsInteractionActive. Keep its
+        // handle until resume or explicitly cancel it before the item leaves the hand.
+        private static bool IsSessionSuspended() =>
+            LCInteractionAnimationAPI.TryGetInteractionInfo(_activeHandle, out InteractionAnimationSessionInfo info) &&
+            info.IsSuspended;
+
         private static bool HasActiveInteractionFor(IY4NGZFpWeapon weapon, PlayerControllerB player)
         {
             if (!_activeHandle.IsValid)
@@ -2106,7 +2418,8 @@ namespace Y4NGZUpgrades.Weapons
 
             if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
             {
-                OnFirstPersonSessionLost(player);
+                if (!IsSessionSuspended())
+                    OnFirstPersonSessionLost(player);
                 return false;
             }
 
@@ -2125,12 +2438,17 @@ namespace Y4NGZUpgrades.Weapons
                 bool stopped = StopForForeignOwner(player, ownerReason);
                 if (stopped || !_foreignYieldPending)
                 {
-                    MarkForeignYield(ownerReason);
+                    MarkForeignYield(player, ownerReason);
                     ForeignBodyOwnership.LogYield(
                         ForeignBodyOwnership.KindFirstPerson, ownerReason, "start", player);
                 }
+                else
+                {
+                    _foreignYield.Observe(ownerReason, player.performingEmote);
+                }
 
-                if (!ArmVisibilityOwner.IsDebugThirdPersonActive())
+                if (!ArmVisibilityOwner.IsDebugThirdPersonActive() ||
+                    string.Equals(ownerReason, ForeignBodyOwnership.ReasonEmote, StringComparison.Ordinal))
                     HideHeldVisuals(weapon);
                 return;
             }
@@ -2140,14 +2458,14 @@ namespace Y4NGZUpgrades.Weapons
             // weapon now in hand and TickForeignReacquire starts it once settled.
             if (ForeignSettleHoldsStart(player))
             {
-                if (!ArmVisibilityOwner.IsDebugThirdPersonActive())
+                if (!ArmVisibilityOwner.IsDebugThirdPersonActive() || player.performingEmote)
                     HideHeldVisuals(weapon);
                 return;
             }
 
             if (_activeHandle.IsValid)
             {
-                if (LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
+                if (LCInteractionAnimationAPI.IsInteractionActive(_activeHandle) || IsSessionSuspended())
                 {
                     if (!_exitRequested && SameWeapon(_activeWeapon, weapon))
                     {
@@ -2213,7 +2531,7 @@ namespace Y4NGZUpgrades.Weapons
             if (_foreignYieldPending)
             {
                 ForeignBodyOwnership.LogReacquire(
-                    ForeignBodyOwnership.KindFirstPerson, _foreignYieldReason, player);
+                    ForeignBodyOwnership.KindFirstPerson, _foreignYield.Reason, player);
                 ClearForeignYield();
             }
             _activeWeapon = weapon;
@@ -2235,9 +2553,16 @@ namespace Y4NGZUpgrades.Weapons
 
             Plugin.Log?.LogDebug($"[Y4NGZWeapons.FP] equip draw ({profile.ConfigId})");
 
-            FireArmsTrigger(profile.ArmsDrawTrigger, "equip draw", warnOnce: false);
+            // The session has already evaluated Empty -> Hold. Enter the authored draw
+            // now, including on a late equip, before that hold can reach the camera.
+            if (!EquipDraw.TryEnter(player.playerBodyAnimator, profile.ArmsDrawLayer))
+                FireArmsTrigger(profile.ArmsDrawTrigger, "equip draw", warnOnce: false);
             if (!string.IsNullOrWhiteSpace(profile.PropDrawTrigger))
-                FirePropTrigger(player, profile.PropDrawTrigger);
+            {
+                Animator prop = ResolvePropAnimator(player);
+                if (prop != null && !EquipDraw.TryEnter(prop, "Base Layer"))
+                    prop.SetTrigger(profile.PropDrawTrigger);
+            }
         }
 
         private static void FireArmsTrigger(string triggerName, string action, bool warnOnce = true)
@@ -2271,7 +2596,10 @@ namespace Y4NGZUpgrades.Weapons
 
             if (!LCInteractionAnimationAPI.IsInteractionActive(_activeHandle))
             {
-                ClearInteractionState();
+                if (IsSessionSuspended())
+                    StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
+                else
+                    ClearInteractionState();
                 return;
             }
 
@@ -2380,9 +2708,13 @@ namespace Y4NGZUpgrades.Weapons
             StopInteractionImmediate(InteractionAnimationStopReason.Interrupted);
             if (!wasExiting)
             {
-                MarkForeignYield(reason);
-                if (IsAlive(yieldedWeapon) && !ArmVisibilityOwner.IsDebugThirdPersonActive())
+                MarkForeignYield(player, reason);
+                if (IsAlive(yieldedWeapon) && ForeignBodyOwnership.IsCurrentItem(player, yieldedWeapon.FpGrabbable) &&
+                    (!ArmVisibilityOwner.IsDebugThirdPersonActive() ||
+                     string.Equals(reason, ForeignBodyOwnership.ReasonEmote, StringComparison.Ordinal)))
+                {
                     HideHeldVisuals(yieldedWeapon);
+                }
             }
             return true;
         }
@@ -2521,15 +2853,16 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// Show or hide the rocket seated in the LOCAL player's live first-person prop for
-        /// <paramref name="weapon"/> (#531): every renderer under the prop's <c>RocketSeat</c>
-        /// descendant, the same prop <see cref="FirePropTrigger"/> drives. No-op when the weapon is
-        /// not this client's active first-person weapon, the prop is not resolved, or the prop has
-        /// no <c>RocketSeat</c>. Cheap per frame: the seat is looked up once per prop instance,
-        /// a missing prop is searched for at most every <see cref="RocketSeatPropRetrySeconds"/>,
-        /// and renderers are touched only when the requested state changes.
+        /// Show or hide the round seated in the LOCAL player's live first-person prop for
+        /// <paramref name="weapon"/>: every renderer under the prop's <paramref name="seatNodes"/>
+        /// (<see cref="WeaponPropAnimation.FindSeatRenderers"/>), the same prop
+        /// <see cref="FirePropTrigger"/> drives. No-op when the weapon is not this client's active
+        /// first-person weapon, the prop is not resolved, or the prop has none of the seat nodes.
+        /// Cheap per frame: the seat is looked up once per prop instance, a missing prop is
+        /// searched for at most every <see cref="PropRetrySeconds"/>, and renderers are touched
+        /// only when the requested state changes.
         /// </summary>
-        internal static void SetPropRocketSeatVisible(Y4NGZWeaponBase weapon, bool visible)
+        internal static void SetPropSeatVisible(Y4NGZWeaponBase weapon, string[] seatNodes, bool visible)
         {
             if (!_activeHandle.IsValid || _exitRequested || !SameWeapon(_activeWeapon, weapon))
                 return;
@@ -2538,36 +2871,24 @@ namespace Y4NGZUpgrades.Weapons
             if (!IsLocalPlayer(player))
                 return;
 
-            // Another caller may already have resolved the prop this session; only the search for
-            // a missing one is throttled.
-            Transform propRoot = _propRoot;
+            Transform propRoot = ResolvePropRootThrottled(player);
             if (propRoot == null)
-            {
-                float now = Time.unscaledTime;
-                if (now < _rocketSeatPropRetryAt)
-                    return;
-                propRoot = ResolvePropRoot(player);
-                if (propRoot == null)
-                {
-                    _rocketSeatPropRetryAt = now + RocketSeatPropRetrySeconds;
-                    return;
-                }
-            }
-
-            if (propRoot != _rocketSeatPropRoot)
-            {
-                _rocketSeatPropRoot = propRoot;
-                _rocketSeatPropRenderers = WeaponPropAnimation.FindRocketSeatRenderers(propRoot);
-                _rocketSeatPropVisibleKnown = false;
-            }
-
-            if (_rocketSeatPropRenderers == null ||
-                (_rocketSeatPropVisibleKnown && _rocketSeatPropVisible == visible))
                 return;
 
-            WeaponPropAnimation.ApplyRocketSeatVisible(_rocketSeatPropRenderers, visible);
-            _rocketSeatPropVisible = visible;
-            _rocketSeatPropVisibleKnown = true;
+            if (propRoot != _seatPropRoot)
+            {
+                _seatPropRoot = propRoot;
+                _seatPropRenderers = WeaponPropAnimation.FindSeatRenderers(propRoot, seatNodes);
+                _seatPropVisibleKnown = false;
+            }
+
+            if (_seatPropRenderers == null ||
+                (_seatPropVisibleKnown && _seatPropVisible == visible))
+                return;
+
+            WeaponPropAnimation.ApplySeatVisible(_seatPropRenderers, visible);
+            _seatPropVisible = visible;
+            _seatPropVisibleKnown = true;
         }
 
         private static Animator ResolvePropAnimator(PlayerControllerB player)
@@ -2946,7 +3267,7 @@ namespace Y4NGZUpgrades.Weapons
         /// on the last <see cref="NoteChainsawContactPose"/>) the bar drives along itself into what
         /// it cuts, dips and shakes, so it bites instead of floating in front of it. Called only
         /// straight after <see cref="ApplyChainsawWallLift"/>, which has just written the rest pose
-        /// and its lift, on arms <see cref="RestoreChainsawBiteArms"/> has just un-shifted, so
+        /// and its lift, on arms <see cref="RestorePresentationArms"/> has just un-shifted, so
         /// nothing accumulates across frames.
         ///
         /// One envelope eases in and releases (<see cref="ChainsawContactRules.StepBiteEnvelope"/>;
@@ -2960,7 +3281,7 @@ namespace Y4NGZUpgrades.Weapons
         /// at the held kind's scale) turns the prop bar-down about the camera's right axis and rolls
         /// it about the camera's forward, both pivoting on its parent (the <c>hand.R</c> bone) as the
         /// wall lift does but with the opposite sign. The push along the bar and the shake along the
-        /// camera's right and up move the first-person arms (<see cref="ShiftChainsawBiteArms"/>),
+        /// camera's right and up move the first-person arms (<see cref="ShiftPresentationArms"/>),
         /// not the prop, so the saw stays in the right hand's grip and the left hand comes along. The
         /// contact going from not held to held writes one Info line, the in-game check of the
         /// measured tip depth, the kind and its scale.
@@ -3062,7 +3383,7 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 shift = biteShift + ChainsawFirstPersonContact.Step(
                 player, propRoot, view, hasBar, posedBase, posedTip, biteShift, _chainsawRevving, now, deltaTime);
             if (shift.sqrMagnitude > 0f)
-                ShiftChainsawBiteArms(player, propRoot, shift);
+                ShiftPresentationArms(player, propRoot, shift);
         }
 
         /// <summary>The contact pose kind's name for the hold-start line (#765 W9-E); literals, so
@@ -3157,44 +3478,46 @@ namespace Y4NGZUpgrades.Weapons
         /// below the camera container in <c>PlayerControllerB.LateUpdate</c>, which runs before this
         /// postfix, or from the arms metarig in <c>Update</c>), but skips both during a special
         /// interact animation. So the shift caches the root's local position before it and the one
-        /// it left, and <see cref="RestoreChainsawBiteArms"/> (first in every local LateUpdate tick,
+        /// it left, and <see cref="RestorePresentationArms"/> (first in every local LateUpdate tick,
         /// and in <see cref="ClearChainsawBite"/>) puts the cached base back unless something has
         /// rewritten the root since. The base is read after that restore, so it never carries an
         /// earlier shift. Not the arms metarig above the root: vanilla pins the camera's height to it
         /// when head bobbing is off, so the shake would reach the camera. No allocation.
         /// </summary>
-        private static void ShiftChainsawBiteArms(PlayerControllerB player, Transform propRoot, Vector3 shift)
+        private static void ShiftPresentationArms(PlayerControllerB player, Transform propRoot, Vector3 shift)
         {
             Transform arms = player.localArmsTransform;
             if (arms == null || !propRoot.IsChildOf(arms))
                 return;
 
-            _chainsawBiteArms = arms;
-            _chainsawBiteArmsBaseLocal = arms.localPosition;
+            _presentationArms = arms;
+            _presentationArmsBaseLocal = arms.localPosition;
             arms.position += shift;
-            _chainsawBiteArmsShiftedLocal = arms.localPosition;
+            _presentationArmsShiftedLocal = arms.localPosition;
         }
 
         /// <summary>Takes the bite's last shift off the first-person arms root
-        /// (<see cref="ShiftChainsawBiteArms"/>). When the root still holds exactly the local
+        /// (<see cref="ShiftPresentationArms"/>). When the root still holds exactly the local
         /// position the shift left (a stored local position reads back bit for bit), the cached base
         /// goes back; when anything has rewritten it since (vanilla's arms placement, the arms
         /// Animator, another re-anchor), that fresh pose is already un-shifted and is left alone.
         /// Either way no shift is live afterwards, so a second call does nothing.</summary>
-        private static void RestoreChainsawBiteArms()
+        private static void RestorePresentationArms()
         {
-            Transform arms = _chainsawBiteArms;
-            _chainsawBiteArms = null;
-            if (arms != null && arms.localPosition.Equals(_chainsawBiteArmsShiftedLocal))
-                arms.localPosition = _chainsawBiteArmsBaseLocal;
+            _leftSleeve.Restore();
+            _rightSleeve.Restore();
+            Transform arms = _presentationArms;
+            _presentationArms = null;
+            if (arms != null && arms.localPosition.Equals(_presentationArmsShiftedLocal))
+                arms.localPosition = _presentationArmsBaseLocal;
         }
 
         /// <summary>Forgets the chainsaw's contact pose (#675 S2, #765 W9-E): no contact, kind
         /// scale, envelope, pulse, push or pitch, and no shift left on the first-person arms
-        /// (<see cref="RestoreChainsawBiteArms"/>). Part of <see cref="ResetChainsawPose"/>.</summary>
+        /// (<see cref="RestorePresentationArms"/>). Part of <see cref="ResetChainsawPose"/>.</summary>
         private static void ClearChainsawBite()
         {
-            RestoreChainsawBiteArms();
+            RestorePresentationArms();
             _chainsawBiteContact = Vector3.zero;
             _chainsawBiteContactAt = -1f;
             _chainsawBiteInterval = 0f;
@@ -3271,6 +3594,41 @@ namespace Y4NGZUpgrades.Weapons
             return _propRoot;
         }
 
+        /// <summary><see cref="ResolvePropRoot"/> for per-frame callers: while the prop is missing it
+        /// is searched for at most every <see cref="PropRetrySeconds"/>.</summary>
+        private static Transform ResolvePropRootThrottled(PlayerControllerB player)
+        {
+            if (_propRoot != null)
+                return _propRoot;
+
+            float now = Time.unscaledTime;
+            if (now < _propRetryAt)
+                return null;
+
+            Transform propRoot = ResolvePropRoot(player);
+            if (propRoot == null)
+                _propRetryAt = now + PropRetrySeconds;
+            return propRoot;
+        }
+
+        /// <summary>
+        /// The Animator of the session's custom-suit body copy of the prop. Interactions instantiates
+        /// the copy from the same prefab, strips its behaviours but keeps its Animator, and may create
+        /// it after the prop or again later; null while the session has none.
+        /// </summary>
+        private static Animator ResolvePropBodyCopyAnimator()
+        {
+            if (!LCInteractionAnimationAPI.TryGetSpawnedProp(_activeHandle, out _, out Transform copy) || copy == null)
+                return null;
+
+            if (copy != _propBodyCopy)
+            {
+                _propBodyCopy = copy;
+                _propBodyCopyAnimator = copy.GetComponentInChildren<Animator>(true);
+            }
+            return _propBodyCopyAnimator;
+        }
+
         private static void InitializeResolvedProp(Transform propRoot)
         {
             if (propRoot == null)
@@ -3291,16 +3649,19 @@ namespace Y4NGZUpgrades.Weapons
             ApplyPropTuning(propRoot);
             GetEffectivePropTuning(out Vector3 posDelta, out Vector3 rotDelta, out float scaleMult);
 
-            Material[] materials = _activeProfile.PropMaterials != null ? _activeProfile.PropMaterials() : null;
-            if (materials != null && materials.Length > 0)
+            if (!WeaponModelRuntimeAssets.TryApplyWorldMaterialsByRendererName(_activeProfile.ConfigId, propRoot))
             {
-                ApplyMaterialsToPropRenderers(propRoot, materials);
-            }
-            else
-            {
-                Material material = _activeProfile.PropMaterial != null ? _activeProfile.PropMaterial() : null;
-                if (material != null)
-                    ApplyMaterialToPropRenderers(propRoot, material);
+                Material[] materials = _activeProfile.PropMaterials != null ? _activeProfile.PropMaterials() : null;
+                if (materials != null && materials.Length > 0)
+                {
+                    ApplyMaterialsToPropRenderers(propRoot, materials);
+                }
+                else
+                {
+                    Material material = _activeProfile.PropMaterial != null ? _activeProfile.PropMaterial() : null;
+                    if (material != null)
+                        ApplyMaterialToPropRenderers(propRoot, material);
+                }
             }
 
             Plugin.Log?.LogInfo(
@@ -3703,6 +4064,8 @@ namespace Y4NGZUpgrades.Weapons
         private static void ResetPropAttachState()
         {
             _propAnimator = null;
+            _propBodyCopy = null;
+            _propBodyCopyAnimator = null;
             _propRoot = null;
             _propBaseLocalPosition = Vector3.zero;
             _propBaseLocalRotation = Quaternion.identity;
@@ -3711,10 +4074,10 @@ namespace Y4NGZUpgrades.Weapons
             _hasPropMuzzleLocal = false;
             _propRootIsLandmarkFrame = false;
             ResetChainsawPose();
-            _rocketSeatPropRoot = null;
-            _rocketSeatPropRenderers = null;
-            _rocketSeatPropVisibleKnown = false;
-            _rocketSeatPropRetryAt = 0f;
+            _seatPropRoot = null;
+            _seatPropRenderers = null;
+            _seatPropVisibleKnown = false;
+            _propRetryAt = 0f;
         }
 
         private static void ApplyLeftHandGunAnchor(PlayerControllerB player, Transform propRoot)
@@ -3734,6 +4097,14 @@ namespace Y4NGZUpgrades.Weapons
 
             if (!TryEnsureLeftHandGunAnchorCache(player, propRoot))
                 return;
+
+            if (_activeProfile == MX16A4FpProfile)
+            {
+                if (_propAnimator != null && !ExternalPlayerModelSyncBridge.HasActiveCustomViewModel(player))
+                    RifleMagazinePose.ApplyFirstPerson(_propAnimator, propRoot, _pumpTransform,
+                        _leftArmUpperBone, _leftArmLowerBone, _leftHandBone, player.gameplayCamera);
+                return;
+            }
 
             Vector3 animatedLeftTargetPosition = _leftArmIkTarget.position;
             Quaternion animatedLeftTargetRotation = _leftArmIkTarget.rotation;
@@ -3957,6 +4328,8 @@ namespace Y4NGZUpgrades.Weapons
 
         private static void ResetLeftHandGunAnchorState()
         {
+            _pistolFingers?.Reset();
+            _pistolFingers = null;
             _fingerPoseBindings.Clear();
             _fingerPoseFinal.Clear();
             _fingerPoseCachedLeftHand = null;
@@ -4003,6 +4376,10 @@ namespace Y4NGZUpgrades.Weapons
             // frame; only the resolve is cached. An empty set re-resolves (a model mounted after the
             // session started), and so does a set holding a destroyed renderer.
             GameObject owner = weapon.FpGrabbable.gameObject;
+            // An inventory mod may change selection while the presentation is parked.
+            // Finish the old renderer snapshot before recording the new item's meshes.
+            if (_heldVisualsOwner != null && _heldVisualsOwner != owner)
+                RestoreHeldVisuals();
             if (owner != _heldVisualsOwner || _heldVisualRenderers.Length == 0)
             {
                 _heldVisualsOwner = owner;
@@ -4020,10 +4397,32 @@ namespace Y4NGZUpgrades.Weapons
                 }
 
                 if (!HiddenRendererStates.ContainsKey(renderer))
-                    HiddenRendererStates[renderer] = renderer.enabled;
+                {
+                    bool initialEnabled = renderer.enabled;
+                    if (!initialEnabled &&
+                        (_foreignYieldPending ||
+                         (weapon.FpGrabbable.playerHeldBy != null && weapon.FpGrabbable.playerHeldBy.performingEmote)) &&
+                        !IsUnderRocketSeat(renderer.transform, owner.transform))
+                    {
+                        initialEnabled = true;
+                    }
+                    HiddenRendererStates[renderer] = initialEnabled;
+                }
 
                 renderer.enabled = false;
             }
+        }
+
+        private static bool IsUnderRocketSeat(Transform node, Transform stopAt)
+        {
+            Transform current = node;
+            while (current != null && current != stopAt)
+            {
+                if (current.name.IndexOf("RocketSeat", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                current = current.parent;
+            }
+            return false;
         }
 
         /// <summary>Makes the next <see cref="HideHeldVisuals"/> resolve the held model's renderers
@@ -4039,14 +4438,18 @@ namespace Y4NGZUpgrades.Weapons
         /// hand for the world and must be visible regardless of what <c>isPocketed</c> says.</param>
         private static void RestoreHeldVisuals(bool forceVisible = false)
         {
-            GrabbableObject grabbable = IsAlive(_activeWeapon)
-                ? _activeWeapon.FpGrabbable
-                : (_heldVisualsOwner != null ? _heldVisualsOwner.GetComponent<GrabbableObject>() : null);
+            GrabbableObject grabbable = _heldVisualsOwner != null
+                ? _heldVisualsOwner.GetComponent<GrabbableObject>()
+                : (IsAlive(_activeWeapon) ? _activeWeapon.FpGrabbable : null);
             bool keepHidden = !forceVisible && grabbable != null && grabbable.isPocketed;
+            // A handoff can beat the end of the local exit blend. Retire the snapshot
+            // without overwriting the new holder's emote or equip visibility.
+            bool transferred = grabbable != null && (grabbable.isHeldByEnemy ||
+                (grabbable.playerHeldBy != null && !IsLocalPlayer(grabbable.playerHeldBy)));
 
             foreach (KeyValuePair<Renderer, bool> pair in HiddenRendererStates)
             {
-                if (pair.Key != null)
+                if (!transferred && pair.Key != null)
                     pair.Key.enabled = keepHidden ? false : pair.Value;
             }
 

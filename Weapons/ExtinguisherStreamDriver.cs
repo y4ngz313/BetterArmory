@@ -80,9 +80,9 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>Every initialised, not yet despawned driver, for <see cref="CancelAll"/>.</summary>
         private static readonly List<ExtinguisherStreamDriver> Live = new List<ExtinguisherStreamDriver>();
-        /// <summary>Overlap scratch for the cone's capsule, shared by every extinguisher (the sweep
-        /// runs on the main thread, one at a time); slots are cleared after every sweep.</summary>
-        private static readonly Collider[] SweepColliders = new Collider[64];
+        /// <summary>Overlap scratch for the cone's capsule, shared by every extinguisher (sized for
+        /// crowded hordes so dead enemies on layer 19 never starve live ones).</summary>
+        private static readonly Collider[] SweepColliders = new Collider[256];
         /// <summary>Per-sweep dedupe: an enemy with several colliders in the cone is marked once.
         /// Cleared around every sweep.</summary>
         private static readonly HashSet<EnemyAI> SweepEnemies = new HashSet<EnemyAI>();
@@ -315,8 +315,13 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            if (!HolderValid(holder) || weapon.Magazine <= 0)
+            if (!HolderValid(holder))
                 return;
+            if (weapon.Magazine <= 0)
+            {
+                _effects?.PlayEmptySputter();
+                return;
+            }
 
             _localSpraying = true;
             _startSent = false;
@@ -700,8 +705,10 @@ namespace Y4NGZUpgrades.Weapons
                     if (enemy == null || enemy.isEnemyDead || SweepEnemies.Contains(enemy))
                         continue;
 
-                    // The collider's point nearest the cone axis, at the axis depth of its centre.
-                    float along = Mathf.Clamp(Vector3.Dot(collider.bounds.center - origin, direction), 0f, range);
+                    // The collider's point nearest the cone axis, allowing the point-blank zone behind muzzle.
+                    float along = Mathf.Clamp(
+                        Vector3.Dot(collider.bounds.center - origin, direction),
+                        -ExtinguisherRules.PointBlankTolerance, range);
                     Vector3 point = FlamethrowerStreamDriver.ClosestPointOnCollider(collider, origin + direction * along);
                     if (!AcceptsPoint(origin, point, enemy, range, ruleOrigin, ruleDirection))
                         continue;
@@ -763,7 +770,7 @@ namespace Y4NGZUpgrades.Weapons
                         && AcceptsPoint(origin, camera.transform.position, null, range, ruleOrigin, ruleDirection)))
                 {
                     ExtinguisherDouse.HostMarkPlayer(player);
-                    ExtinguisherBlind.HostMark(player, holder);
+                    ExtinguisherBlind.HostMark(player, holder, origin);
                 }
             }
         }
@@ -781,6 +788,7 @@ namespace Y4NGZUpgrades.Weapons
         private static void HitEnemy(EnemyAI enemy)
         {
             ExtinguisherSlow.HostMark(enemy);
+            ExtinguisherMonsterBlind.HostMark(enemy);
             ExtinguisherDouse.HostMarkEnemy(enemy);
         }
 

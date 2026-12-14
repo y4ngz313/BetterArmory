@@ -46,23 +46,23 @@ namespace BetterArmory.Effects
             Resolve();
             if (_applyBurning == null)
             {
-                if (LogGate.Once("BetterArmory.EnemyStatusEffects.unresolved", LogScope.Session))
+                if (LogGate.Once("BetterArmory.EnemyStatusEffects.standalone", LogScope.Session))
                 {
                     if (UpgradesBridge.IsUpgradesPresent)
                     {
                         Plugin.Log?.LogWarning(
-                            "[BetterArmory] Burning status is unavailable: Y4NGZUpgrades' " +
-                            "EnemyStatusEffects.ApplyBurning could not be resolved. Flamethrower and " +
-                            "ground fire will deal their direct damage without setting enemies alight.");
+                            "[BetterArmory] Y4NGZUpgrades' EnemyStatusEffects.ApplyBurning could not be " +
+                            "resolved; falling back to Better Armory's standalone enemy burn.");
                     }
                     else
                     {
                         Plugin.Log?.LogInfo(
-                            "[BetterArmory.EnemyStatusEffects] Y4NGZUpgrades is not installed; flamethrower and " +
-                            "ground fire deal their direct damage without setting enemies alight.");
+                            "[BetterArmory.EnemyStatusEffects] Y4NGZUpgrades is not installed; using " +
+                            "Better Armory's standalone enemy burn visual and burn-over-time damage.");
                     }
                 }
 
+                StandaloneBurnNet.HostApplyBurning(enemy, sourcePlayer, duration, damagePerTick, tickInterval);
                 return;
             }
 

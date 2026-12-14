@@ -467,6 +467,108 @@ namespace Y4NGZUpgrades.Weapons
             return ticks * 1000d / System.Diagnostics.Stopwatch.Frequency;
         }
 
+        private static Material _templateUnlitParticle;
+        private static Material _templateLitTransparent;
+
+        /// <summary>
+        /// Clones Better Armory's bundled, HDRP-verified <c>Y4NGZ/WeaponVFX/ParticleUnlit</c>
+        /// material from <see cref="MuzzleFlash01"/> so runtime particles (flares, cryo mist,
+        /// charred smoke/embers, shield sparks) never hit uncompiled <c>HDRP/Unlit</c> transparent
+        /// variants.
+        /// </summary>
+        internal static Material CreateUnlitParticleMaterial(string name, Texture2D texture, Color color, bool additive)
+        {
+            if (_templateUnlitParticle == null)
+            {
+                GameObject prefab = LoadPrefab(MuzzleFlash01);
+                if (prefab != null)
+                {
+                    foreach (Renderer r in prefab.GetComponentsInChildren<Renderer>(true))
+                    {
+                        Material sm = r != null ? r.sharedMaterial : null;
+                        if (sm != null && sm.shader != null
+                            && string.Equals(sm.shader.name, "Y4NGZ/WeaponVFX/ParticleUnlit", System.StringComparison.Ordinal))
+                        {
+                            _templateUnlitParticle = sm;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            Material mat;
+            if (_templateUnlitParticle != null)
+            {
+                mat = new Material(_templateUnlitParticle) { name = name, hideFlags = HideFlags.HideAndDontSave };
+            }
+            else
+            {
+                Shader fallback = Shader.Find("Particles/Standard Unlit") ?? Shader.Find("Sprites/Default");
+                if (fallback == null) return null;
+                mat = new Material(fallback) { name = name, hideFlags = HideFlags.HideAndDontSave };
+            }
+
+            if (texture != null)
+            {
+                if (mat.HasProperty("_MainTex")) mat.SetTexture("_MainTex", texture);
+                if (mat.HasProperty("_BaseColorMap")) mat.SetTexture("_BaseColorMap", texture);
+            }
+            if (mat.HasProperty("_Color")) mat.SetColor("_Color", color);
+            if (mat.HasProperty("_BaseColor")) mat.SetColor("_BaseColor", color);
+            if (mat.HasProperty("_ScaleScrollSpeed")) mat.SetColor("_ScaleScrollSpeed", new Color(1f, 1f, 0f, 0f));
+            if (mat.HasProperty("_Cull")) mat.SetFloat("_Cull", 0f);
+            if (mat.HasProperty("_ZWrite")) mat.SetFloat("_ZWrite", 0f);
+            if (mat.HasProperty("_SrcBlend")) mat.SetFloat("_SrcBlend", (float)UnityEngine.Rendering.BlendMode.SrcAlpha);
+            if (mat.HasProperty("_DstBlend")) mat.SetFloat("_DstBlend", additive ? (float)UnityEngine.Rendering.BlendMode.One : (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha);
+            mat.renderQueue = 3000;
+            return mat;
+        }
+
+        /// <summary>
+        /// Clones Better Armory's bundled, HDRP-verified lit transparent Shader Graph material
+        /// (<c>Y4NGZ/WeaponVFX/ParticleLit</c>) from <see cref="BulletHoleDefault01"/> for the Cryo
+        /// Grenade's translucent ice shards and floor patches, with the decal's alpha shaping reset so
+        /// the texture's own alpha shows.
+        /// </summary>
+        internal static Material CreateLitTransparentMaterial(string name, Texture2D texture, Color color, float smoothness)
+        {
+            if (_templateLitTransparent == null)
+            {
+                GameObject prefab = LoadPrefab(BulletHoleDefault01);
+                if (prefab != null)
+                {
+                    foreach (Renderer r in prefab.GetComponentsInChildren<Renderer>(true))
+                    {
+                        Material sm = r != null ? r.sharedMaterial : null;
+                        if (sm != null && sm.shader != null
+                            && string.Equals(sm.shader.name, "Y4NGZ/WeaponVFX/ParticleLit", System.StringComparison.Ordinal))
+                        {
+                            _templateLitTransparent = sm;
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if (_templateLitTransparent == null)
+                return CreateUnlitParticleMaterial(name, texture, color, additive: false);
+
+            var mat = new Material(_templateLitTransparent) { name = name, hideFlags = HideFlags.HideAndDontSave };
+            if (texture != null && mat.HasProperty("_BaseColorMap"))
+                mat.SetTexture("_BaseColorMap", texture);
+            if (mat.HasProperty("_BaseColor"))
+                mat.SetColor("_BaseColor", color);
+            if (mat.HasProperty("_AlphaPower"))
+                mat.SetFloat("_AlphaPower", 1f);
+            if (mat.HasProperty("_AlphaIntensity"))
+                mat.SetFloat("_AlphaIntensity", 1f);
+            if (mat.HasProperty("_Saturation"))
+                mat.SetFloat("_Saturation", 1f);
+            if (mat.HasProperty("_Smoothness"))
+                mat.SetFloat("_Smoothness", smoothness);
+            return mat;
+        }
+
         private static void EnsureBundleLoaded()
         {
             if (_bundle != null)

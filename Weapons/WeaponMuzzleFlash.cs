@@ -127,6 +127,36 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
+            // The body animator and the carrier can both move the world model
+            // between this event and rendering. Bind the particles to the final
+            // pose so their first frame does not inherit the idle-to-action swing.
+            if (!firstPerson && weaponInstance.TryGetComponent(out WeaponThirdPersonVisualCarrier carrier)
+                && carrier.TryQueueFlash(host, new HeldFlash
+                {
+                    Prefab = prefabName, Direction = shotDirection, Scale = scale, Flare = vanillaFlareScale,
+                }))
+                return;
+
+            PlayHeld(prefabName, origin, direction, shotDirection, host, firstPerson, scale, vanillaFlareScale);
+        }
+
+        internal struct HeldFlash
+        {
+            internal string Prefab;
+            internal Vector3 Direction;
+            internal float Scale;
+            internal float Flare;
+
+            internal void Show(GameObject item, Transform host, WeaponLandmarks row)
+            {
+                if (WeaponLandmarkResolver.TryGetBore(item, row, out Vector3 origin, out Vector3 forward))
+                    PlayHeld(Prefab, origin, forward, Direction, host, false, Scale, Flare);
+            }
+        }
+
+        private static void PlayHeld(string prefabName, Vector3 origin, Vector3 direction,
+            Vector3 shotDirection, Transform host, bool firstPerson, float scale, float vanillaFlareScale)
+        {
             Spawn(prefabName, origin, direction, shotDirection, host, firstPerson, scale);
 
             // The vanilla shotgun's flame flare and muzzle light, at the same bore. Held weapons
@@ -328,11 +358,12 @@ namespace Y4NGZUpgrades.Weapons
         /// centimetres behind the muzzle, so a flare authored for a shotgun seen from across a room
         /// (~0.3 m of billboard at the vanilla scale) fills the viewmodel and hides the gun and hand
         /// (Lawson, 2026-10-26, X18: "an orange unlit blob covering the whole pistol and hand for
-        /// ~130 ms"). Third person keeps the vanilla reference size, where it is seen from metres
-        /// away. Look tuning with no in-game verdict yet; each weapon's size is its
-        /// <see cref="WeaponConfig.VanillaFlareScale"/>, this is the fixed first-person correction under it.
+        /// ~130 ms"). In third person the same billboard can outrun the model during
+        /// a quick raise. Keep it compact and close to the primary flash. Both factors
+        /// multiply the weapon-specific <see cref="WeaponConfig.VanillaFlareScale"/>.
         /// </summary>
         private const float FirstPersonFlareScale = 0.35f;
+        private const float ThirdPersonFlareScale = 0.30f;
 
         /// <summary>
         /// The vanilla shotgun flare overlay (#680): a pooled clone of vanilla's
@@ -376,18 +407,25 @@ namespace Y4NGZUpgrades.Weapons
             Quaternion orientation = Quaternion.LookRotation(facing)
                 * Quaternion.Euler(0f, 0f, Random.Range(0f, 360f));
             float shotJitter = Random.Range(0.85f, 1.15f);
-            float fpFactor = firstPerson ? FirstPersonFlareScale : 1f;
-            float effectiveScale = scale * fpFactor * shotJitter;
+            float viewFactor = firstPerson ? FirstPersonFlareScale : ThirdPersonFlareScale;
+            float effectiveScale = scale * viewFactor * shotJitter;
             if (!recycled)
                 flare = RentVanillaFlare(template);
             GameObject instance = flare.Instance;
             FlashState flareState = (FlashState)flare.State;
 
-            // Half the billboard's world-space edge, so its rear edge sits at the muzzle. The start
-            // size is captured once at template build; BaseScale is the authored transform scale
-            // (the flare's Local scaling mode makes transform scale its size).
+            // Reapply the authored speed on every first-person rent, even when
+            // the same pooled instance just played on another player's model.
+            if (flareState.FlareRoot != null)
+            {
+                var main = flareState.FlareRoot.main;
+                main.startSpeedMultiplier = firstPerson ? flareState.FlareSpeed : 0f;
+            }
+
+            // Keep the first-person rear edge clear of the viewmodel. From the
+            // side the billboard needs to overlap the smaller primary flash.
             float worldStartSize = flare.BaseScale.x * effectiveScale * WeaponVfxRuntimeAssets.VanillaFlareStartSizeMax;
-            float forwardOffset = 0.5f * worldStartSize;
+            float forwardOffset = (firstPerson ? 0.5f : 0.15f) * worldStartSize;
             Vector3 offsetOrigin = origin + facing * forwardOffset;
 
             // Same order as Spawn: a pooled flare comes back parented to the parking root and a
@@ -539,6 +577,8 @@ namespace Y4NGZUpgrades.Weapons
             /// <summary>Vanilla flare only: its root system's Lights module, resolved once at clone
             /// time (#680 K), and whether that module has a light template to drive at all.</summary>
             public ParticleSystem.LightsModule FlareLights;
+            public ParticleSystem FlareRoot;
+            public float FlareSpeed;
             public bool FlareHasLight;
         }
 
@@ -610,6 +650,8 @@ namespace Y4NGZUpgrades.Weapons
             if (root != null)
             {
                 var state = (FlashState)flare.State;
+                state.FlareRoot = root;
+                state.FlareSpeed = root.main.startSpeedMultiplier;
                 state.FlareLights = root.lights;
                 state.FlareHasLight = state.FlareLights.light != null;
             }

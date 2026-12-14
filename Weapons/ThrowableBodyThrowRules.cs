@@ -29,6 +29,11 @@ namespace Y4NGZUpgrades.Weapons
     /// </summary>
     internal static class ThrowableBodyThrowRules
     {
+        // The road flare borrows the lighter hand and the looping ready pose.
+        // Only motion is shared. The original kind still owns cost, sound and release.
+        internal static bool UsesLighter(ThrowableKind kind) =>
+            kind == ThrowableKind.Molotov || kind == ThrowableKind.Flare;
+
         internal const float FrameRate = 30f;
 
         /// <summary>The Throw frame the throwable leaves the hand, counted from the trigger.</summary>

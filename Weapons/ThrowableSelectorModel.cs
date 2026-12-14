@@ -14,6 +14,8 @@ namespace Y4NGZUpgrades.Weapons
     {
         Grenade = 0,
         Molotov = 1,
+        Flare = 2,
+        CryoGrenade = 3,
     }
 
     /// <summary>
@@ -24,7 +26,7 @@ namespace Y4NGZUpgrades.Weapons
     internal static class ThrowableSelectorModel
     {
         /// <summary>Number of <see cref="ThrowableKind"/> members: the last one plus one.</summary>
-        internal const int KindCount = (int)ThrowableKind.Molotov + 1;
+        internal const int KindCount = (int)ThrowableKind.CryoGrenade + 1;
 
         /// <summary>
         /// The kind the throw key should use: <paramref name="current"/> while it has a reserve,
@@ -101,13 +103,17 @@ namespace Y4NGZUpgrades.Weapons
         internal static ThrowableKind Decode(int stored) =>
             stored >= 0 && stored < KindCount ? (ThrowableKind)stored : ThrowableKind.Grenade;
 
-        /// <summary>The HUD name of a kind: "GRENADE" or "MOLOTOV".</summary>
+        /// <summary>The HUD name of a kind: "GRENADE", "MOLOTOV", "FLARE", or "CRYO GRENADE".</summary>
         internal static string HudLabel(ThrowableKind kind)
         {
             switch (Canonical(kind))
             {
                 case ThrowableKind.Molotov:
                     return "MOLOTOV";
+                case ThrowableKind.Flare:
+                    return "FLARE";
+                case ThrowableKind.CryoGrenade:
+                    return "CRYO GRENADE";
                 default:
                     return "GRENADE";
             }

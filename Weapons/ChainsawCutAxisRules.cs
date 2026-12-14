@@ -86,6 +86,43 @@ namespace Y4NGZUpgrades.Weapons
             return worldBarResolved ? ChainsawCutAxisSource.World : ChainsawCutAxisSource.Eye;
         }
 
+        /// <summary>Minimum forward alignment (cosine) and tip depth along view for a world-model bar
+        /// to be accepted as a fallback cut axis (BetterArmory#11). When the first-person or owner bar
+        /// is unavailable, an unposed world chainsaw rides sideways across the chest (nearly perpendicular
+        /// to the camera, ~0.63–0.66 m depth); rejecting it sends ResolveCutAxis cleanly to the
+        /// view-aligned Eye bar instead of cutting empty air to the player's side.</summary>
+        internal const float WorldBarMinForwardDot = 0.4f;
+        internal const float WorldBarMinTipDepthMetres = 0.85f;
+
+        internal static bool IsWorldBarUsableForCut(
+            float eyeX, float eyeY, float eyeZ,
+            float fx, float fy, float fz,
+            float sx, float sy, float sz,
+            float ex, float ey, float ez)
+        {
+            if (!ChainsawRules.IsFinite(eyeX) || !ChainsawRules.IsFinite(eyeY) || !ChainsawRules.IsFinite(eyeZ)
+                || !ChainsawRules.IsFinite(fx) || !ChainsawRules.IsFinite(fy) || !ChainsawRules.IsFinite(fz)
+                || !ChainsawRules.IsFinite(sx) || !ChainsawRules.IsFinite(sy) || !ChainsawRules.IsFinite(sz)
+                || !ChainsawRules.IsFinite(ex) || !ChainsawRules.IsFinite(ey) || !ChainsawRules.IsFinite(ez))
+            {
+                return false;
+            }
+
+            double fLen = Math.Sqrt((double)fx * fx + (double)fy * fy + (double)fz * fz);
+            double bdx = (double)ex - sx, bdy = (double)ey - sy, bdz = (double)ez - sz;
+            double bLen = Math.Sqrt(bdx * bdx + bdy * bdy + bdz * bdz);
+            if (!(fLen > 1e-6) || !(bLen > 1e-6) || double.IsInfinity(fLen) || double.IsInfinity(bLen))
+                return false;
+
+            double nfx = fx / fLen, nfy = fy / fLen, nfz = fz / fLen;
+            double dot = (bdx * nfx + bdy * nfy + bdz * nfz) / bLen;
+            if (!(dot >= WorldBarMinForwardDot))
+                return false;
+
+            double tipDepth = ((double)ex - eyeX) * nfx + ((double)ey - eyeY) * nfy + ((double)ez - eyeZ) * nfz;
+            return tipDepth >= WorldBarMinTipDepthMetres;
+        }
+
         /// <summary>The periodic owner-pose send: only a client (never the server) whose local
         /// holder is valid and revving, once the scheduled time is reached; a NaN clock never
         /// sends (#765). The rev-on pre-request send does not pass through this gate.</summary>

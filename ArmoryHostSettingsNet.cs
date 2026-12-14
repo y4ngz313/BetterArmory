@@ -1,4 +1,5 @@
 using System;
+using BepInEx.Configuration;
 using GameNetcodeStuff;
 using HarmonyLib;
 using Unity.Collections;
@@ -48,6 +49,13 @@ namespace BetterArmory
         // The connect callbacks live on the NetworkManager, which outlives the messaging manager the
         // latch tracks.
         private static NetworkManager _callbackManager;
+        // Host live-config sync (BetterArmory#11): when the host edits Better Armory settings in-game
+        // (e.g. LethalConfig) mid-lobby, re-apply catalogs and push the updated snapshot to clients
+        // after a short debounce so slider drags do not spam the wire.
+        private static ConfigFile _watchedHostConfig;
+        private static bool _hostConfigDirty;
+        private static float _hostConfigApplyAt;
+        private const float HostConfigDebounceSeconds = 0.15f;
 
         /// <summary>
         /// Registers this peer's handler once per messaging manager, that is once per lobby. Every
@@ -86,6 +94,7 @@ namespace BetterArmory
             try
             {
                 // A missed Disconnect must not carry one lobby's host values, wait or watch into the next.
+                ArmoryHostSettings.LobbyClient = !server;
                 Audit.Clear();
                 ArmoryHostSettings.UseOwnSettings();
                 Client.StartLobby(server);
@@ -121,6 +130,9 @@ namespace BetterArmory
                 PublishWait();
             }
 
+            if (_hostConfigDirty && Time.unscaledTime >= _hostConfigApplyAt)
+                FlushHostConfigChange();
+
             if (Audit.PendingCount == 0)
                 return;
 
@@ -143,6 +155,7 @@ namespace BetterArmory
         internal static void Reset()
         {
             Latch.Disarm();
+            ArmoryHostSettings.LobbyClient = false;
             Client.Leave();
             PublishWait();
             Audit.Clear();
@@ -329,16 +342,77 @@ namespace BetterArmory
             network.OnClientConnectedCallback += OnClientConnected;
             network.OnClientDisconnectCallback += OnClientDisconnected;
             _callbackManager = network;
+
+            ConfigFile hostConfig = Plugin.Instance != null ? Plugin.Instance.Config : null;
+            if (hostConfig != null)
+            {
+                hostConfig.SettingChanged += OnHostConfigChanged;
+                _watchedHostConfig = hostConfig;
+            }
         }
 
         private static void UnwatchClients()
         {
+            if (_watchedHostConfig != null)
+            {
+                _watchedHostConfig.SettingChanged -= OnHostConfigChanged;
+                _watchedHostConfig = null;
+            }
+            _hostConfigDirty = false;
+            _hostConfigApplyAt = 0f;
+
             if (_callbackManager == null)
                 return;
 
             _callbackManager.OnClientConnectedCallback -= OnClientConnected;
             _callbackManager.OnClientDisconnectCallback -= OnClientDisconnected;
             _callbackManager = null;
+        }
+
+        private static void OnHostConfigChanged(object sender, SettingChangedEventArgs e)
+        {
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsServer || network.ShutdownInProgress)
+                return;
+
+            _hostConfigDirty = true;
+            _hostConfigApplyAt = Time.unscaledTime + HostConfigDebounceSeconds;
+        }
+
+        private static void FlushHostConfigChange()
+        {
+            _hostConfigDirty = false;
+            NetworkManager network = NetworkManager.Singleton;
+            if (network == null || !network.IsServer || network.ShutdownInProgress)
+                return;
+
+            try
+            {
+                ArmoryHostSettings.UseOwnSettings();
+                byte[] bytes = ArmoryHostSettings.Encode();
+                if (bytes.Length > ArmoryHostSettings.MaxSnapshotBytes)
+                    return;
+
+                CustomMessagingManager messages = network.CustomMessagingManager;
+                if (messages != null)
+                {
+                    foreach (ulong clientId in network.ConnectedClientsIds)
+                    {
+                        if (clientId == network.LocalClientId)
+                            continue;
+                        using var writer = new FastBufferWriter(sizeof(int) + bytes.Length, Allocator.Temp);
+                        writer.WriteValueSafe(bytes.Length);
+                        writer.WriteBytesSafe(bytes, bytes.Length);
+                        messages.SendNamedMessage(
+                            SnapshotMessage, clientId, writer, NetworkDelivery.ReliableFragmentedSequenced);
+                    }
+                }
+                Plugin.Log?.LogInfo("[BetterArmory] Re-applied host settings after in-game config edit and synced connected clients.");
+            }
+            catch (Exception ex)
+            {
+                Plugin.Log?.LogWarning($"[BetterArmory] Live host settings refresh failed: {ex.Message}");
+            }
         }
 
         private static void OnClientConnected(ulong clientId)

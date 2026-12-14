@@ -2,6 +2,7 @@ using System;
 using Unity.Collections;
 using Unity.Netcode;
 using UnityEngine;
+using Y4NGZUpgrades.Weapons.Control;
 
 namespace Y4NGZUpgrades.Weapons
 {
@@ -71,6 +72,9 @@ namespace Y4NGZUpgrades.Weapons
             // The RPG-7's rocket messages (#531) bind at every hook these do, under their own
             // latch, so they are bound even when the weapon handlers already are.
             RocketNet.RegisterHandlers(messaging);
+            GrenadeLauncherNet.RegisterHandlers(messaging);
+            NetGunNet.RegisterHandlers(messaging);
+            RiotShieldNet.RegisterHandlers(messaging);
             // The chainsaw's messages (#531) bind the same way, under their own latch.
             ChainsawNet.RegisterHandlers(messaging);
             // The melee swing's messages (#675) bind the same way, under their own latch.
@@ -82,6 +86,12 @@ namespace Y4NGZUpgrades.Weapons
             ExtinguisherNet.RegisterHandlers(messaging);
             ExtinguisherSlowNet.RegisterHandlers(messaging);
             ExtinguisherBlindNet.RegisterHandlers(messaging);
+            ExtinguisherMonsterBlindNet.RegisterHandlers(messaging);
+            FireCharredEnemyNet.RegisterHandlers(messaging);
+            EnemyControlNet.RegisterHandlers(messaging);
+            PlayerControlNet.RegisterHandlers(messaging);
+            CryoFrozenVisual.EnsureSubscribed();
+            NetWrapVisual.EnsureSubscribed();
             HitConfirmNet.RegisterHandlers(messaging);
             WallMountNet.RegisterHandlers(messaging);
             // External weapon messages (#543) bind the same way, under their own latches.
@@ -123,6 +133,10 @@ namespace Y4NGZUpgrades.Weapons
             ExtinguisherNet.Reset();
             ExtinguisherSlowNet.Reset();
             ExtinguisherBlindNet.Reset();
+            ExtinguisherMonsterBlindNet.Reset();
+            FireCharredEnemyNet.Reset();
+            EnemyControlNet.Reset();
+            PlayerControlNet.Reset();
             HitConfirmNet.Reset();
             WallMountNet.Reset();
         }

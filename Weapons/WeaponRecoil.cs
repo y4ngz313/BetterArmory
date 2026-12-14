@@ -421,9 +421,15 @@ namespace Y4NGZUpgrades.Weapons
             float newUp = Mathf.Clamp(player.cameraUp + pitchDelta, -80f, 80f);
             player.cameraUp = newUp;
 
-            Vector3 e = transform.localEulerAngles;
-            e.x = newUp;
-            transform.localEulerAngles = e;
+            // The orbit/frozen view has already been placed by the player's
+            // LateUpdate. Keep the underlying look state current, but leave
+            // that render transform to its owner until first person returns.
+            if (!BetterArmory.UpgradesBridge.IsDebugThirdPersonCamActive())
+            {
+                Vector3 e = transform.localEulerAngles;
+                e.x = newUp;
+                transform.localEulerAngles = e;
+            }
 
             if (!Mathf.Approximately(yawDelta, 0f))
             {

@@ -145,6 +145,15 @@ namespace Y4NGZUpgrades.Weapons
             return props != null ? props.transform : null;
         }
 
+        /// <summary>Shared read of the vanilla <c>LingeringFire</c> template inside
+        /// <c>StartOfRound.Instance.explosionPrefab</c>, also reused by
+        /// <see cref="BetterArmory.Effects.StandaloneBurnEffect"/> (BetterArmory#11).</summary>
+        internal static GameObject ResolveLingeringFireTemplate()
+        {
+            ResolveAssets();
+            return _template;
+        }
+
         private static void ResolveAssets()
         {
             if (_template != null)

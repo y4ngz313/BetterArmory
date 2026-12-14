@@ -1,6 +1,8 @@
 using System;
 using GameNetcodeStuff;
 using UnityEngine;
+using UnityEngine.Rendering;
+using Y4NGZInteractions.InteractionAnimationApi;
 
 namespace Y4NGZUpgrades.Weapons
 {
@@ -12,7 +14,7 @@ namespace Y4NGZUpgrades.Weapons
     /// Kar98K needs this because its action animation releases the dominant/right hand to work the
     /// bolt while the support/left hand carries the rifle. Letting the ordinary item hierarchy
     /// follow hand.R would drag the complete rifle through the bolt motion. A one-handed row
-    /// (<see cref="WeaponLandmarks.OneHandedCarry"/>, the crowbar and the machete) is seated on hand.R alone.
+    /// (<see cref="WeaponLandmarks.OneHandedCarry"/>, the crowbar, the machete and the Revolver) is seated on hand.R alone.
     /// </summary>
     [DefaultExecutionOrder(10000)]
     internal sealed class WeaponThirdPersonVisualCarrier : MonoBehaviour
@@ -21,8 +23,6 @@ namespace Y4NGZUpgrades.Weapons
         private const float CalibrationWarningSeconds = 2f;
         private const float PalmSeatAlongFingers = 0.04f;
         private const float PalmSeatIntoPalm = -0.01f;
-        private const float MinimumScale = 0.78f;
-        private const float MaximumScale = 1.22f;
         private const string LeftBodyHandPath =
             "spine/spine.001/spine.002/spine.003/shoulder.L/arm.L_upper/arm.L_lower/hand.L";
         private const string RightBodyHandPath =
@@ -49,6 +49,11 @@ namespace Y4NGZUpgrades.Weapons
         private Transform _visualRoot;
         private Transform _leftHand;
         private Transform _rightHand;
+        private Transform _activeLeftHand;
+        private Transform _activeRightHand;
+        private GameObject _activeReplacementRoot;
+        private GameObject _calibratedReplacementRoot;
+        private bool _usingCustomSuitHands;
         private Transform[] _hiddenDescendants = Array.Empty<Transform>();
         private Vector3[] _hiddenOriginalScales = Array.Empty<Vector3>();
 
@@ -58,10 +63,18 @@ namespace Y4NGZUpgrades.Weapons
 
         private Transform _carrierHand;
         private Vector3 _carrierAnchorPosition;
+        private Vector3 _carrierAnchorOffsetUnscaled;
         private Quaternion _carrierAnchorRotation;
         private Vector3 _carrierLocalScale;
+        private Vector3 _lastFinalWorldPosition;
+        private Quaternion _lastFinalWorldRotation = Quaternion.identity;
+        private bool _hasLastFinalWorldPose;
+        private float _bindUnscaledTime;
         private float _calibrateAt;
         private float _calibrationDeadline;
+        private bool _immediateCalibration;
+        private Action _onCalibrated;
+        private bool _beginCameraHooked;
         private bool _calibrationWarned;
         private bool _bound;
         private bool _calibrated;
@@ -74,9 +87,33 @@ namespace Y4NGZUpgrades.Weapons
         private Transform _leftLowerArm;
         private Transform _leftUpperArm;
         private bool _reanchorsLeftArm;
+        /// <summary>The look-pitch correction a <see cref="WeaponLandmarks.CancelsSpineLook"/> row
+        /// runs on the body's arms before this carrier seats the weapon on them.</summary>
+        private WeaponThirdPersonLookCorrection _lookCorrection;
         /// <summary>The right palm seat the calibrated solve pinned, in the visual root's rotation
         /// frame, world units: the pivot a pitch pose turns the weapon about.</summary>
         private Vector3 _palmSeatInRoot;
+        private Vector3 _supportShift;
+        private Vector3 _supportWristAtHold;
+        private Transform _head;
+        private bool _shoulderPosed;
+        private Quaternion _shoulderUpperLocal;
+        private Quaternion _shoulderLowerLocal;
+        private Transform _pump;
+        private RifleMagazinePose _magazine;
+        private Quaternion _beforeReachUpper, _beforeReachLower, _beforeReachWrist, _posedWrist;
+        private SupportFingerPose _supportFingers;
+        private float _supportWeight;
+        private Transform _pistolMagazine;
+        private Animator _pistolAnimator;
+        private static readonly int PumpState = Animator.StringToHash("HeavyShotgunThirdPerson.Fire");
+        private static readonly int[] PumpReloadStates = {
+            Animator.StringToHash("HeavyShotgunThirdPerson.Reload"),
+            Animator.StringToHash("HeavyShotgunThirdPerson.Reload1"),
+            Animator.StringToHash("HeavyShotgunThirdPerson.Reload2"),
+            Animator.StringToHash("HeavyShotgunThirdPerson.Reload3"),
+            Animator.StringToHash("HeavyShotgunThirdPerson.Reload4")
+        };
         /// <summary>The pitch pose the third-person animation hands over every frame
         /// (<see cref="SetPitchPose"/>, #765 W9-B/E), degrees.</summary>
         private float _poseLiftDegrees;
@@ -93,11 +130,14 @@ namespace Y4NGZUpgrades.Weapons
         /// pose (#474) waits on this: lowering the body before calibration would cache the lowered
         /// frame as the grip.</summary>
         internal bool IsCalibrated => _bound && !_released && _calibrated;
+        internal bool HasPlacedThisFrame => IsCalibrated && _placedFrame == Time.frameCount;
 
         internal static WeaponThirdPersonVisualCarrier Attach(
             GrabbableObject weapon,
             PlayerControllerB player,
-            WeaponLandmarks landmarks)
+            WeaponLandmarks landmarks,
+            bool immediateCalibration = false,
+            Action onCalibrated = null)
         {
             // Say why, out loud. This early return was silent from the day it was written, and
             // between 2026-07-30 and 2026-08-01 that silence let "the carrier is placing the
@@ -123,7 +163,7 @@ namespace Y4NGZUpgrades.Weapons
                 weapon.GetComponent<WeaponThirdPersonVisualCarrier>();
             if (carrier == null)
                 carrier = weapon.gameObject.AddComponent<WeaponThirdPersonVisualCarrier>();
-            carrier.Bind(weapon, player, landmarks);
+            carrier.Bind(weapon, player, landmarks, immediateCalibration, onCalibrated);
             return carrier;
         }
 
@@ -140,6 +180,13 @@ namespace Y4NGZUpgrades.Weapons
             _poseContactPitchDegrees = ChainsawRules.IsFinite(contactPitchDegrees) ? contactPitchDegrees : 0f;
         }
 
+        internal void RememberDropPose()
+        {
+            if (IsCalibrated && _hasLastFinalWorldPose && Time.frameCount - _placedFrame <= 1 &&
+                _visualRoot != null && _weapon != null && _visualRoot != _weapon.transform)
+                ThirdPersonDrop.Remember(_weapon, _visualRoot, _lastFinalWorldPosition, _lastFinalWorldRotation, _releaseArms);
+        }
+
         internal void Release()
         {
             if (_released)
@@ -147,13 +194,17 @@ namespace Y4NGZUpgrades.Weapons
 
             _released = true;
             RestoreVisualRoot();
+            if (_lookCorrection != null)
+                Destroy(_lookCorrection);
             Destroy(this);
         }
 
         private void Bind(
             GrabbableObject weapon,
             PlayerControllerB player,
-            WeaponLandmarks landmarks)
+            WeaponLandmarks landmarks,
+            bool immediateCalibration,
+            Action onCalibrated)
         {
             if (_bound)
                 RestoreVisualRoot();
@@ -183,29 +234,211 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
 
-            // The hand the model is cached against must be the one the weapon never leaves. On the
-            // Kar98K that is hand.L (the right hand works the bolt); on a magazine-fed weapon it is
-            // hand.R, because the LEFT hand is the one that goes to the magazine pouch and back.
-            _carrierHand = landmarks.DominantHandCarries ? _rightHand : _leftHand;
+            _activeLeftHand = _leftHand;
+            _activeRightHand = _rightHand;
+            _activeReplacementRoot = null;
+            _calibratedReplacementRoot = null;
+            _usingCustomSuitHands = false;
+            RefreshActiveHandTargets();
+
             // The left arm's bones are hand.L's parents by the path above; no second search.
+            bool pistol = landmarks.ConfigId == WeaponLandmarkCatalog.X18Id;
+            _supportWeight = 0f;
+            _supportFingers = pistol ? new SupportFingerPose(_leftHand, SupportFingerPose.Grip.Pistol) :
+                landmarks.ConfigId == WeaponLandmarkCatalog.Kar98KId ? new SupportFingerPose(_leftHand, SupportFingerPose.Grip.Rifle) :
+                landmarks.ConfigId == WeaponLandmarkCatalog.GrenadeLauncherId ? new SupportFingerPose(_leftHand, SupportFingerPose.Grip.Launcher) : null;
+            _pistolMagazine = pistol ? FindDeep(_visualRoot, "Mag") : null;
+            _pistolAnimator = _pistolMagazine != null ? _visualRoot.GetComponentInChildren<Animator>(true) : null;
+            var magazine = landmarks.ConfigId == WeaponLandmarkCatalog.MX16A4Id
+                ? FindDeep(_visualRoot, "Mag") : null;
+            _magazine = magazine != null ? new RifleMagazinePose(magazine, _leftHand, _visualRoot) : null;
+            _pump = landmarks.ConfigId == WeaponLandmarkCatalog.HeavyShotgunId
+                ? _visualRoot.Find("heavy_shotgun/pump") : null;
+            _head = landmarks.ConfigId == WeaponLandmarkCatalog.Rpg7Id
+                ? bodyRoot.Find("spine/spine.001/spine.002/spine.003/spine.004") : null;
+            _shoulderPosed = false;
             _leftLowerArm = _leftHand.parent;
             _leftUpperArm = _leftLowerArm != null ? _leftLowerArm.parent : null;
             _reanchorsLeftArm = landmarks.DominantHandCarries && landmarks.HasSupportGrip && !landmarks.OneHandedCarry;
             _poseLiftDegrees = 0f;
             _poseContactPitchDegrees = 0f;
             _armPosed = false;
+            _hasLastFinalWorldPose = false;
+            if (landmarks.CancelsSpineLook)
+            {
+                if (_lookCorrection == null)
+                    _lookCorrection = gameObject.AddComponent<WeaponThirdPersonLookCorrection>();
+                _lookCorrection.Bind(this, player, _rightHand, _leftHand);
+            }
 
             BindHiddenDescendants();
 
             _originalLocalPosition = _visualRoot.localPosition;
             _originalLocalRotation = _visualRoot.localRotation;
             _originalLocalScale = _visualRoot.localScale;
-            _calibrateAt = Time.unscaledTime + CalibrationDelaySeconds;
-            _calibrationDeadline = _calibrateAt + CalibrationWarningSeconds;
+            _bindUnscaledTime = Time.unscaledTime;
+            _immediateCalibration = immediateCalibration;
+            _onCalibrated = onCalibrated;
+            _calibrateAt = immediateCalibration ? _bindUnscaledTime : _bindUnscaledTime + CalibrationDelaySeconds;
+            _calibrationDeadline = _bindUnscaledTime + CalibrationDelaySeconds + CalibrationWarningSeconds;
             _calibrationWarned = false;
             _calibrated = false;
             _released = false;
             _bound = true;
+            // A switch from first person or an interrupted body animation can
+            // start a new carrier without a new EquipItem call.
+            ThirdPersonEquip.Begin(weapon, player, this);
+            EnsureBeginCameraHook(true);
+        }
+
+        private void RefreshActiveHandTargets()
+        {
+            if (ExternalPlayerModelSyncBridge.TryGetReplacementHands(
+                    _player,
+                    out GameObject repRoot,
+                    out Transform avatarRight,
+                    out Transform avatarLeft))
+            {
+                _activeReplacementRoot = repRoot;
+                _activeRightHand = avatarRight;
+                _activeLeftHand = avatarLeft;
+                _usingCustomSuitHands = true;
+                if (_calibrated && !ReferenceEquals(_calibratedReplacementRoot, repRoot))
+                {
+                    _calibrated = false;
+                    _calibrateAt = Time.unscaledTime;
+                }
+            }
+            else
+            {
+                _activeReplacementRoot = null;
+                _activeRightHand = _rightHand;
+                _activeLeftHand = _leftHand;
+                _usingCustomSuitHands = false;
+                // ReferenceEquals, not Unity's null: a suit removed by destroying its replacement
+                // root compares equal to null and would keep the suit calibration on vanilla hands.
+                if (_calibrated && !ReferenceEquals(_calibratedReplacementRoot, null))
+                {
+                    _calibrated = false;
+                    _calibrateAt = Time.unscaledTime;
+                }
+            }
+
+            _carrierHand = _landmarks.DominantHandCarries ? _activeRightHand : _activeLeftHand;
+        }
+
+        private bool IsAnimatorReadyForImmediateCalibration()
+        {
+            if (!_immediateCalibration || _player == null)
+                return true;
+
+            // Never wait longer than CalibrationDelaySeconds even if an animator layer keeps blending.
+            if (Time.unscaledTime >= _bindUnscaledTime + CalibrationDelaySeconds)
+                return true;
+
+            Animator body = _player.playerBodyAnimator;
+            if (body == null)
+                return true;
+
+            try
+            {
+                int layers = body.layerCount;
+                for (int i = 1; i < layers; i++)
+                {
+                    if (body.GetLayerWeight(i) > 0.01f && body.IsInTransition(i))
+                        return false;
+                }
+            }
+            catch
+            {
+            }
+
+            return true;
+        }
+
+        private void EnsureBeginCameraHook(bool subscribe)
+        {
+            if (subscribe && !_beginCameraHooked)
+            {
+                try
+                {
+                    RenderPipelineManager.beginCameraRendering += OnBeginCameraRendering;
+                    _beginCameraHooked = true;
+                }
+                catch
+                {
+                }
+            }
+            else if (!subscribe && _beginCameraHooked)
+            {
+                try
+                {
+                    RenderPipelineManager.beginCameraRendering -= OnBeginCameraRendering;
+                }
+                catch
+                {
+                }
+                _beginCameraHooked = false;
+            }
+        }
+
+        private void OnBeginCameraRendering(ScriptableRenderContext context, Camera camera)
+        {
+            if (!_bound || _released || !_calibrated || !_usingCustomSuitHands || !_hasLastFinalWorldPose)
+                return;
+            if (_visualRoot == null)
+                return;
+
+            // ModelReplacementAPI's BodyReplacementBase.ReallyLateUpdate runs on beginContextRendering
+            // (after every script LateUpdate) and translates heldItem.transform by ItemOffsetRight,
+            // which would drag _visualRoot off the solved custom-suit grip unless re-pinned here.
+            _visualRoot.SetPositionAndRotation(_lastFinalWorldPosition, _lastFinalWorldRotation);
+        }
+
+        private System.Collections.Generic.List<WeaponMuzzleFlash.HeldFlash> _flashes;
+        private int _flashFrame = -1;
+        private int _placedFrame = -1;
+        private ReleaseArms _releaseArms;
+
+        internal bool TryQueueFlash(Transform host, WeaponMuzzleFlash.HeldFlash flash)
+        {
+            if (!IsCalibrated || !isActiveAndEnabled || host != _visualRoot || _placedFrame == Time.frameCount)
+                return false;
+
+            _flashes ??= new System.Collections.Generic.List<WeaponMuzzleFlash.HeldFlash>(2);
+            if (_flashFrame != Time.frameCount)
+                _flashes.Clear();
+            _flashFrame = Time.frameCount;
+            // The local orbit camera can face back at the player. It is a
+            // spectator view, so use the model axis for this cosmetic only.
+            // Remote observers keep the direction supplied by the action.
+            if (WeaponThirdPersonAnimation.ShouldUseLocalThirdPerson(_player, _landmarks.ConfigId))
+                flash.Direction = Vector3.zero;
+            _flashes.Add(flash);
+            return true;
+        }
+
+        private void ShowHeldFlashes()
+        {
+            _placedFrame = Time.frameCount;
+            if (_flashes == null || _flashes.Count == 0)
+                return;
+
+            try
+            {
+                if (_flashFrame == _placedFrame)
+                    foreach (var flash in _flashes)
+                        flash.Show(_weapon.gameObject, _visualRoot, _landmarks);
+            }
+            catch (Exception error)
+            {
+                if (LogGate.Once("BetterArmory.WeaponVfx.muzzleFlash:" + _landmarks.ConfigId))
+                    Plugin.Log?.LogWarning($"[BetterArmory.WeaponVfx] Held flash failed: {error}");
+            }
+            finally
+            {
+                _flashes.Clear();
+            }
         }
 
         private void LateUpdate()
@@ -223,10 +456,17 @@ namespace Y4NGZUpgrades.Weapons
             // Before the calibration gate on purpose: the charger has to stay hidden for the whole
             // session, including the settling frames before the solve lands.
             SuppressHiddenDescendants();
+            RestoreMagazineReach();
+            RefreshActiveHandTargets();
+            if (_usingCustomSuitHands)
+            {
+                _supportFingers?.Reset();
+                _magazine?.Reset();
+            }
 
             if (!_calibrated)
             {
-                if (Time.unscaledTime < _calibrateAt)
+                if (Time.unscaledTime < _calibrateAt || !IsAnimatorReadyForImmediateCalibration())
                     return;
                 if (!TryCalibrate())
                 {
@@ -248,18 +488,234 @@ namespace Y4NGZUpgrades.Weapons
             // Once the approved Hold frame has established the model-to-hand transform, never let
             // the WORKING hand's motion pull the networked weapon root around — bolt work on the
             // Kar98K, a magazine trip on the X18 and MX16A4.
+            float contact = _pump != null ? UpdatePump() : 0f;
+            if ((_head != null || _pump != null) && !_usingCustomSuitHands)
+                AdjustCarry(contact);
+
+            Vector3 seatedPos = _usingCustomSuitHands
+                ? _carrierHand.position + (_carrierHand.rotation * _carrierAnchorOffsetUnscaled)
+                : _carrierHand.TransformPoint(_carrierAnchorPosition);
+            Quaternion seatedRot = _carrierHand.rotation * _carrierAnchorRotation;
             _visualRoot.localScale = _carrierLocalScale;
-            _visualRoot.SetPositionAndRotation(
-                _carrierHand.TransformPoint(_carrierAnchorPosition),
-                _carrierHand.rotation * _carrierAnchorRotation);
+            _visualRoot.SetPositionAndRotation(seatedPos, seatedRot);
 
             // The chainsaw's wall lift and contact pitch (#765 W9-B/E) on top of the seat; a zero
             // pose leaves exactly the seat above.
             float pitchDegrees = _poseLiftDegrees - _poseContactPitchDegrees;
             if (pitchDegrees != 0f)
                 ApplyPitchPose(pitchDegrees);
+            else if ((_supportShift.sqrMagnitude > 1e-8f || _pump != null) && !_usingCustomSuitHands &&
+                !LCInteractionAnimationAPI.TryGetActiveInteraction(
+                    _player, InteractionAnimationPresentationKind.PlayableOverlay, out _))
+                ApplySupportShift(contact);
             else
                 _armPosed = false;
+
+            if (!_usingCustomSuitHands)
+            {
+                bool pistol = _landmarks.ConfigId == WeaponLandmarkCatalog.X18Id;
+                bool launcher = _landmarks.ConfigId == WeaponLandmarkCatalog.GrenadeLauncherId;
+                bool overlay = (pistol || launcher) && LCInteractionAnimationAPI.TryGetActiveInteraction(
+                    _player, InteractionAnimationPresentationKind.PlayableOverlay, out _);
+                if (overlay)
+                    _supportFingers?.Reset();
+                else
+                    _supportFingers?.Apply(_visualRoot.rotation, pistol
+                        ? PistolPoseTiming.Stack(Vector3.Distance(_leftHand.position, _rightHand.position))
+                        : launcher ? _supportWeight : 1f);
+
+                if (!overlay && (_magazine != null || _pistolMagazine != null))
+                {
+                    Vector3 reach = _magazine != null
+                        ? _magazine.Update(_player.playerBodyAnimator) : PistolMagazineReach();
+                    if (reach.sqrMagnitude > 1e-8f && _leftUpperArm != null && _leftLowerArm != null)
+                    {
+                        _beforeReachUpper = _leftUpperArm.localRotation;
+                        _beforeReachLower = _leftLowerArm.localRotation;
+                        _beforeReachWrist = _leftHand.localRotation;
+                        SolveSupportWrist(_leftHand.position + reach);
+                        _posedWrist = _leftHand.localRotation;
+                    }
+                }
+            }
+
+            ShowHeldFlashes();
+            _lastFinalWorldPosition = _visualRoot.position;
+            _lastFinalWorldRotation = _visualRoot.rotation;
+            _hasLastFinalWorldPose = true;
+            if (_landmarks.ConfigId == WeaponLandmarkCatalog.FlamethrowerId)
+            {
+                if (_usingCustomSuitHands)
+                    _releaseArms = null;
+                else
+                {
+                    _releaseArms ??= new ReleaseArms(_player, _leftHand, _rightHand);
+                    _releaseArms.Capture();
+                }
+            }
+        }
+
+        // Move the carrying wrist before seating the visual, so the right grip
+        // follows it exactly. The support solve then follows the new placement.
+        private void AdjustCarry(float contact)
+        {
+            Transform lower = _rightHand.parent;
+            Transform upper = lower != null ? lower.parent : null;
+            if (upper == null || (_shoulderPosed &&
+                upper.localRotation.Equals(_shoulderUpperLocal) &&
+                lower.localRotation.Equals(_shoulderLowerLocal)))
+                return;
+
+            _shoulderPosed = false;
+            Quaternion rotation = _rightHand.rotation * _carrierAnchorRotation;
+            Vector3 offset;
+            if (_pump != null)
+            {
+                // At the authored reach the left elbow is already straight.
+                // Leave room for the glove to follow the forward stroke.
+                offset = new Vector3(-0.018f, 0f, -0.065f);
+            }
+            else
+            {
+                Vector3 origin = _rightHand.TransformPoint(_carrierAnchorPosition);
+                Vector3 helmet = _head.TransformPoint(0f, 0.16f, 0f);
+                Vector3 delta = Quaternion.Inverse(rotation) * (origin - helmet);
+                float amount = WeaponCarrierSeatSolver.ShoulderClearance(delta.x, delta.y);
+                if (amount <= 0.0001f)
+                    return;
+                offset = Vector3.right * amount;
+            }
+
+            Quaternion wrist = _rightHand.rotation;
+            Vector3 target = _rightHand.position + rotation * offset;
+            if (_pump != null && contact > 0f && _leftUpperArm != null && _leftLowerArm != null)
+            {
+                // Predict the support target before solving either arm. Moving
+                // the right wrist by the excess keeps both hands on the model
+                // without stretching the support arm at the ends of the stroke.
+                Vector3 shoulder = _leftUpperArm.position;
+                Vector3 elbow = _leftLowerArm.position;
+                float reach = (Vector3.Distance(shoulder, elbow) +
+                    Vector3.Distance(elbow, _leftHand.position)) * ArmTwoBoneSolver.ReachFraction;
+                Vector3 support = _rightHand.TransformPoint(_carrierAnchorPosition) +
+                    rotation * (offset + _supportWristAtHold + SupportOffset());
+                target += WeaponCarrierSeatSolver.ReachCorrection(support - shoulder, reach) * contact;
+            }
+            if (!ArmTwoBoneSolver.Solve(upper, lower, _rightHand, target, 1f))
+                return;
+
+            _rightHand.rotation = wrist;
+            _shoulderUpperLocal = upper.localRotation;
+            _shoulderLowerLocal = lower.localRotation;
+            _shoulderPosed = true;
+        }
+
+        private float UpdatePump()
+        {
+            Animator animator = _player.playerBodyAnimator;
+            int layer = animator != null ? animator.GetLayerIndex("HeavyShotgunThirdPerson") : -1;
+            if (layer >= 0)
+            {
+                AnimatorStateInfo state = animator.GetCurrentAnimatorStateInfo(layer);
+                int reload = Array.IndexOf(PumpReloadStates, state.fullPathHash);
+                if (state.fullPathHash == PumpState || reload >= 0)
+                {
+                    int shells = reload < 0 ? 0 : Math.Max(1, reload);
+                    float travel = WeaponCarrierSeatSolver.PumpTravel(state.normalizedTime, shells);
+                    _pump.localPosition = Vector3.back * travel;
+                    // Ease the wrist back onto the moving part. During the
+                    // earlier shell animation the working hand must be free.
+                    return shells == 0 ? 1f : Mathf.SmoothStep(0f, 1f, travel / 0.04f);
+                }
+            }
+            _pump.localPosition = Vector3.zero;
+            return 0f;
+        }
+
+        private Vector3 SupportOffset()
+        {
+            // Move the stock palm onto the wide part of the fore-end.
+            return _pump == null ? _supportShift : _supportShift +
+                (Vector3.forward * 0.037f + _pump.localPosition) * _landmarks.FixedVisualScale;
+        }
+
+        // Only change the arm. Translating the model would unseat the right
+        // palm, and changing scale would change its size on equip. Use the
+        // same local-rotation guard as the pitch solve when animation is culled.
+        private void ApplySupportShift(float contact)
+        {
+            if (_leftHand == null || _leftLowerArm == null || _leftUpperArm == null ||
+                (_armPosed && _leftUpperArm.localRotation.Equals(_armPosedUpperLocal)
+                    && _leftLowerArm.localRotation.Equals(_armPosedLowerLocal)))
+                return;
+
+            _armPosed = false;
+            Quaternion rotation = _visualRoot.rotation;
+            Vector3 wrist = _leftHand.position;
+            Vector3 hold = _visualRoot.position + rotation * _supportWristAtHold;
+            float weight = Mathf.Max(contact,
+                WeaponCarrierSeatSolver.SupportWeight(Vector3.Distance(wrist, hold)));
+            // Keep the curl and wrist on the same blend, including culled ticks.
+            _supportWeight = weight;
+            if (weight <= 0f)
+                return;
+
+            Vector3 target = hold + rotation * SupportOffset();
+            if (_landmarks.ConfigId == WeaponLandmarkCatalog.GrenadeLauncherId)
+            {
+                // The authored arm is almost straight. Its bend plane can flip
+                // between frames when the palm slides inside the closed glove.
+                // Blend the whole solve out as the hand leaves for the reload.
+                Vector3 bend = -_player.transform.up - _player.transform.right * 0.45f;
+                SolveSupportWrist(target, weight, bend);
+            }
+            else
+                SolveSupportWrist(Vector3.Lerp(wrist, target, weight));
+        }
+
+        private Vector3 PistolMagazineReach()
+        {
+            if (_pistolAnimator == null || !_pistolAnimator.isActiveAndEnabled ||
+                !_pistolAnimator.isInitialized || _pistolAnimator.layerCount == 0)
+                return Vector3.zero;
+
+            var state = _pistolAnimator.GetCurrentAnimatorStateInfo(0);
+            bool empty = state.shortNameHash == WeaponPropAnimation.ReloadEmptyHash;
+            if (!empty && state.shortNameHash != WeaponPropAnimation.ReloadStateHash)
+                return Vector3.zero;
+
+            // Stock hand.L wrist in the moving part's space, measured on the return.
+            Vector3 target = _pistolMagazine.TransformPoint(new Vector3(0.05f, -0.065f, 0.064f));
+            return Vector3.ClampMagnitude(target - _leftHand.position, 0.08f) *
+                PistolPoseTiming.Return(state.normalizedTime, empty);
+        }
+
+        // An animator can skip a frame. Undo only our own rotations so a
+        // repeated LateUpdate never adds the same reach to the wrist twice.
+        private void RestoreMagazineReach()
+        {
+            if ((_magazine == null && _pistolMagazine == null) || !_armPosed)
+                return;
+
+            if (_leftUpperArm != null && _leftUpperArm.localRotation.Equals(_armPosedUpperLocal))
+                _leftUpperArm.localRotation = _beforeReachUpper;
+            if (_leftLowerArm != null && _leftLowerArm.localRotation.Equals(_armPosedLowerLocal))
+                _leftLowerArm.localRotation = _beforeReachLower;
+            if (_leftHand != null && _leftHand.localRotation.Equals(_posedWrist))
+                _leftHand.localRotation = _beforeReachWrist;
+            _armPosed = false;
+        }
+
+        private void SolveSupportWrist(Vector3 target, float weight = 1f, Vector3 bend = default)
+        {
+            Quaternion handRotation = _leftHand.rotation;
+            if (!ArmTwoBoneSolver.Solve(_leftUpperArm, _leftLowerArm, _leftHand, target, weight, bend))
+                return;
+
+            _leftHand.rotation = handRotation;
+            _armPosedUpperLocal = _leftUpperArm.localRotation;
+            _armPosedLowerLocal = _leftLowerArm.localRotation;
+            _armPosed = true;
         }
 
         /// <summary>
@@ -380,58 +836,44 @@ namespace Y4NGZUpgrades.Weapons
             _hiddenOriginalScales = Array.Empty<Vector3>();
         }
 
-        /// <summary>
-        /// Where the authored grips seat the visual root on a posed body: the result of
-        /// <see cref="TrySolveSeat"/>. The pose and scale are what the carrier writes; the rest is
-        /// what its calibration line reports.
-        /// </summary>
-        internal struct CarrierSeat
-        {
-            /// <summary>The visual root's world position.</summary>
-            internal Vector3 Position;
-            /// <summary>The visual root's world rotation.</summary>
-            internal Quaternion Rotation;
-            /// <summary>The visual root's local scale.</summary>
-            internal Vector3 LocalScale;
-            /// <summary>The grip scale, declared or solved from the hand span.</summary>
-            internal float Scale;
-            /// <summary>Distance between the two palm seats, metres.</summary>
-            internal float HandSpan;
-            /// <summary>Distance between the two authored grips, model units.</summary>
-            internal float ModelSpan;
-            /// <summary>Span under which the solve refuses, metres.</summary>
-            internal float MinimumSpan;
-            /// <summary>Support grip to support seat after the per-weapon offset, metres.</summary>
-            internal float SupportResidual;
-            /// <summary>Dominant grip to dominant seat after the per-weapon offset, metres.</summary>
-            internal float DominantResidual;
-            /// <summary>Support grip to support seat from the solve alone, metres.</summary>
-            internal float SolveSupportResidual;
-            /// <summary>The solve-alone support residual in the landmark frame.</summary>
-            internal Vector3 SolveResidualLandmark;
-            /// <summary>The solved dominant palm seat (the right hand's), world space; the pivot of a
-            /// pitch pose (#765 W9-B/E).</summary>
-            internal Vector3 DominantSeat;
-        }
-
         private bool TryCalibrate()
         {
-            if (!TrySolveSeat(_rightHand, _leftHand, _player.transform.up, _landmarks,
-                    _originalLocalScale, out CarrierSeat seat))
+            if (!TrySolveSeat(
+                    _activeRightHand,
+                    _activeLeftHand,
+                    _rightHand,
+                    _leftHand,
+                    _player.transform.up,
+                    _landmarks,
+                    _originalLocalScale,
+                    out CarrierSeat seat))
             {
-                _calibrateAt = Time.unscaledTime + 0.1f;
+                _calibrateAt = Time.unscaledTime + 0.05f;
                 return false;
             }
 
             _visualRoot.localScale = seat.LocalScale;
-            _visualRoot.SetPositionAndRotation(seat.Position, seat.Rotation);
+            WeaponCarrierSeatSolver.StockGloveOffsets(_landmarks, seat, out Vector3 model, out Vector3 support);
+            Vector3 seatedPosition = seat.Position + seat.Rotation * model;
+            _visualRoot.SetPositionAndRotation(seatedPosition, seat.Rotation);
 
             _carrierAnchorPosition = _carrierHand.InverseTransformPoint(_visualRoot.position);
+            _carrierAnchorOffsetUnscaled =
+                Quaternion.Inverse(_carrierHand.rotation) * (_visualRoot.position - _carrierHand.position);
             _carrierAnchorRotation =
                 Quaternion.Inverse(_carrierHand.rotation) * _visualRoot.rotation;
             _carrierLocalScale = _visualRoot.localScale;
-            _palmSeatInRoot = Quaternion.Inverse(seat.Rotation) * (seat.DominantSeat - seat.Position);
+            _palmSeatInRoot = Quaternion.Inverse(seat.Rotation) * (seat.DominantSeat - seatedPosition);
+            _supportShift = _usingCustomSuitHands
+                ? Vector3.zero
+                : WeaponCarrierSeatSolver.SupportShift(_landmarks, seat) + model + support;
+            _supportWristAtHold = Quaternion.Inverse(seat.Rotation) * (_leftHand.position - seatedPosition);
+            _armPosed = false;
+            _calibratedReplacementRoot = _activeReplacementRoot;
             _calibrated = true;
+            Action calibratedCallback = _onCalibrated;
+            _onCalibrated = null;
+            calibratedCallback?.Invoke();
 
             // supportResidual is the number worth watching. The solve pins the dominant seat
             // exactly and aligns the grip axis, so the support seat is reached for free — UNLESS
@@ -466,6 +908,9 @@ namespace Y4NGZUpgrades.Weapons
                 $"rawScale={(seat.ModelSpan > 0f ? seat.HandSpan / seat.ModelSpan : 0f):F3} " +
                 $"oneHandedCarry={_landmarks.OneHandedCarry} " +
                 $"fixedScale={_landmarks.UsesFixedVisualScale} " +
+                $"referenceGrip={seat.UsesReferenceGrip} " +
+                $"suitHandSpan={seat.SuitHandSpan:F3}m " +
+                $"suitGripAngle={seat.SuitGripAngleDegrees:F1} " +
                 $"supportResidual={seat.SupportResidual:F4}m " +
                 $"dominantResidual={seat.DominantResidual:F4}m " +
                 $"solveSupportResidual={seat.SolveSupportResidual:F4}m " +
@@ -478,14 +923,10 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// The grip solve on the full-body hands as they are posed now, writing nothing: the
-        /// dominant palm seat pins the dominant grip, the grip axis follows the palm-to-palm line,
-        /// <paramref name="playerUp"/> sets the roll, and the scale is the declared one or the
-        /// clamped span ratio. The carrier calibrates with it, and an external weapon's local self view
-        /// (#543 P12) seats the gun with it on its own Hold pose, so both put the weapon in the same
-        /// place relative to the hands. A one-handed row (<see cref="WeaponLandmarks.OneHandedCarry"/>,
-        /// #675) skips the solve: hand.R's rotation times the row's anchor rotation, the row's
-        /// dominant palm seat on hand.R's palm seat, at <see cref="WeaponLandmarks.FixedVisualScale"/>.
+        /// The grip solve on the full-body hands as they are posed now, writing nothing: palm seats
+        /// from the hand bones, then <see cref="WeaponCarrierSeatSolver"/>. The carrier calibrates
+        /// with it, and an external weapon's local self view (#543 P12) seats the gun with it on its
+        /// own Hold pose, so both put the weapon in the same place relative to the hands.
         /// </summary>
         /// <param name="rightHand">The full-body hand.R (dominant seat).</param>
         /// <param name="leftHand">The full-body hand.L (support seat; its up is the roll
@@ -501,99 +942,72 @@ namespace Y4NGZUpgrades.Weapons
         internal static bool TrySolveSeat(Transform rightHand, Transform leftHand, Vector3 playerUp,
             WeaponLandmarks landmarks, Vector3 originalLocalScale, out CarrierSeat seat)
         {
-            seat = default;
-            Vector3 dominantSeat = ComputePalmSeat(rightHand, leftHand: false);
-            seat.DominantSeat = dominantSeat;
+            return TrySolveSeat(
+                rightHand,
+                leftHand,
+                rightHand,
+                leftHand,
+                playerUp,
+                landmarks,
+                originalLocalScale,
+                out seat);
+        }
+
+        /// <summary>
+        /// The grip solve with separate palm references: <paramref name="rightHand"/> and
+        /// <paramref name="leftHand"/> are the hands the weapon is seated on (a custom suit's
+        /// avatar hands under ModelReplacementAPI), <paramref name="palmReferenceRight"/> and
+        /// <paramref name="palmReferenceLeft"/> the vanilla metarig hands the third-person clips
+        /// pose. Different hands mean a custom suit: the seat position rides the suit's right hand
+        /// and the grip line comes from the vanilla palms (#2236 W3-S1, see
+        /// <see cref="WeaponCarrierSeatSolver"/>).
+        /// </summary>
+        internal static bool TrySolveSeat(
+            Transform rightHand,
+            Transform leftHand,
+            Transform palmReferenceRight,
+            Transform palmReferenceLeft,
+            Vector3 playerUp,
+            WeaponLandmarks landmarks,
+            Vector3 originalLocalScale,
+            out CarrierSeat seat)
+        {
+            // The dev "Visual Scale" dial of a delta-configured native sizes the carried weapon with
+            // its world visual; the grip offsets below scale with it.
+            float fixedScaleMultiplier = NativeWeaponRegistry.DeltaVisualScaleMultiplier(landmarks.ConfigId);
+            Transform refRight = palmReferenceRight != null ? palmReferenceRight : rightHand;
+            Transform refLeft = palmReferenceLeft != null ? palmReferenceLeft : leftHand;
+            bool suitRight = !ReferenceEquals(rightHand, refRight);
+
+            // A suit hand has no palm landmarks of its own; it takes the vanilla palm offset.
+            Vector3 referenceDominantSeat = ComputePalmSeat(refRight, leftHand: false);
+            Vector3 dominantSeat = suitRight
+                ? rightHand.position + (referenceDominantSeat - refRight.position)
+                : referenceDominantSeat;
             if (landmarks.OneHandedCarry)
             {
-                // No palm-to-palm line to align and no span to size from, so the spans and
-                // residuals stay 0, and the row's ThirdPersonOffsetPosition/Euler are not applied.
-                // The same arithmetic Y4NGZCrowbarThirdPersonContactProbe draws the crowbar with.
-                seat.Rotation = rightHand.rotation * landmarks.OneHandAnchorRotation;
-                seat.Scale = landmarks.FixedVisualScale;
-                seat.LocalScale = Vector3.one * seat.Scale;
-                seat.Position = dominantSeat -
-                    seat.Rotation * (landmarks.DominantGripPosition * seat.Scale);
+                WeaponCarrierSeatSolver.SolveOneHand(
+                    dominantSeat, refRight.rotation, landmarks, fixedScaleMultiplier, out seat);
                 return true;
             }
 
-            Vector3 supportSeat = ComputePalmSeat(leftHand, leftHand: true);
-            Vector3 modelGripVector =
-                landmarks.SupportGripPosition - landmarks.DominantGripPosition;
-            Vector3 targetGripVector = supportSeat - dominantSeat;
-            float modelSeparation = modelGripVector.magnitude;
-            float targetSeparation = targetGripVector.magnitude;
-            float minimumSeparation = Mathf.Max(landmarks.MinimumGripSeparation, 0.005f);
-            seat.HandSpan = targetSeparation;
-            seat.ModelSpan = modelSeparation;
-            seat.MinimumSpan = minimumSeparation;
-            if (modelSeparation < minimumSeparation ||
-                targetSeparation < minimumSeparation)
-            {
-                return false;
-            }
-
-            Vector3 modelForward = modelGripVector / modelSeparation;
-            Vector3 targetForward = targetGripVector / targetSeparation;
-            Vector3 modelUp = SafeProjectedUp(Vector3.up, modelForward, Vector3.right);
-            Vector3 targetUp = SafeProjectedUp(playerUp, targetForward, leftHand.up);
-            Quaternion modelBasis = Quaternion.LookRotation(modelForward, modelUp);
-            Quaternion targetBasis = Quaternion.LookRotation(targetForward, targetUp);
-            Quaternion solvedRotation = targetBasis * Quaternion.Inverse(modelBasis);
-
-            // A span-derived scale is only meaningful on a baseline long enough to survive palm-seat
-            // error. A stacked pistol grip is not, so those weapons declare their authored size and
-            // the span contributes orientation only.
-            float scale = landmarks.UsesFixedVisualScale
-                ? landmarks.FixedVisualScale
-                : Mathf.Clamp(
-                    targetSeparation / modelSeparation,
-                    MinimumScale,
-                    MaximumScale);
-
-            // FixedVisualScale is expressed in the authored model's WORLD frame because the same
-            // value drives the world-space grip offsets below. Most visual roots are mounted under
-            // a unit-scaled item root, so that value is also their local scale. The Flamethrower is
-            // different: ApplyFlamethrower has already divided out the clone item's inherited
-            // scale while fitting the prop to the vanilla world bounds. Replacing its mounted
-            // local scale (4.379 in the issue #324 capture) with the world value (1.2326) shrinks
-            // the model 3.55x. Keep that accepted mounted scale; only the grip math uses 1.2326.
-            bool preserveMountedLocalScale = string.Equals(
-                landmarks.ConfigId,
-                WeaponLandmarkCatalog.FlamethrowerId,
-                StringComparison.Ordinal);
-            seat.LocalScale = preserveMountedLocalScale
-                ? originalLocalScale
-                : Vector3.one * scale;
-
-            // What the solve alone leaves at the support seat. The grip lines are aligned, so this
-            // vector always lies along the model's grip line; in the landmark frame it is exactly
-            // the ThirdPersonOffsetPosition that would move it onto the support hand.
-            Vector3 solvedSupport = dominantSeat + solvedRotation *
-                ((landmarks.SupportGripPosition - landmarks.DominantGripPosition) * scale);
-            Vector3 solveResidualInLandmarkFrame =
-                Quaternion.Inverse(solvedRotation) * (supportSeat - solvedSupport) / scale;
-
-            // The per-weapon post-solve offset (#474): rotate about the dominant grip, then
-            // translate in the landmark frame. Applied before the pose is cached, so it rides the
-            // carrier hand like the solve itself. Zero on every row that declares none.
-            Quaternion visualRotation =
-                solvedRotation * Quaternion.Euler(landmarks.ThirdPersonOffsetEuler);
-            Vector3 visualPosition = dominantSeat + visualRotation *
-                ((landmarks.ThirdPersonOffsetPosition - landmarks.DominantGripPosition) * scale);
-
-            seat.Position = visualPosition;
-            seat.Rotation = visualRotation;
-            seat.Scale = scale;
-            seat.SupportResidual = Vector3.Distance(
-                visualPosition + visualRotation * (landmarks.SupportGripPosition * scale),
-                supportSeat);
-            seat.DominantResidual = Vector3.Distance(
-                visualPosition + visualRotation * (landmarks.DominantGripPosition * scale),
-                dominantSeat);
-            seat.SolveSupportResidual = Vector3.Distance(solvedSupport, supportSeat);
-            seat.SolveResidualLandmark = solveResidualInLandmarkFrame;
-            return true;
+            bool suitLeft = !ReferenceEquals(leftHand, refLeft);
+            Vector3 referenceSupportSeat = ComputePalmSeat(refLeft, leftHand: true);
+            Vector3 supportSeat = suitLeft
+                ? leftHand.position + (referenceSupportSeat - refLeft.position)
+                : referenceSupportSeat;
+            return WeaponCarrierSeatSolver.TrySolveTwoHand(
+                dominantSeat,
+                supportSeat,
+                referenceDominantSeat,
+                referenceSupportSeat,
+                suitRight || suitLeft,
+                playerUp,
+                refLeft.up,
+                landmarks,
+                fixedScaleMultiplier,
+                originalLocalScale,
+                out seat);
         }
 
         private static Vector3 ComputePalmSeat(Transform hand, bool leftHand)
@@ -624,12 +1038,27 @@ namespace Y4NGZUpgrades.Weapons
 
         private void RestoreVisualRoot()
         {
+            EnsureBeginCameraHook(false);
+            _onCalibrated = null;
+            _flashes?.Clear();
+            _hasLastFinalWorldPose = false;
+            if (_lookCorrection != null)
+                _lookCorrection.enabled = false;
             if (!_bound)
                 return;
 
             // Restore the charger even if the visual root has gone: the two are resolved
             // separately, and leaving parts scaled to zero would follow the item out of the
             // session and hide them in first person too.
+            if (_pump != null)
+                _pump.localPosition = Vector3.zero;
+            RestoreMagazineReach();
+            _magazine?.Reset();
+            _magazine = null;
+            _pistolMagazine = null;
+            _pistolAnimator = null;
+            _supportFingers?.Reset();
+            _supportFingers = null;
             RestoreHiddenDescendants();
 
             if (_visualRoot == null)
@@ -650,6 +1079,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (!_released)
                 RestoreVisualRoot();
+            if (_lookCorrection != null)
+                Destroy(_lookCorrection);
         }
 
         private static Transform FindDeep(Transform root, string name)
@@ -666,19 +1097,6 @@ namespace Y4NGZUpgrades.Weapons
                     return match;
             }
             return null;
-        }
-
-        private static Vector3 SafeProjectedUp(
-            Vector3 preferred,
-            Vector3 forward,
-            Vector3 fallback)
-        {
-            Vector3 projected = Vector3.ProjectOnPlane(preferred, forward);
-            if (projected.sqrMagnitude < 0.000001f)
-                projected = Vector3.ProjectOnPlane(fallback, forward);
-            if (projected.sqrMagnitude < 0.000001f)
-                projected = Vector3.Cross(forward, Vector3.right);
-            return projected.normalized;
         }
 
         private static Vector3 SafeDirection(Vector3 preferred, Vector3 fallback)

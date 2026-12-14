@@ -15,8 +15,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
     /// (<see cref="AmmoPickupNet.RequestLoad"/>); the host judges both. The held item never gets a
     /// left click on a ground box, whether the box loads or the reserve is full. A full reserve
     /// shows no pop-up: the hover and the held tip say so. A box configured to grant nothing is
-    /// ordinary scrap. A matching vanilla shotgun shell on this player's shared shell pool keeps its
-    /// own route: the grab key banks it.
+    /// ordinary scrap, and so is a box whose family is kept as inventory items
+    /// (<see cref="AmmoStorage.UsesInventory"/>): vanilla's hover, its held tip says what it holds,
+    /// and reloads spend it from the slot. A matching vanilla shotgun shell on this player's shared
+    /// shell pool keeps its own route: the grab key banks it.
     /// </summary>
     [HarmonyPatch]
     internal static class AmmoPickupPatches
@@ -50,13 +52,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static string _promptGrabKey;
         private static string _promptLoadKey;
 
-        // The box whose held tip was written last, and that text. A reserve change rewrites the
+        // The box whose held tip was written last, and that text. A count change rewrites the
         // tip only while that box is in the local player's hands and the text changes.
         private static GrabbableObject _tipBox;
-        private static AmmoPickupConfig _tipConfig;
+        private static AmmoPickupItem _tipPickup;
         private static string _shownHeldTip;
 
-        static AmmoPickupPatches() => AmmoReserve.Changed += RefreshHeldTip;
+        static AmmoPickupPatches() => AmmoStorage.Changed += RefreshHeldTip;
 
         /// <summary>True from a left-click press a ground box took until its release. The chainsaw's
         /// own rev action, on the same default button, reads it, so that press never revs the saw.</summary>
@@ -117,7 +119,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             try
             {
-                if (!collectable || AmmoReserve.RoomFor(WeaponAmmoType.ShotgunShells) <= 0)
+                if (!collectable || AmmoStorage.RoomFor(WeaponAmmoType.ShotgunShells) <= 0)
                     return false;
 
                 AmmoPickupNet.RequestCollect(grabbable);
@@ -176,7 +178,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     && !__instance.disableInteract && ChainsawInput.CanRevNow(__instance);
                 GrabbableObject held = __instance.isHoldingObject ? __instance.currentlyHeldObjectServer : null;
                 AmmoGroundClick click = AmmoPickupCollectModel.GroundClick(hovered, accepted,
-                    hovered ? AmmoReserve.RoomFor(pickup.Config.AmmoType) : 0,
+                    hovered ? AmmoStorage.RoomFor(pickup.Config.AmmoType) : 0,
                     WeaponHolderReconciliation.IsArmoryWeapon(held));
                 if (click == AmmoGroundClick.PassOn)
                     return true;
@@ -242,10 +244,14 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// Left click with an ammo box in hand asks the host to load it into the holder's reserve
-        /// (<see cref="AmmoPickupNet.RequestLoad"/>) while its family has room
-        /// (<see cref="AmmoPickupCollectModel.CanLoad"/>); with none it does nothing, and the held tip
-        /// already says so. The box keeps <c>syncUseFunction</c> off, so this runs on the holder only.
+        /// Left click with an ammo box in hand. A throwable kept as an inventory item
+        /// (<see cref="AmmoStorage.UsesInventory"/>) is thrown from the hand
+        /// (<see cref="GrenadeThrowPatches.TryBeginItemThrow"/>). Any other box asks the host to load
+        /// it into the holder's reserve (<see cref="AmmoPickupNet.RequestLoad"/>) while its family has
+        /// room (<see cref="AmmoPickupCollectModel.CanLoad"/>); with none it does nothing, and the held
+        /// tip already says so. A firearm box kept as an inventory item has no room
+        /// (<see cref="AmmoStorage.RoomFor"/>), so it never loads. The box keeps
+        /// <c>syncUseFunction</c> off, so this runs on the holder only.
         /// </summary>
         [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.ItemActivate))]
         [HarmonyPostfix]
@@ -261,14 +267,20 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     return;
 
                 AmmoPickupConfig config = pickup.Config;
-                if (config.RoundsGranted <= 0 || !AmmoPickupCollectModel.CanLoad(AmmoReserve.RoomFor(config.AmmoType)))
+                if (config.IsThrowable && AmmoStorage.UsesInventory(config.AmmoType))
+                {
+                    GrenadeThrowPatches.TryBeginItemThrow(__instance.playerHeldBy, __instance, pickup);
+                    return;
+                }
+
+                if (config.RoundsGranted <= 0 || !AmmoPickupCollectModel.CanLoad(AmmoStorage.RoomFor(config.AmmoType)))
                     return;
 
                 AmmoPickupNet.RequestLoad(__instance);
             }
             catch (Exception e)
             {
-                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Ammo load failed safely; the box stays in hand: {e}");
+                Plugin.Log?.LogWarning($"[Y4NGZAmmo] Held ammo box use failed safely; the box stays in hand: {e}");
             }
         }
 
@@ -332,7 +344,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// The held box's control tip, written into its one-line <c>toolTips</c> before vanilla
         /// shows them (on the owner, at grab and at equip; a box is a plain PhysicsProp, which does
         /// not override this): <see cref="AmmoPickupCollectModel.HeldTip"/> with the player's use
-        /// key, or nothing for a box that grants no rounds.
+        /// key, <see cref="AmmoPickupCollectModel.InventoryHeldTip"/> for a box kept as an inventory
+        /// item, or nothing for a box that grants no rounds.
         /// </summary>
         [HarmonyPatch(typeof(GrabbableObject), nameof(GrabbableObject.SetControlTipsForItem))]
         [HarmonyPrefix]
@@ -349,8 +362,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     return;
 
                 _tipBox = __instance;
-                _tipConfig = pickup.Config;
-                _shownHeldTip = HeldTip(_tipConfig);
+                _tipPickup = pickup;
+                _shownHeldTip = HeldTip(pickup);
                 tips[0] = _shownHeldTip;
             }
             catch (Exception e)
@@ -360,7 +373,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// <see cref="AmmoReserve.Changed"/>: rewrites the held box's tip on control-tip line 1
+        /// <see cref="AmmoStorage.Changed"/>: rewrites the held box's tip on control-tip line 1
         /// (line 0 is vanilla's "Drop ... : [G]") when a fill or a spend changes what it says, and
         /// only while that box is in the local player's hands.
         /// </summary>
@@ -380,7 +393,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     return;
                 }
 
-                string text = HeldTip(_tipConfig);
+                string text = HeldTip(_tipPickup);
                 if (string.Equals(text, _shownHeldTip, StringComparison.Ordinal))
                     return;
 
@@ -393,11 +406,17 @@ namespace Y4NGZUpgrades.Weapons.Patches
             }
         }
 
-        private static string HeldTip(AmmoPickupConfig config) =>
-            config.RoundsGranted > 0
-                ? AmmoPickupCollectModel.HeldTip(AmmoReserve.RoomFor(config.AmmoType), config.IsThrowable,
-                    KeyLabels.Shown(KeyAction.ActivateItem))
-                : string.Empty;
+        private static string HeldTip(AmmoPickupItem pickup)
+        {
+            AmmoPickupConfig config = pickup.Config;
+            if (config.RoundsGranted <= 0)
+                return string.Empty;
+
+            string useKey = KeyLabels.Shown(KeyAction.ActivateItem);
+            return AmmoStorage.UsesInventory(config.AmmoType)
+                ? AmmoPickupCollectModel.InventoryHeldTip(pickup.RoundsLeft, config.IsThrowable, useKey)
+                : AmmoPickupCollectModel.HeldTip(AmmoStorage.RoomFor(config.AmmoType), config.IsThrowable, useKey);
+        }
 
         /// <summary>
         /// Vanilla labels an ammo box with its name (its custom tooltip), or "Inventory full!" when
@@ -441,7 +460,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                         VanillaShotgunShells.SharedPool) == AmmoPickupRoute.VanillaShellToReserve)
                 {
                     __instance.cursorTip.text = ShellPrompt(
-                        AmmoPickupNet.VanillaShellGrant(), AmmoReserve.RoomFor(WeaponAmmoType.ShotgunShells));
+                        AmmoPickupNet.VanillaShellGrant(), AmmoStorage.RoomFor(WeaponAmmoType.ShotgunShells));
                 }
             }
             catch (Exception e)
@@ -460,7 +479,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static string BoxPrompt(AmmoPickupConfig config, bool hotbarFull, bool handsFull)
         {
             int grant = AmmoPickupNet.GrantFor(config);
-            int room = AmmoReserve.RoomFor(config.AmmoType);
+            int room = AmmoStorage.RoomFor(config.AmmoType);
             bool canLoad = AmmoPickupCollectModel.CanLoad(room);
             string grabKey = KeyLabels.Shown(KeyAction.Interact);
             string loadKey = KeyLabels.Shown(KeyAction.ActivateItem);
@@ -506,6 +525,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static void ConnectClientToPlayerObject_Postfix()
         {
             AmmoPickupNet.RegisterHandlers();
+            AmmoPickupNet.RequestRoundsSnapshot();
         }
 
         internal static void OnDisconnected()
@@ -535,12 +555,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         /// <summary>
         /// Whether <see cref="FindAmmoTarget"/>'s answer is a Better Armory box a left click loads
-        /// from the ground: a box, not a vanilla shell, past vanilla's grab gate, granting rounds.
-        /// The hover and the click both ask here, so the hover's load line shows exactly where a
-        /// click loads.
+        /// from the ground: a box, not a vanilla shell, past vanilla's grab gate, granting rounds,
+        /// and of a family kept in the reserve. The hover and the click both ask here, so the
+        /// hover's load line shows exactly where a click loads.
         /// </summary>
         private static bool IsLoadableBox(AmmoPickupItem pickup, bool collectable) =>
-            pickup != null && collectable && pickup.Config.RoundsGranted > 0;
+            pickup != null && collectable && pickup.Config.RoundsGranted > 0
+            && !AmmoStorage.UsesInventory(pickup.Config.AmmoType);
 
         /// <summary>
         /// The ammo pickup under the crosshair, or null when the crosshair is on anything else and

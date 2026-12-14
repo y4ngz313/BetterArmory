@@ -209,11 +209,7 @@ namespace BetterArmory
             Patch(harmony, SleightOfHandTypeName, tierSignature, nameof(SleightOfHandDisplayInfo_Postfix));
             Patch(harmony, SilverBulletsTypeName, new[] { typeof(int) }, nameof(SilverBulletsDisplayInfo_Postfix));
 
-            Plugin.Log?.LogInfo(
-                "[BetterArmory] Late Game Upgrades firearm bridge active. Reload arms playback speed: " +
-                (InteractionPlaybackSpeed.Available
-                    ? "available."
-                    : "not in this Interactions build (Y4NGZInteractions#46); arms keep their authored pace."));
+            Plugin.Log?.LogInfo("[BetterArmory] Late Game Upgrades firearm bridge active.");
         }
 
         private static bool RenameTerminalText =>

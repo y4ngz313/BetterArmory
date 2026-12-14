@@ -38,6 +38,7 @@ namespace Y4NGZUpgrades.Weapons
                 return;
 
             Enemies.Mark(enemy.NetworkObjectId, Time.time, ExtinguisherRules.DouseSeconds);
+            BetterArmory.Effects.StandaloneBurnNet.HostStopBurning(enemy);
             ExtinguisherSlow.EnsureRunner();
         }
 

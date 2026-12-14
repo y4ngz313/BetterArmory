@@ -28,13 +28,15 @@ namespace BetterArmory
         [InputAction(Y4NGZUpgrades.Weapons.ChainsawInput.DefaultBindingPath, Name = "[Y4NGZ] Chainsaw Rev")]
         public InputAction ChainsawRev { get; set; } = null!;
 
-        /// <summary>Cycles the active throwable that <see cref="Throw"/> launches (#543). See
-        /// <see cref="Y4NGZUpgrades.Weapons.ThrowableSelector"/>.</summary>
+        /// <summary>Cycles the active throwable that <see cref="Throw"/> launches (#543). No effect
+        /// while 'Storage / Mode' keeps throwables as inventory items: a held throwable is thrown with
+        /// left click. See <see cref="Y4NGZUpgrades.Weapons.ThrowableSelector"/>.</summary>
         [InputAction(Y4NGZUpgrades.Weapons.ThrowableSelector.DefaultSwitchBindingPath, Name = "[Y4NGZ] Switch Throwable")]
         public InputAction SwitchThrowable { get; set; } = null!;
 
         /// <summary>Held to throw one of the active throwable from the persistent reserve while holding
-        /// anything. See <see cref="Y4NGZUpgrades.Weapons.ThrowableSelector"/>.</summary>
+        /// anything. No effect while 'Storage / Mode' keeps throwables as inventory items: a held
+        /// throwable is thrown with left click. See <see cref="Y4NGZUpgrades.Weapons.ThrowableSelector"/>.</summary>
         [InputAction(Y4NGZUpgrades.Weapons.ThrowableSelector.DefaultThrowBindingPath, Name = "[Y4NGZ] Throw Throwable")]
         public InputAction Throw { get; set; } = null!;
 

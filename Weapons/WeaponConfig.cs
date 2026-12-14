@@ -55,6 +55,18 @@ namespace Y4NGZUpgrades.Weapons
         /// <see cref="Rockets"/>; <see cref="AmmoReserveData"/> stores it in its own named field.
         /// </summary>
         Molotovs,
+
+        /// <summary>Road Flare throwable reserve: rolled red light flares that burn for the whole round.</summary>
+        Flares,
+
+        /// <summary>Cryo Grenade throwable reserve: freezing grenades that create slippery ice patches.</summary>
+        CryoGrenades,
+
+        /// <summary>40mm Grenade Rounds for the MGL-6 Grenade Launcher (separate from hand-thrown Grenades).</summary>
+        GrenadeRounds,
+
+        /// <summary>Refillable Snare Cartridges for the pneumatic Net Gun.</summary>
+        NetCartridges,
     }
 
     /// <summary>
@@ -114,6 +126,28 @@ namespace Y4NGZUpgrades.Weapons
         /// Appended, so every existing member keeps its value.
         /// </summary>
         ExtinguisherStream,
+
+        /// <summary>
+        /// A native-weapon, server-authoritative 40mm grenade round. Impacts past the arming
+        /// distance detonate immediately; point-blank impacts inside the arming safety distance
+        /// bounce onto a short fallback fuse. Tuned by <see cref="GrenadeLauncherTuning"/>.
+        /// </summary>
+        GrenadeLauncherProjectile,
+
+        /// <summary>
+        /// A native-weapon, server-authoritative weighted capture net. Short-range expanding
+        /// projectile that snares normal monsters and players through the shared control engine
+        /// and snaps cleanly off massive/ethereal immune species. Tuned by <see cref="NetGunTuning"/>.
+        /// </summary>
+        NetProjectile,
+
+        /// <summary>
+        /// Heavy ballistic Riot Shield. Hold LMB to brace/extend forward (seals doorways, blocks
+        /// frontal melee, grabs and all ranged projectiles with knockback pushback &amp; stamina
+        /// drain; flanking, Ghost Girl, Earth Leviathan and Forest Giant eat bypass). Press Q for
+        /// a short-range shove bash. Tuned by <see cref="RiotShieldTuning"/>.
+        /// </summary>
+        RiotShield,
     }
 
     /// <summary>
@@ -232,6 +266,24 @@ namespace Y4NGZUpgrades.Weapons
         /// also what binds the extinguisher keys in that weapon's config section.
         /// </summary>
         public ExtinguisherTuning Extinguisher;
+
+        /// <summary>
+        /// 40mm Grenade Launcher flight, arming-safety and blast tuning. Null for every weapon except
+        /// one whose <see cref="FireMode"/> is <see cref="WeaponFireMode.GrenadeLauncherProjectile"/>.
+        /// </summary>
+        public GrenadeLauncherTuning GrenadeLauncher;
+
+        /// <summary>
+        /// Pneumatic Net Gun range, snare duration and slow tuning. Null for every weapon except
+        /// one whose <see cref="FireMode"/> is <see cref="WeaponFireMode.NetProjectile"/>.
+        /// </summary>
+        public NetGunTuning NetGun;
+
+        /// <summary>
+        /// Ballistic Riot Shield frontal block arc, braced walk multiplier, knockback, stamina drain
+        /// and bash cooldown tuning. Null for every weapon except <see cref="WeaponFireMode.RiotShield"/>.
+        /// </summary>
+        public RiotShieldTuning RiotShield;
 
         /// <summary>
         /// No magazine, safety or reload (#595): the trigger fires whenever the cadence allows.
@@ -524,8 +576,8 @@ namespace Y4NGZUpgrades.Weapons
         public bool PreserveLegacyNetworkHash;
 
         /// <summary>Interpret the existing visual config entries as nudges on top of the authored
-        /// native mount instead of absolute replacements. Required when a migrated clone already
-        /// shipped Pos=0, Rot=0, Scale=1 as its accepted adjustment values.</summary>
+        /// native mount instead of absolute replacements. Required when the authored mount is not
+        /// Pos=0, Rot=0, Scale=1: those are the entries' defaults, and a saved file keeps them.</summary>
         public bool NativeVisualConfigIsDelta;
 
         /// <summary>Seconds the reload takes end to end. The magazine lands at the end.</summary>
@@ -735,6 +787,52 @@ namespace Y4NGZUpgrades.Weapons
     }
 
     /// <summary>
+    /// Flight, arming-safety and blast numbers for a <see cref="WeaponFireMode.GrenadeLauncherProjectile"/>
+    /// weapon. Host-authoritative simulation with point-blank arming safety bounce.
+    /// </summary>
+    internal sealed class GrenadeLauncherTuning
+    {
+        public float SpeedMetersPerSecond = 24f;
+        public float GravityMetersPerSecondSquared = 14f;
+        public float ArmingDistanceMeters = 2.5f;
+        public float FallbackFuseSeconds = 1.25f;
+        public float MaxFlightSeconds = 6f;
+        public float KillRangeMeters = 3.2f;
+        public float DamageRangeMeters = 5.5f;
+        public int PlayerDamage = 45;
+        public int DirectHitEnemyDamage = 5;
+        public bool SelfDamage = true;
+    }
+
+    /// <summary>
+    /// Flight and snare numbers for a <see cref="WeaponFireMode.NetProjectile"/> weapon.
+    /// Host-authoritative hit sweep and snare application via the shared control engine.
+    /// </summary>
+    internal sealed class NetGunTuning
+    {
+        public float SpeedMetersPerSecond = 30f;
+        public float GravityMetersPerSecondSquared = 3f;
+        public float MaxRangeMeters = 24f;
+        public float EnemyDurationSeconds = 7f;
+        public float PlayerActiveBreakSeconds = 7f;
+        public float PlayerSlowMultiplier = 0.22f;
+    }
+
+    /// <summary>
+    /// Protection cone, braced mobility, knockback, stamina drain and bash tuning for a
+    /// <see cref="WeaponFireMode.RiotShield"/> item.
+    /// </summary>
+    internal sealed class RiotShieldTuning
+    {
+        public float BlockHalfAngleDegrees = 67.5f;
+        public float BracedMoveMultiplier = 0.55f;
+        public float BracedTurnMultiplier = 0.40f;
+        public float KnockbackScale = 1.0f;
+        public float StaminaDrainScale = 1.0f;
+        public float BashCooldownSeconds = 1.6f;
+    }
+
+    /// <summary>
     /// Rev meter, starter-cord pull and contact numbers for a <see cref="WeaponFireMode.Melee"/>
     /// weapon (#531). The server owns the meter and resolves every contact, so the host's values
     /// decide stalls, pull outcomes and damage; a client's copy only shapes its own prediction
@@ -938,7 +1036,7 @@ namespace Y4NGZUpgrades.Weapons
             CanBeGrabbedBeforeGameStart = false,
             GrabAnimation = "HoldShotgun",
             GrabAnimationTime = 0f,
-            VerticalOffset = 0.095f,
+            VerticalOffset = 0.090f,
             FloorYOffset = 82,
             RestingRotation = new Vector3(-10.5f, 0f, -146.8f),
             HeldRotationOffset = new Vector3(-90.89f, -1.5f, 0f),
@@ -1083,23 +1181,23 @@ namespace Y4NGZUpgrades.Weapons
             // close-range damage drops 100 -> 60.
             SpreadIsCosmetic = false,
 
-            // Preserve the accepted clone's Item contract except model-derived placement (#660).
-            // The clone's Item was Object.Instantiate(vanillaShotgun) — a full copy — so the
-            // held offsets and other Item fields keep the values the Heavy Shotgun's block
-            // extracted from that same asset. Anything
-            // this weapon should differ on because it is a pistol and not a shotgun (weight, the
-            // two-handed body animation, the HoldShotgun grab) is a deliberate tuning change to
-            // raise on its own issue, NOT a migration default.
+            // Preserve the accepted clone's Item contract except model-derived placement (#660)
+            // and the body hold. The clone's Item was Object.Instantiate(vanillaShotgun) — a full
+            // copy — so the held offsets and other Item fields keep the values the Heavy Shotgun's
+            // block extracted from that same asset. The hold is one-handed: no two-handed body
+            // animation and no named grab bool; the Revolver's own clips pose the arms and only its
+            // reload brings the left hand in. Any other pistol difference (weight) is a tuning
+            // change to raise on its own issue, NOT a migration default.
             // #660 also dropped the clone's IsScrap = true: shop item like the Kar98K (bags,
             // team-wipe survival, counter pays nothing). CanBeGrabbedBeforeGameStart = false: no
             // pickup before the first landing.
             Weight = 1.15f,
             TwoHanded = false,
-            TwoHandedAnimation = true,
+            TwoHandedAnimation = false,
             DefensiveWeapon = true,
             StartsWithSafetyOn = false,
             CanBeGrabbedBeforeGameStart = false,
-            GrabAnimation = "HoldShotgun",
+            GrabAnimation = string.Empty,
             GrabAnimationTime = 0f,
             VerticalOffset = 0.085f,
             FloorYOffset = 89,
@@ -1929,9 +2027,9 @@ namespace Y4NGZUpgrades.Weapons
                 // As long as the clip: both packs restart the swing on the trigger, so a shorter
                 // cadence would cut swings short (M2 risk 8).
                 CadenceSeconds = 0.6f,
-                // 0.61123 m to the claw tip + the Fire Axe's 0.60877 m arm allowance.
-                ReachMetres = 1.22f,
-                RadiusMetres = 0.5f, // the Fire Axe's retained tuning, not a measured width
+                // Raised from 1.22 m / 0.5 m to match Fire Axe & vanilla Shovel spacing (BetterArmory#11).
+                ReachMetres = 1.5f,
+                RadiusMetres = 0.6f,
                 EnemyForce = 1f,
                 PlayerDamage = 10,
                 AlternateClips = 0,
@@ -2027,10 +2125,9 @@ namespace Y4NGZUpgrades.Weapons
                 // Doc 19 line 78 (D2): 0.0167 s spare after each swing, so the next press never
                 // restarts a clip on its trigger.
                 CadenceSeconds = 0.45f,
-                // 0.579153 m to EdgeTip + the Fire Axe's 0.60877 m arm allowance (1.1879), rounded
-                // to 1.19. Not measured.
-                ReachMetres = 1.19f,
-                RadiusMetres = 0.5f, // the Fire Axe's retained tuning, not a measured width
+                // Raised from 1.19 m / 0.5 m to keep one-handed melee spacing reliable alongside vanilla Shovel (BetterArmory#11).
+                ReachMetres = 1.45f,
+                RadiusMetres = 0.6f,
                 EnemyForce = 1f,
                 PlayerDamage = 10,
                 // Doc 19 lines 371-373: ResolveTrigger appends A/B to the swing triggers below, so the
@@ -2041,6 +2138,199 @@ namespace Y4NGZUpgrades.Weapons
                 TpSwingTrigger = "Y4NGZ_MacheteTP_Swing",
                 WorldContactKind = WeaponWorldContactKind.MeleeSlash,
             },
+        };
+
+        internal const string GrenadeLauncherId = WeaponLandmarkCatalog.GrenadeLauncherId;
+
+        /// <summary>
+        /// MGL-6 rotary 40mm Grenade Launcher. Fires server-authoritative 40mm grenade rounds from
+        /// a 6-shot revolving drum using its own <see cref="WeaponAmmoType.GrenadeRounds"/> reserve.
+        /// Impact-detonates past the short arming safety distance (2.5 m); point-blank hits bounce
+        /// onto a short fallback fuse instead of insta-killing the user.
+        /// </summary>
+        internal static readonly WeaponConfig GrenadeLauncher = new WeaponConfig
+        {
+            Id = GrenadeLauncherId,
+            DisplayName = "MGL-6 Grenade Launcher",
+            Native = true,
+            AmmoType = WeaponAmmoType.GrenadeRounds,
+            FireMode = WeaponFireMode.GrenadeLauncherProjectile,
+
+            MagazineSize = 6,
+            ReloadFillsMagazine = true,
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+            ReloadSeconds = 2.6f,
+            ReloadEmptySeconds = 2.6f,
+
+            RoundsPerMinute = 75f,
+            FireCycleSeconds = 0.40f,
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            MaxRangeMeters = 120f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            RecoilPitchDegrees = 4.2f,
+            RecoilYawDegrees = 0.8f,
+            RecoilRecoverySpeed = 6f,
+            RecoilCameraRecoverySpeed = 5f,
+            RecoilPermanentClimbFraction = 0.15f,
+
+            Weight = 1.24f,
+            TwoHanded = true,
+            TwoHandedAnimation = true,
+            DefensiveWeapon = true,
+            StartsWithSafetyOn = true,
+            VerticalOffset = 0.090f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            ReuseVanillaShotgunItemAssets = true,
+
+            MuzzleFlashPrefabName = WeaponVfxRuntimeAssets.MuzzleFlash02,
+            MuzzleFlashScale = 1.25f,
+            VanillaFlareScale = 0.85f,
+            ShotNoiseRange = 36f,
+            ShotNoiseLoudness = 0.95f,
+
+            CreditsWorth = 220,
+            ShopPrice = 380,
+            ShopDescription =
+                "Six-shot rotary 40mm grenade launcher. Rounds detonate on impact past 2.5 m or bounce safely onto a short fuse at point-blank range.",
+            GrenadeLauncher = new GrenadeLauncherTuning(),
+        };
+
+        internal const string NetGunId = WeaponLandmarkCatalog.NetGunId;
+
+        /// <summary>
+        /// Pneumatic Net Gun. Single-shot, 4 Snare Cartridges in reserve, 24 m expanding capture
+        /// net that pins normal monsters in place for ~7 s (slowed struggling animation) and slows
+        /// players (holding movement breaks it; hands stay free) while snapping cleanly off
+        /// massive/ethereal immune species.
+        /// </summary>
+        internal static readonly WeaponConfig NetGun = new WeaponConfig
+        {
+            Id = NetGunId,
+            DisplayName = "Net Gun",
+            Native = true,
+            AmmoType = WeaponAmmoType.NetCartridges,
+            FireMode = WeaponFireMode.NetProjectile,
+
+            MagazineSize = 1,
+            ReloadFillsMagazine = true,
+            EmptyTriggerStartsReload = false,
+            RequiresWorldBundle = true,
+            ReloadSeconds = 1.6f,
+            ReloadEmptySeconds = 1.6f,
+
+            RoundsPerMinute = 45f,
+            FireCycleSeconds = 0.45f,
+            PelletCount = 1,
+            SpreadDegrees = 0f,
+            MaxRangeMeters = 24f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+
+            CrosshairFamily = WeaponCrosshairFamily.Projectile,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            RecoilPitchDegrees = 2.6f,
+            RecoilYawDegrees = 0.5f,
+            RecoilRecoverySpeed = 8f,
+            RecoilCameraRecoverySpeed = 6f,
+            RecoilPermanentClimbFraction = 0.10f,
+
+            Weight = 1.16f,
+            TwoHanded = true,
+            TwoHandedAnimation = true,
+            DefensiveWeapon = true,
+            StartsWithSafetyOn = true,
+            VerticalOffset = 0.135f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(0f, 0f, 90f),
+            ReuseVanillaShotgunItemAssets = true,
+
+            MuzzleFlashPrefabName = string.Empty,
+            MuzzleFlashScale = 0f,
+            VanillaFlareScale = 0f,
+            ShotNoiseRange = 20f,
+            ShotNoiseLoudness = 0.65f,
+
+            CreditsWorth = 110,
+            ShopPrice = 220,
+            ShopDescription =
+                "Pneumatic capture launcher. Its heavy braided net pins most creatures in place and slows employees; massive and ethereal entities snap free.",
+            NetGun = new NetGunTuning(),
+        };
+
+        internal const string RiotShieldId = WeaponLandmarkCatalog.RiotShieldId;
+
+        /// <summary>
+        /// Heavy ballistic Riot Shield. One-handed heavy defensive gear with crouch-tall coverage
+        /// and transparent viewing window. Hold LMB to brace/extend forward (blocks narrow doorways
+        /// and negates frontal melee &amp; all ranged projectiles with pushback); press Q to shove bash.
+        /// </summary>
+        internal static readonly WeaponConfig RiotShield = new WeaponConfig
+        {
+            Id = RiotShieldId,
+            DisplayName = "Riot Shield",
+            Native = true,
+            AmmoType = WeaponAmmoType.None,
+            FireMode = WeaponFireMode.RiotShield,
+
+            MagazineSize = 1,
+            CanReload = false,
+            HidesMagazineHud = true,
+            RequiresWorldBundle = true,
+
+            PelletCount = 0,
+            SpreadDegrees = 0f,
+            MaxRangeMeters = 2.4f,
+            EnemyDamageClose = 0,
+            EnemyDamageFar = 0,
+            PlayerDamageClose = 0,
+            PlayerDamageFar = 0,
+
+            CrosshairFamily = WeaponCrosshairFamily.Stream,
+            RecoilBloomScale = 0f,
+            SpreadIsCosmetic = false,
+
+            Weight = 1.22f,
+            TwoHanded = false,
+            TwoHandedAnimation = false,
+            DefensiveWeapon = true,
+            StartsWithSafetyOn = false,
+            VerticalOffset = 0.19f,
+            FloorYOffset = 270,
+            RestingRotation = new Vector3(90f, 0f, 0f),
+            ReuseVanillaShotgunItemAssets = true,
+            NativeVisualConfigIsDelta = true,
+
+            MuzzleFlashPrefabName = string.Empty,
+            MuzzleFlashScale = 0f,
+            VanillaFlareScale = 0f,
+            ShotNoiseRange = 14f,
+            ShotNoiseLoudness = 0.5f,
+
+            CreditsWorth = 140,
+            ShopPrice = 260,
+            ShopDescription =
+                "Heavy ballistic shield with a clear polycarbonate viewport. Hold activate to brace and seal doorways against frontal attacks and ranged projectiles; press Q to shove.",
+            ToolTips = new[]
+            {
+                "Brace shield : [{ActivateItem}] (Hold)",
+                "Shove bash : [Q]",
+            },
+            RiotShield = new RiotShieldTuning(),
         };
 
         /// <summary>The cloned first generation. Registered by <see cref="WeaponRegistry"/>.</summary>
@@ -2066,6 +2356,9 @@ namespace Y4NGZUpgrades.Weapons
             Extinguisher, // #675
             Crowbar, // #675
             Machete, // #675
+            GrenadeLauncher,
+            NetGun,
+            RiotShield,
         };
 
         /// <summary>Better Armory's own native generation. Bound to Better Armory's cfg and built

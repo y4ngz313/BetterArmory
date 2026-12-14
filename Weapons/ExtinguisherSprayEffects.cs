@@ -10,9 +10,14 @@ namespace Y4NGZUpgrades.Weapons
     internal sealed class ExtinguisherSprayEffects
     {
         private const string HissCue = "extinguish_hiss";
+        private const string StartBurstCue = "extinguisher_start_burst";
+        private const string SprayLoopCue = "extinguisher_spray_loop";
+        private const string ReleaseTailCue = "extinguisher_release_tail";
+        private const string EmptySputterCue = "extinguisher_empty_sputter";
         private const float BaseAudioVolume = 1f;
         private const float MinSizeScale = 0.6f;
         private const float TailCapSeconds = 2f;
+        private const float LingeringWallBackoffMetres = 0.45f;
 
         private struct CloudParticle
         {
@@ -37,6 +42,11 @@ namespace Y4NGZUpgrades.Weapons
         private float _appliedSizeScale = float.NaN;
         private float _appliedVolume = float.NaN;
         private AudioSource _audio;
+        private AudioSource _cueAudio;
+        private float _nextLingeringCloudAt;
+        private Vector3 _lastNozzleWorld;
+        private Vector3 _lastDirection = Vector3.forward;
+        private bool _hasPose;
 
         internal ExtinguisherSprayEffects(MonoBehaviour host, float rangeMetres, float endRadiusMetres, float sprayDensity)
         {
@@ -69,6 +79,11 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (_disposed || !_envelope.Firing || _cloud == null)
                 return;
+            _lastNozzleWorld = nozzleWorld;
+            if (direction.sqrMagnitude >= 0.0001f)
+                _lastDirection = direction.normalized;
+            _hasPose = true;
+
             Transform cloudTransform = _cloud.transform;
             if (nozzleAnchor != null && cloudTransform.parent != nozzleAnchor)
                 cloudTransform.SetParent(nozzleAnchor, true);
@@ -78,7 +93,15 @@ namespace Y4NGZUpgrades.Weapons
                 return;
             }
             Vector3 up = nozzleAnchor != null ? nozzleAnchor.up : Vector3.up;
-            cloudTransform.SetPositionAndRotation(nozzleWorld, Quaternion.LookRotation(direction.normalized, up));
+            cloudTransform.SetPositionAndRotation(nozzleWorld, Quaternion.LookRotation(_lastDirection, up));
+        }
+
+        /// <summary>Plays the depleted empty-sputter feedback when the holder squeezes an empty extinguisher.</summary>
+        internal void PlayEmptySputter()
+        {
+            if (_disposed)
+                return;
+            PlayCue(EmptySputterCue);
         }
 
         /// <summary>Call from LateUpdate: advances the envelope and applies it to the particles and the hiss.</summary>
@@ -87,7 +110,10 @@ namespace Y4NGZUpgrades.Weapons
             if (_disposed)
                 return;
             if (_envelope.Firing)
+            {
                 EnsureAudio();
+                TrySpawnLingeringCloud();
+            }
             if (!_envelope.Active && !_emitting && (_cloud == null || !_cloud.activeSelf))
                 return;
 
@@ -140,12 +166,22 @@ namespace Y4NGZUpgrades.Weapons
                 UnityEngine.Object.Destroy(_audio);
             }
             _audio = null;
+            if (_cueAudio != null)
+            {
+                _cueAudio.Stop();
+                UnityEngine.Object.Destroy(_cueAudio);
+            }
+            _cueAudio = null;
         }
 
         private void StartSpray()
         {
-            if (!_envelope.Firing)
+            bool wasFiring = _envelope.Firing;
+            if (!wasFiring)
+            {
                 _envelope.Start();
+                PlayCue(StartBurstCue);
+            }
 
             ForgetDestroyedCloud();
             if (_cloud == null)
@@ -173,9 +209,35 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (!_envelope.Release(FlamethrowerStreamEnvelope.DefaultReleaseSeconds, _tailSeconds))
                 return;
+            PlayCue(ReleaseTailCue);
             // The tail stays where it was released while the holder lowers the weapon.
             if (_cloud != null)
                 _cloud.transform.SetParent(null, true);
+        }
+
+        private void TrySpawnLingeringCloud()
+        {
+            if (!_hasPose || Time.time < _nextLingeringCloudAt)
+                return;
+            _nextLingeringCloudAt = Time.time + ExtinguisherRules.LingeringCloudSpawnIntervalSeconds;
+
+            int mask = StartOfRound.Instance != null
+                ? StartOfRound.Instance.collidersAndRoomMaskAndDefault
+                : Physics.DefaultRaycastLayers;
+
+            Vector3 spawnPos;
+            if (Physics.Raycast(_lastNozzleWorld, _lastDirection, out RaycastHit hit,
+                    _rangeMetres, mask, QueryTriggerInteraction.Ignore))
+            {
+                float dist = Mathf.Max(0.5f, hit.distance - LingeringWallBackoffMetres);
+                spawnPos = _lastNozzleWorld + _lastDirection * dist;
+            }
+            else
+            {
+                spawnPos = _lastNozzleWorld + _lastDirection * (_rangeMetres * 0.6f);
+            }
+
+            ExtinguisherLingeringClouds.Spawn(spawnPos, _sprayDensity);
         }
 
         private void BuildCloud()
@@ -261,10 +323,11 @@ namespace Y4NGZUpgrades.Weapons
 
         private void EnsureAudio()
         {
-            AudioClip clip = _audio != null ? _audio.clip : null;
+            AudioClip preferredLoop = WeaponSoundRegistry.GetEffectClip(SprayLoopCue);
+            AudioClip clip = preferredLoop ?? (_audio != null ? _audio.clip : null);
             if (clip == null)
             {
-                // The throttled lookup is the only per-frame cost while the bundle is absent.
+                // Fallback to the older extinguish_hiss bundle cue while loose .ogg is absent.
                 clip = FireAudioAssets.Get(HissCue);
                 if (clip == null || _host == null)
                     return;
@@ -272,32 +335,53 @@ namespace Y4NGZUpgrades.Weapons
 
             if (_audio == null)
             {
-                _audio = _host.gameObject.AddComponent<AudioSource>();
-                _audio.loop = true;
-                _audio.playOnAwake = false;
-                _audio.spatialBlend = 1f;
-                _audio.minDistance = 1f;
-                _audio.maxDistance = 25f;
-                _audio.rolloffMode = AudioRolloffMode.Linear;
-                // The vanilla shotgun's mixer group, like every other gun source.
-                WeaponSoundRegistry.ApplyFoleyBusGroup(_audio);
+                _audio = CreateSpatialAudio(loop: true);
                 _audio.volume = BaseAudioVolume * _envelope.Intensity;
                 _appliedVolume = _audio.volume;
             }
-            if (_audio.clip == null)
+            if (_audio.clip != clip)
                 _audio.clip = clip;
             if (!_audio.isPlaying && _envelope.Firing)
                 _audio.Play();
         }
 
+        private void PlayCue(string cue)
+        {
+            if (_host == null)
+                return;
+            AudioClip clip = WeaponSoundRegistry.GetEffectClip(cue);
+            if (clip == null)
+                return;
+            if (_cueAudio == null)
+                _cueAudio = CreateSpatialAudio(loop: false);
+            _cueAudio.PlayOneShot(clip, BaseAudioVolume);
+        }
+
+        private AudioSource CreateSpatialAudio(bool loop)
+        {
+            AudioSource source = _host.gameObject.AddComponent<AudioSource>();
+            source.loop = loop;
+            source.playOnAwake = false;
+            source.spatialBlend = 1f;
+            source.minDistance = 1f;
+            source.maxDistance = 25f;
+            source.rolloffMode = AudioRolloffMode.Linear;
+            // The vanilla shotgun's mixer group, like every other gun source.
+            WeaponSoundRegistry.ApplyFoleyBusGroup(source);
+            return source;
+        }
+
         private void StopAudio()
         {
-            if (_audio == null)
-                return;
-            _audio.volume = 0f;
-            _appliedVolume = 0f;
-            if (_audio.isPlaying)
-                _audio.Stop();
+            if (_audio != null)
+            {
+                _audio.volume = 0f;
+                _appliedVolume = 0f;
+                if (_audio.isPlaying)
+                    _audio.Stop();
+            }
+            if (_cueAudio != null && _cueAudio.isPlaying)
+                _cueAudio.Stop();
         }
     }
 }

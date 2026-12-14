@@ -57,6 +57,10 @@ namespace BetterArmory
 
         internal override object BoxedValue => Value;
 
+        /// <summary>True while the host's value is the value in use, set by the last snapshot that
+        /// carried this key.</summary>
+        internal bool UsingHost => _usingHost;
+
         /// <summary>For the catalog pass only: the value in use (the host's, else the entry's), which
         /// <see cref="Value"/> returns from now until the next pass.</summary>
         internal T Apply()

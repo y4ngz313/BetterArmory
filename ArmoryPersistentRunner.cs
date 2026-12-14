@@ -89,6 +89,7 @@ namespace BetterArmory
             {
                 GrenadeThrowPatches.TickLocalThrowJanitor();
                 MolotovFirePools.TickServer();
+                CryoIcePools.Tick();
                 SampleGameplayUiVisibility();
             }
 

@@ -7,7 +7,7 @@
     <AssemblyName>BetterArmory</AssemblyName>
     <RootNamespace>BetterArmory</RootNamespace>
     <Description>Better Armory weapon plugin split out of Y4NGZUpgrades</Description>
-    <Version>1.1.4</Version>
+    <Version>1.2.0</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>

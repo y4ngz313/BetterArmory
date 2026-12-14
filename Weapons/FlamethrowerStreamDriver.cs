@@ -13,40 +13,43 @@ namespace Y4NGZUpgrades.Weapons
     /// <summary>Dedicated continuous-fire path. The cloned ShotgunItem is only the item/network shell.</summary>
     internal sealed class FlamethrowerStreamDriver : MonoBehaviour
     {
-        internal const float MaxRange = 8f;
-        internal const float MuzzleRadius = 0.2f;
-        internal const float EndRadius = 0.9f;
+        internal const float MaxRange = FlamethrowerConeRules.MaxRange;
+        internal const float MuzzleRadius = FlamethrowerConeRules.MuzzleRadius;
+        internal const float EndRadius = FlamethrowerConeRules.EndRadius;
         internal const float FuelPerSecond = 10f;
         internal const int FuelAmmoCompatibilityId = -1;
 
         /// <summary>
-        /// Enemy damage is a RATE, not a tick pair (#401). One config key, "Enemy Damage Per
-        /// Second" (default 0.5), becomes a per-creature interval through
-        /// <see cref="SetDamagePerSecond"/>: at 0.5 a creature takes 1 vanilla force every 2 s. The
-        /// stream and ground fire share ONE limiter (<see cref="TouchEnemy"/>), so a creature
-        /// standing in both takes the configured rate and not their sum, and the burn the flame
-        /// thrower sets is COSMETIC (0 per tick) so it cannot open a second channel either.
-        ///
-        /// History: 2 direct + 1 burn = 3 per second (interval 0.5), then 1 + 1 = ~2 per second
-        /// (#286, interval 1.0) — which, once the collider-aware volume (#398) actually hit what the
-        /// flame touched, Lawson's 2026-09-05 verdict called a one-shot on everything. Config-driven
-        /// since 2026-08-22: <c>ArmoryContentConfig</c> applies the rate during Awake, before any
-        /// driver exists, which is why these are mutable statics rather than consts.
+        /// Enemy damage is a RATE (#401): one config key, "Enemy Damage Per Second" (default 1.0),
+        /// becomes a per-creature interval through <see cref="SetDamagePerSecond"/> (at 1.0 a creature
+        /// takes 1 vanilla force every 1.0 s), paired with the burn (1 force every 1.5 s, lasting 5 s
+        /// after the creature leaves the flame) so sustained fire deals about 1.7 HP/s. The stream and
+        /// ground fire share ONE limiter (<see cref="TouchEnemy"/>).
+        /// Config-driven since 2026-08-22: <c>ArmoryContentConfig</c> applies the rate during Awake,
+        /// before any driver exists, which is why these are mutable statics rather than consts.
         /// </summary>
-        internal const float DefaultDamagePerSecond = 0.5f;
+        internal const float DefaultDamagePerSecond = FlamethrowerConeRules.DefaultDamagePerSecond;
         internal const float MinDamageInterval = 0.1f;
         internal const float MaxDamageInterval = 10f;
 
         /// <summary>
-        /// How often the cone is swept for creatures. NOT the damage cadence: a creature entering the
-        /// flame is hit within a quarter second, and <see cref="TouchEnemy"/> then holds it to
-        /// <see cref="DamageInterval"/>.
+        /// How often the cone is swept for creatures (8 Hz). NOT the damage cadence: a creature
+        /// entering the flame is hit quickly even during rapid sweeps across a horde, and
+        /// <see cref="TouchEnemy"/> then holds it to <see cref="DamageInterval"/>.
         /// </summary>
-        internal const float DamageScanInterval = 0.25f;
+        internal const float DamageScanInterval = FlamethrowerConeRules.DamageScanInterval;
 
-        /// <summary>The cosmetic burn lasts 3 s; refreshing once a second keeps a creature alight.</summary>
-        private const float BurnDurationSeconds = 3f;
+        /// <summary>Burning over time lasts 5 s after leaving the flame, dealing 1 force every 1.5 s
+        /// while alight; refreshing once a second keeps a creature burning.</summary>
+        private const float BurnDurationSeconds = FlamethrowerConeRules.BurnDurationSeconds;
+        private const int BurnDamagePerTick = FlamethrowerConeRules.BurnDamagePerTick;
+        private const float BurnTickIntervalSeconds = FlamethrowerConeRules.BurnTickIntervalSeconds;
         private const float BurnRefreshInterval = 1f;
+        /// <summary>Sustained flame exposure needed to ignite a Forest Giant into its vanilla
+        /// burning-to-death state (BetterArmory#11).</summary>
+        private const float ForestGiantIgniteSeconds = 5f;
+        private const float ForestGiantDecayGraceSeconds = 3f;
+        private const float ForestGiantDecayRate = 0.5f;
 
         internal static float DamagePerSecond { get; private set; } = DefaultDamagePerSecond;
         internal static float DamageInterval { get; private set; } = 1f / DefaultDamagePerSecond;
@@ -101,7 +104,7 @@ namespace Y4NGZUpgrades.Weapons
             PlayerIntervalSeconds = FlamethrowerPlayerBurnRules.ClampInterval(intervalSeconds);
         }
 
-        internal const float AimSendInterval = 0.1f;
+        internal const float AimSendInterval = FlamethrowerConeRules.AimSendInterval;
         internal const float AimTimeout = 0.25f;
         internal const float ReloadDuration = 4.2f;
         internal const int TankCapacity = 100;
@@ -422,7 +425,7 @@ namespace Y4NGZUpgrades.Weapons
                 return false;
 
             int missing = TankCapacity - Mathf.Clamp(_shotgun.shellsLoaded, 0, TankCapacity);
-            int available = AmmoReserve.Get(WeaponAmmoType.Fuel);
+            int available = AmmoStorage.Get(WeaponAmmoType.Fuel);
             if (missing <= 0 || available <= 0)
                 return false;
 
@@ -573,7 +576,7 @@ namespace Y4NGZUpgrades.Weapons
                 }
             }
 
-            float interval = (_serverFiring || _serverReloading) ? 0.1f : 1f;
+            float interval = _serverFiring ? AimSendInterval : (_serverReloading ? 0.1f : 1f);
             if (Time.unscaledTime >= _nextStateTime)
             {
                 _nextStateTime = Time.unscaledTime + interval;
@@ -622,7 +625,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (!_serverFiring || !SenderOwnsHeldWeapon(senderClientId))
                 return;
-            if (Time.unscaledTime - _serverLastAimMessageTime < 0.05f || !ValidateAim(origin, direction))
+            if (Time.unscaledTime - _serverLastAimMessageTime < FlamethrowerConeRules.ServerAimMinInterval
+                || !ValidateAim(origin, direction))
                 return;
             _serverLastAimMessageTime = Time.unscaledTime;
             _serverLastAimTime = Time.unscaledTime;
@@ -665,8 +669,6 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private void AdvanceGroundFireDwell()
         {
-            if (Plugin.GroundFireEnabled != null && !Plugin.GroundFireEnabled.Value)
-                return;
             if (Time.time < _nextGroundFireSampleTime)
                 return;
 
@@ -677,8 +679,19 @@ namespace Y4NGZUpgrades.Weapons
             _nextGroundFireSampleTime = Time.time + GroundFireSampleInterval;
 
             // A patch is ground fire, so it needs a surface something can stand on. Spray on a wall
-            // still scorches it, it just does not pool.
-            if (!TryTraceStream(out RaycastHit hit) || hit.normal.y < GroundFireMinNormalY)
+            // still scorches it, it just does not pool. Fire always melts overlapping Cryo ice patches
+            // even when ground fire is disabled.
+            if (!TryTraceStream(out RaycastHit hit))
+            {
+                ResetGroundFireDwell();
+                return;
+            }
+
+            CryoIcePools.HostTryMeltNear(hit.point, 1.6f);
+
+            if (Plugin.GroundFireEnabled != null && !Plugin.GroundFireEnabled.Value)
+                return;
+            if (hit.normal.y < GroundFireMinNormalY)
             {
                 ResetGroundFireDwell();
                 return;
@@ -731,6 +744,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             public float LastDamage;
             public float LastBurn;
+            public float LastFlameTouch;
+            public float GiantFlameSeconds;
         }
 
         /// <summary>Per-creature limiter state shared by the stream and ground fire (#401).</summary>
@@ -752,6 +767,10 @@ namespace Y4NGZUpgrades.Weapons
             if (enemy == null || enemy.isEnemyDead)
                 return false;
 
+            // Fire immediately thaws Cryo Freeze before dealing damage so fire kills char instead of shattering.
+            CryoIcePools.HostThawEnemy(enemy);
+            FireCharredEnemy.HostRecordFireTouch(enemy);
+
             float now = Time.time;
             EnemyTouch touch;
             bool known = Touched.TryGetValue(enemy, out touch);
@@ -769,6 +788,8 @@ namespace Y4NGZUpgrades.Weapons
                     : -1;
                 enemy.HitEnemyClientRpc(DirectDamage, skipLocalPlayerId, false, DirectHitId);
                 HitConfirmNet.ServerConfirm(sourcePlayer, HitConfirmKind.Fire, DirectDamage);
+                if (enemy.isEnemyDead)
+                    FireCharredEnemy.HostOnEnemyKilled(enemy);
 
                 if (Plugin.FlameDamageDebugLogging != null && Plugin.FlameDamageDebugLogging.Value)
                 {
@@ -785,9 +806,46 @@ namespace Y4NGZUpgrades.Weapons
             if ((!known || now - touch.LastBurn >= BurnRefreshInterval) && !ExtinguisherDouse.IsEnemyDoused(enemy))
             {
                 touch.LastBurn = now;
-                EnemyStatusEffects.ApplyBurning(enemy, sourcePlayer, BurnDurationSeconds, 0, 1f);
+                int burnDamage = DirectDamage > 0 ? BurnDamagePerTick : 0;
+                EnemyStatusEffects.ApplyBurning(enemy, sourcePlayer, BurnDurationSeconds, burnDamage, BurnTickIntervalSeconds);
             }
 
+            // Forest Giant sustained-flame ignition (BetterArmory#11): after 5 s of flame exposure,
+            // ignite the giant via its vanilla burning state so it bursts into flames and burns to death.
+            if (DirectDamage > 0 && enemy is ForestGiantAI giant && !giant.isEnemyDead
+                && giant.currentBehaviourStateIndex != 2 && !ExtinguisherDouse.IsEnemyDoused(enemy))
+            {
+                if (known && touch.LastFlameTouch > 0f)
+                {
+                    float dt = now - touch.LastFlameTouch;
+                    if (dt > 0f && dt <= 1.25f)
+                    {
+                        touch.GiantFlameSeconds += Mathf.Min(dt, 0.5f);
+                    }
+                    else if (dt > ForestGiantDecayGraceSeconds)
+                    {
+                        touch.GiantFlameSeconds = Mathf.Max(
+                            0f, touch.GiantFlameSeconds - (dt - ForestGiantDecayGraceSeconds) * ForestGiantDecayRate);
+                        touch.GiantFlameSeconds += DamageScanInterval;
+                    }
+                    else
+                    {
+                        touch.GiantFlameSeconds += DamageScanInterval;
+                    }
+                }
+                else
+                {
+                    touch.GiantFlameSeconds += DamageScanInterval;
+                }
+
+                if (touch.GiantFlameSeconds >= ForestGiantIgniteSeconds)
+                {
+                    StandaloneBurnNet.HostIgniteForestGiant(giant);
+                    touch.GiantFlameSeconds = 0f;
+                }
+            }
+
+            touch.LastFlameTouch = now;
             Touched[enemy] = touch;
             return damaged;
         }
@@ -834,17 +892,26 @@ namespace Y4NGZUpgrades.Weapons
             PruneScratch.Clear();
         }
 
-        /// <summary>Overlap scratch for the collider pass; sized for a crowded corridor, never grown.</summary>
-        private static readonly Collider[] ConeColliders = new Collider[64];
+        /// <summary>Overlap scratch for the collider pass; sized for a crowded horde corridor.</summary>
+        private static readonly Collider[] ConeColliders = new Collider[FlamethrowerConeRules.ConeColliderBufferSize];
         private static int _enemiesLayerMask;
 
         /// <summary>
-        /// Two passes (#398). The first asks physics for every hit collider on the Enemies layer
-        /// inside the cone's bounding capsule and tests the point of each collider nearest the cone
-        /// axis, so a creature whose body is visibly in the flame takes damage whatever its height or
-        /// where the muzzle sits relative to the camera axis. The second is the original one-point
-        /// test over the live enemy list, kept only for a creature with no layer collider; it never
-        /// takes away a hit the first pass made.
+        /// Inside the cone and not behind world geometry. A point within
+        /// <see cref="FlamethrowerConeRules.PointBlankUnoccludedDepth"/> of the nozzle skips the
+        /// occlusion ray, so a creature pressed against the barrel is never hidden by it.
+        /// </summary>
+        private bool IsExposed(Vector3 point, EnemyAI enemy) =>
+            IsPointInsideCone(point)
+            && (Vector3.Dot(point - _serverOrigin, _serverDirection) <= FlamethrowerConeRules.PointBlankUnoccludedDepth
+                || !IsWorldOccluded(_serverOrigin, point, enemy));
+
+        /// <summary>
+        /// Two passes (#398, hardened for hordes). The first asks physics for up to 256 hit colliders on
+        /// the Enemies layer inside the cone's pulled-back bounding capsule and tests the nearest point of
+        /// each collider to the cone axis. The second walks the live enemy list for any creature missed by
+        /// the collider pass (buffer overflow, non-19 layer, modded hierarchy), testing every enabled
+        /// overlap collider plus multi-height body probes so no visually burning enemy is skipped.
         /// </summary>
         private void DamageExposedEnemies()
         {
@@ -876,14 +943,15 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (_enemiesLayerMask == 0)
             {
-                _enemiesLayerMask = LayerMask.GetMask("Enemies");
+                _enemiesLayerMask = LayerMask.GetMask("Enemies", "EnemiesNotRendered");
                 if (_enemiesLayerMask == 0)
-                    _enemiesLayerMask = 1 << 19;
+                    _enemiesLayerMask = (1 << 19) | (1 << 23);
             }
 
+            Vector3 axisStart = _serverOrigin - _serverDirection * FlamethrowerConeRules.PointBlankTolerance;
             Vector3 axisEnd = _serverOrigin + _serverDirection * MaxRange;
             int count = Physics.OverlapCapsuleNonAlloc(
-                _serverOrigin, axisEnd, EndRadius, ConeColliders, _enemiesLayerMask, QueryTriggerInteraction.Collide);
+                axisStart, axisEnd, EndRadius, ConeColliders, _enemiesLayerMask, QueryTriggerInteraction.Collide);
             for (int i = 0; i < count; i++)
             {
                 Collider collider = ConeColliders[i];
@@ -895,11 +963,12 @@ namespace Y4NGZUpgrades.Weapons
                 if (enemy == null || enemy.isEnemyDead || SeenEnemies.Contains(enemy))
                     continue;
 
-                // Nearest point of this collider to the cone axis, at the axis depth of its centre.
+                // Nearest point of this collider to the cone axis, allowing the point-blank zone.
                 float centreAlong = Mathf.Clamp(
-                    Vector3.Dot(collider.bounds.center - _serverOrigin, _serverDirection), 0f, MaxRange);
+                    Vector3.Dot(collider.bounds.center - _serverOrigin, _serverDirection),
+                    -FlamethrowerConeRules.PointBlankTolerance, MaxRange);
                 Vector3 point = ClosestPointOnCollider(collider, _serverOrigin + _serverDirection * centreAlong);
-                if (!IsPointInsideCone(point) || IsWorldOccluded(_serverOrigin, point, enemy))
+                if (!IsExposed(point, enemy))
                     continue;
 
                 SeenEnemies.Add(enemy);
@@ -912,11 +981,37 @@ namespace Y4NGZUpgrades.Weapons
             if (enemy == null || enemy.isEnemyDead || !SeenEnemies.Add(enemy))
                 return;
 
-            Vector3 point = ResolveEnemyPoint(enemy);
-            if (!IsPointInsideCone(point) || IsWorldOccluded(_serverOrigin, point, enemy))
-                return;
+            // Check every enabled overlap collider first (same closest-point test as pass 1), so a
+            // horde that saturates the physics overlap array or uses non-layer-19 hitboxes still hits.
+            Collider[] colliders = enemy.overlapColliders;
+            if (colliders != null)
+            {
+                for (int i = 0; i < colliders.Length; i++)
+                {
+                    Collider col = colliders[i];
+                    if (col == null || !col.enabled || !col.gameObject.activeInHierarchy)
+                        continue;
 
-            ApplyStreamHit(enemy, sourcePlayer);
+                    float along = Mathf.Clamp(
+                        Vector3.Dot(col.bounds.center - _serverOrigin, _serverDirection),
+                        -FlamethrowerConeRules.PointBlankTolerance, MaxRange);
+                    Vector3 point = ClosestPointOnCollider(col, _serverOrigin + _serverDirection * along);
+                    if (IsExposed(point, enemy))
+                    {
+                        ApplyStreamHit(enemy, sourcePlayer);
+                        return;
+                    }
+                }
+            }
+
+            // Multi-height body probe fallback for creatures without active overlap colliders.
+            Vector3 root = enemy.transform.position;
+            if (IsExposed(root + Vector3.up * 0.9f, enemy)
+                || IsExposed(root + Vector3.up * 0.35f, enemy)
+                || IsExposed(root + Vector3.up * 1.45f, enemy))
+            {
+                ApplyStreamHit(enemy, sourcePlayer);
+            }
         }
 
         private void ApplyStreamHit(EnemyAI enemy, PlayerControllerB sourcePlayer)
@@ -926,13 +1021,10 @@ namespace Y4NGZUpgrades.Weapons
 
         private bool IsPointInsideCone(Vector3 point)
         {
-            Vector3 delta = point - _serverOrigin;
-            float along = Vector3.Dot(delta, _serverDirection);
-            if (along < 0f || along > MaxRange)
-                return false;
-            float radius = Mathf.Lerp(MuzzleRadius, EndRadius, along / MaxRange);
-            Vector3 lateral = delta - _serverDirection * along;
-            return lateral.sqrMagnitude <= radius * radius;
+            return FlamethrowerConeRules.IsPointInsideCone(
+                _serverOrigin.x, _serverOrigin.y, _serverOrigin.z,
+                _serverDirection.x, _serverDirection.y, _serverDirection.z,
+                point.x, point.y, point.z);
         }
 
         /// <summary>
@@ -948,7 +1040,7 @@ namespace Y4NGZUpgrades.Weapons
         private const float PlayerChestHeight = 1f;
 
         /// <summary>
-        /// The stream's player pass (#675 D7), on the creature pass's 0.25 s host sweep and under the
+        /// The stream's player pass (#675 D7), on the creature pass's host sweep and under the
         /// same firing and aim guards. Every player but the holder (the molotov's no-toggle
         /// friendly-fire rule, minus the thrower grace: the holder never burns) who is controlled,
         /// alive, not doused and exposed to the cone burns for <see cref="PlayerDamage"/>, at most once
@@ -956,26 +1048,29 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         private void BurnExposedPlayers(float now)
         {
-            int damage = PlayerDamage;
-            if (damage <= 0)
-                return;
-
             PlayerControllerB holder = _shotgun.playerHeldBy;
             StartOfRound round = StartOfRound.Instance;
             PlayerControllerB[] players = round != null ? round.allPlayerScripts : null;
             if (holder == null || players == null)
                 return;
 
+            int damage = PlayerDamage;
             for (int i = 0; i < players.Length; i++)
             {
                 PlayerControllerB player = players[i];
-                if (player == null)
+                if (player == null || player == holder || !player.isPlayerControlled || player.isPlayerDead)
                     continue;
-                if (!FlamethrowerPlayerBurnRules.IsBurnable(player == holder, player.isPlayerControlled,
+                if (!IsPlayerExposed(player))
+                    continue;
+
+                // Fire always thaws a frozen teammate immediately, even if friendly fire damage is 0 or doused.
+                CryoIcePools.HostThawPlayer(player);
+
+                if (damage <= 0
+                    || !FlamethrowerPlayerBurnRules.IsBurnable(false, player.isPlayerControlled,
                         player.isPlayerDead, ExtinguisherDouse.IsPlayerDoused(player), damage))
                     continue;
-                if (!IsPlayerExposed(player) ||
-                    !PlayerBurns.TryConsume(player.NetworkObjectId, now, PlayerIntervalSeconds))
+                if (!PlayerBurns.TryConsume(player.NetworkObjectId, now, PlayerIntervalSeconds))
                     continue;
 
                 // Another mod's DamagePlayer patch may throw on the host's own player; that must not
@@ -1043,19 +1138,6 @@ namespace Y4NGZUpgrades.Weapons
             return collider.ClosestPoint(point);
         }
 
-        private static Vector3 ResolveEnemyPoint(EnemyAI enemy)
-        {
-            if (enemy.overlapColliders != null)
-            {
-                foreach (Collider collider in enemy.overlapColliders)
-                {
-                    if (collider != null && collider.enabled)
-                        return collider.bounds.center;
-                }
-            }
-            return enemy.transform.position + Vector3.up * 0.8f;
-        }
-
         internal static bool IsWorldOccluded(Vector3 origin, Vector3 point, EnemyAI target)
         {
             Vector3 delta = point - origin;
@@ -1076,7 +1158,7 @@ namespace Y4NGZUpgrades.Weapons
             if (!Finite(origin) || !Finite(direction) || direction.sqrMagnitude < 0.64f || direction.sqrMagnitude > 1.44f)
                 return false;
             Transform reference = _shotgun.shotgunRayPoint != null ? _shotgun.shotgunRayPoint : _shotgun.transform;
-            return Vector3.Distance(origin, reference.position) <= 2.5f;
+            return Vector3.Distance(origin, reference.position) <= 3.5f;
         }
 
         /// <summary>
@@ -1284,8 +1366,9 @@ namespace Y4NGZUpgrades.Weapons
                     _weapon, _shotgun.playerHeldBy, _replicatedFiring);
                 if (!reloading)
                     _localReloading = false;
-                if (reloadAdded > 0 && !AmmoReserve.TryConsume(WeaponAmmoType.Fuel, reloadAdded))
-                    Plugin.Log?.LogWarning("[Flamethrower] completed reload exceeded the owner's Fuel reserve snapshot.");
+                // Exactly the fuel the tank took; a fuel tank item keeps the rest.
+                if (reloadAdded > 0 && !AmmoStorage.TryConsume(WeaponAmmoType.Fuel, reloadAdded))
+                    Plugin.Log?.LogWarning("[Flamethrower] completed reload exceeded the owner's Fuel snapshot.");
             }
 
             Animator worldAnimator = ResolveWorldAnimator();

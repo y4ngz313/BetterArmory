@@ -45,13 +45,16 @@ namespace Y4NGZUpgrades.Weapons.Patches
             // Every hold and cloud stops at once and the host stops every spray; the charge stays.
             ExtinguisherStreamDriver.CancelAll(disconnect ? ExtinguisherStopReason.Disconnect : ExtinguisherStopReason.RoundReset);
             ExtinguisherSlow.ResetAll();
+            ExtinguisherMonsterBlind.ResetAll();
             ExtinguisherDouse.Clear();
             ExtinguisherBlind.ResetAll();
+            ExtinguisherLingeringClouds.ClearAll();
             if (disconnect)
             {
                 ExtinguisherNet.Reset();
                 ExtinguisherSlowNet.Reset();
                 ExtinguisherBlindNet.Reset();
+                ExtinguisherMonsterBlindNet.Reset();
             }
         }
     }

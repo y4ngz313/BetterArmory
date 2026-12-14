@@ -4,22 +4,24 @@ using HarmonyLib;
 
 namespace Y4NGZUpgrades.Weapons.Patches
 {
-    /// <summary>
-    /// Routes our weapons' reloads through the persistent <see cref="AmmoReserve"/> instead of the
-    /// vanilla hotbar GunAmmo item. Stock shotguns retain hotbar-ammo priority and fall back to the
-    /// shared ShotgunShells reserve; with the player's shared shell pool on they reload from that
-    /// reserve only (#680). No new networking: each owner consumes their own reserve; the
-    /// vanilla shotgun RPCs still sync magazine + animation.
+    /// Routes our weapons' reloads through <see cref="AmmoStorage"/> (the persistent reserve, or the
+    /// family's ammunition items while <c>[Storage] Mode</c> keeps it in the inventory) instead of
+    /// the vanilla hotbar GunAmmo item. Stock shotguns retain hotbar-ammo priority and fall back to
+    /// the shared ShotgunShells reserve; with the player's shared shell pool on they reload from that
+    /// reserve only (#680). Neither stock path runs while shotgun shells are inventory items
+    /// (<see cref="ArmoryContentConfig.VanillaShotgunSharesShellReserve"/>). No new networking:
+    /// each owner draws from their own store; the vanilla shotgun RPCs still sync magazine +
+    /// animation.
     /// </summary>
     [HarmonyPatch]
     internal static class AmmoReloadPatches
     {
         /// <summary>
-        /// Replace the "is there ammo to reload?" check. For our weapons, success = the reserve has
+        /// Replace the "is there ammo to reload?" check. For our weapons, success = the store has
         /// rounds (consumed here); we set the ammo slot to a -1 sentinel so the reload coroutine's
         /// <c>DestroyItemInSlotAndSync</c> no-ops (guarded below) — it must never touch the hotbar.
         /// Weapons with <see cref="WeaponConfig.ReloadFillsMagazine"/> draw as many rounds as
-        /// reserve + magazine space allow in one action; others draw one. Of the shipped weapons
+        /// store + magazine space allow in one action; others draw one. Of the shipped weapons
         /// only the flamethrower reaches these patches, and it reloads through its stream driver.
         /// The vanilla reload coroutine hard-clamps the +1 to 2,
         /// so the real post-reload count is parked on the weapon and applied when the reload finishes
@@ -39,7 +41,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     // (ShotgunItem.cs:538-572).
                     switch (VanillaShellRules.DecideReload(
                         VanillaShotgunShells.SharedPool, VanillaShotgunShells.AmmoMatches(__instance),
-                        __instance.IsOwner, __instance.shellsLoaded, AmmoReserve.Get(WeaponAmmoType.ShotgunShells)))
+                        __instance.IsOwner, __instance.shellsLoaded, AmmoStorage.Get(WeaponAmmoType.ShotgunShells)))
                     {
                         case VanillaShellReload.LoadFromReserve:
                             // Spent at the coroutine's destroy step (ShotgunItem.cs:519), see
@@ -84,7 +86,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
                 int want = config != null && config.ReloadFillsMagazine ? space : 1;
                 int take = 0;
-                while (take < want && AmmoReserve.TryConsume(ammo, 1))
+                while (take < want && AmmoStorage.TryConsume(ammo, 1))
                     take++;
 
                 if (take > 0)
@@ -93,7 +95,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     weapon.PendingShellsAfterReload = __instance.shellsLoaded + take;
                     __result = true;
                     WeaponFirstPersonAnimation.OnWeaponReloadStarted(weapon, __instance.playerHeldBy);
-                    Plugin.Log?.LogInfo($"[Y4NGZWeapons] Reload drew {take} {ammo} from reserve (now {AmmoReserve.Get(ammo)}); magazine will hold {weapon.PendingShellsAfterReload}/{magazineSize}.");
+                    Plugin.Log?.LogInfo($"[Y4NGZWeapons] Reload drew {take} {ammo} (now {AmmoStorage.Get(ammo)}); magazine will hold {weapon.PendingShellsAfterReload}/{magazineSize}.");
                 }
                 else
                 {
@@ -139,17 +141,17 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 if (VanillaShotgunShells.SharedPool && VanillaShotgunShells.AmmoMatches(__instance))
                     return;
 
-                if (AmmoReserve.Get(WeaponAmmoType.ShotgunShells) <= 0)
+                if (AmmoStorage.Get(WeaponAmmoType.ShotgunShells) <= 0)
                     return;
 
                 Traverse.Create(__instance).Field("ammoSlotToUse").SetValue(-1);
-                if (!AmmoReserve.TryConsume(WeaponAmmoType.ShotgunShells, 1))
+                if (!AmmoStorage.TryConsume(WeaponAmmoType.ShotgunShells, 1))
                     return;
 
                 __result = true;
                 Plugin.Log?.LogInfo(
                     $"[Y4NGZWeapons] Vanilla shotgun reload drew 1 ShotgunShells reserve round " +
-                    $"(remaining {AmmoReserve.Get(WeaponAmmoType.ShotgunShells)}).");
+                    $"(remaining {AmmoStorage.Get(WeaponAmmoType.ShotgunShells)}).");
             }
             catch (Exception e)
             {
@@ -267,7 +269,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 try
                 {
-                    if (__instance.IsOwner && !AmmoReserve.TryConsume(WeaponAmmoType.ShotgunShells, 1))
+                    if (__instance.IsOwner && !AmmoStorage.TryConsume(WeaponAmmoType.ShotgunShells, 1))
                     {
                         Plugin.Log?.LogWarning(
                             "[Y4NGZWeapons] Vanilla shotgun reload reached its shell step with an empty " +

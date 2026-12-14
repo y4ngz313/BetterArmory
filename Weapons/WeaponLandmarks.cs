@@ -133,6 +133,10 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>The weapon's rotation in hand.R's frame in a one-hand carry, calibrated by the
         /// weapon's third-person contact probe on its Hold.</summary>
         public Quaternion OneHandAnchorRotation = Quaternion.identity;
+        /// <summary>Cancel the turn vanilla head tracking gives spine.003 on the third-person arms
+        /// while this weapon is carried (<c>WeaponThirdPersonLookCorrection</c>), so the carry keeps
+        /// its level-look pose at any look pitch. Default false leaves a row on the vanilla look.</summary>
+        public bool CancelsSpineLook;
 
         /// <summary>True when the carrier can seat the world visual: both palms on the weapon, or a
         /// one-hand carry at a fixed visual scale (it has no span to size the model from), and a
@@ -254,8 +258,8 @@ namespace Y4NGZUpgrades.Weapons
         /// the farthest 1 mm cap (x=0, y=0.098780, z=0.827574), rather than the model-bounds centre.
         /// The dominant seat and orientation come from the 180-frame <c>arms@shotgun.fbx</c>
         /// measurement already used by <see cref="WeaponVisuals"/>. VisualLocal* is that accepted
-        /// inverse-grip mount, rescaled from the old clone root's 0.281323 scale into a unit native
-        /// root so the gun remains 1.374 m long in world space.
+        /// inverse-grip mount on a unit native root; VisualLocalScale makes the gun 1.168 m long in
+        /// world space (0.885112 m x 1.3195), the length the third-person carrier also gives it.
         /// </summary>
         internal static readonly WeaponLandmarks HeavyShotgun = new WeaponLandmarks
         {
@@ -265,7 +269,7 @@ namespace Y4NGZUpgrades.Weapons
             // Heavy Shotgun Visual Pos/Rot/Scale config remains a delta on top of these values.
             VisualLocalPosition = new Vector3(-0.004141f, 0.022855f, -0.146531f),
             VisualLocalEuler = new Vector3(12.888f, 179.373f, 302.417f),
-            VisualLocalScale = 1.5523f,
+            VisualLocalScale = 1.3195f,
 
             MuzzlePosition = new Vector3(0f, 0.098780f, 0.827574f),
             MuzzleForward = Vector3.forward,
@@ -273,10 +277,10 @@ namespace Y4NGZUpgrades.Weapons
             // No ejection effect consumes a port yet (#87); do not invent a point from bounds.
             HasAimPoint = false,
 
-            // BOTH SEATS RE-DERIVED 2026-08-07 for the corrected third-person pack (#67), by
-            // `Y4NGZHeavyShotgunThirdPersonContactProbe.DeriveLandmarkSeats`, on this weapon's own
-            // `arms@shotgun` take at its base pose, in the `shotgun` node's frame — which is the
-            // same frame as the shipped mesh's and is PROVEN so in the same pass.
+            // BOTH SEATS ARE DERIVED by `Y4NGZHeavyShotgunThirdPersonContactProbe.DeriveLandmarkSeats`
+            // on this weapon's own `arms@shotgun` take at its base pose, in the `shotgun` node's
+            // frame — which is the same frame as the shipped mesh's and is PROVEN so in the same
+            // pass. The support seat is re-seated for the third-person carry span (below).
             //
             // The previous value, (0.0279, -0.0221, -0.0887), was `R_wrist`. A wrist is not a palm
             // seat, and the carrier consumes a palm seat:
@@ -292,33 +296,29 @@ namespace Y4NGZUpgrades.Weapons
             // Support/left palm seat, ON THE PUMP — this weapon's support anchor is a moving part
             // and it is the only one in the set whose first-person profile names it
             // (`LeftHandAnchorChildName = "pump"`). The landmark is still a static point, read at
-            // the take's base pose where the pump is at rest; what moves during a reload is the
-            // HAND, and the third-person action clip carries that.
+            // the take's base pose. The carrier offsets the stock grip onto the moving
+            // fore-end after calibration and follows the action layer during the stroke.
             //
-            // RE-SEATED 5.70 cm BACK ALONG THE PUMP from the raw palm rule's
-            // (-0.016201, 0.024059, 0.379926), and the reason is the whole of this weapon's stage 2.
-            // The raw span is 0.43779 m; at the accepted world scale that is a 0.6796 m palm span
-            // and no two-handed hold on this body reaches it (measured: the left arm locks dead
-            // straight at 0.6383 and is 19 cm short at 0.6796). The authored hold's own palm span is
-            // 0.59215 m, so the seat is slid back until 0.38150 x 1.5523 == 0.59220 and the hand
-            // lands where the hold actually puts it. z = 0.3230 is still well inside the pump
-            // (0.1385 .. 0.6269), and its standoff to the mesh, 0.45 cm, is TIGHTER than the
-            // dominant seat's 0.69 cm.
+            // The raw palm rule's (-0.016201, 0.024059, 0.379926), slid 8.26 cm BACK along the
+            // pump and pulled to the dominant seat's 0.69 cm standoff (0.71 cm), so the model span
+            // 0.35620 m times the fixed scale 1.3195 equals the third-person carry's palm span,
+            // 0.47 m. The carry holds the pump shorter than the first-person hold (0.5922 m): the
+            // left arm then reaches with the gun carried forward, in front of the chest. z = 0.2960
+            // is inside the pump (0.1385 .. 0.6269), behind its wide forend (z 0.322 and up).
             HasSupportGrip = true,
-            SupportGripPosition = new Vector3(-0.016201f, 0.024059f, 0.322970f),
+            SupportGripPosition = new Vector3(-0.013414f, 0.032579f, 0.296001f),
 
             // A pump gun's right hand never leaves the grip; the LEFT hand works the pump and feeds
             // shells. Anchoring to hand.L would send the shotgun on the pump stroke.
             DominantHandCarries = true,
 
             // The span ORIENTS this weapon and must not SIZE it (§4.6.1, the X18 rule reached from
-            // the other direction). The Heavy Shotgun's world size is already accepted — the model
-            // is 0.885112 m long in this frame and ships at VisualLocalScale 1.5523, i.e. 1.3740 m.
-            // A span-solved scale would ship it at 0.886 m, 36 % short, and the 0.78-1.22 clamp
-            // cannot even reach the right answer. Declaring the authored size is what lets the
-            // re-seated support grip above do its job.
+            // the other direction). The model is 0.885112 m long in this frame and ships at
+            // VisualLocalScale 1.3195, i.e. 1.168 m; the span solve's 0.78-1.22 clamp cannot reach
+            // that scale. Declaring the size is what lets the support grip above sit on the pump at
+            // the carry's palm span.
             UsesFixedVisualScale = true,
-            FixedVisualScale = 1.5523f,
+            FixedVisualScale = 1.3195f,
 
             HasTriggerFace = false,
 
@@ -341,6 +341,9 @@ namespace Y4NGZUpgrades.Weapons
         internal const string ExtinguisherId = "extinguisher";
         internal const string CrowbarId = "crowbar";
         internal const string MacheteId = "machete";
+        internal const string GrenadeLauncherId = "grenade_launcher";
+        internal const string NetGunId = "net_gun";
+        internal const string RiotShieldId = "riot_shield";
 
         /// <summary>
         /// MX16A4. MEASURED 2026-07-29 against
@@ -501,11 +504,8 @@ namespace Y4NGZUpgrades.Weapons
             // palm-seat span is 0.38296 m — note this is the SEAT span, not the 0.3953 m IK-TARGET
             // span quoted in the validation doc.
             //
-            // What this does NOT fix: the authored left hand is an open cradle, not a wrap
-            // (closure 0.73-0.94 against the right hand's 0.50-0.55), so fingers 2-5 stay 7-10 cm
-            // off the wood either way. Closing them needs Y4NGZ_TP_Kar98K_Hold rebuilt, not a
-            // landmark edit. Do not chase it by moving this value further in — that trades the
-            // palm contact this fix buys for a fore-end driven through the hand.
+            // The authored left hand is an open cradle. SupportFingerPose curls the
+            // stock glove after seating, so this landmark can stay at the palm.
             HasSupportGrip = true,
             SupportGripPosition = new Vector3(-0.015454f, -0.048316f, 0.183041f),
 
@@ -1021,8 +1021,8 @@ namespace Y4NGZUpgrades.Weapons
         /// The frame is PROVEN before anything is derived on it: <c>R_wrist</c> in it comes back at
         /// (0.031895, -0.011018, -0.082567) against the shipped <c>WeaponVisuals</c> Revolver
         /// <c>GripPos</c> (0.0321, -0.0113, -0.0826) — 0.35 mm, which is that value's own rounding.
-        /// That value is a WRIST, though, and the carrier consumes a PALM SEAT, so the seats below
-        /// are the palm rule applied on top of it.
+        /// That value is a WRIST, though, and the carrier consumes a PALM SEAT, so the seat below
+        /// is the palm rule applied on top of it.
         /// </summary>
         internal static readonly WeaponLandmarks Revolver = new WeaponLandmarks
         {
@@ -1038,10 +1038,10 @@ namespace Y4NGZUpgrades.Weapons
             // so expressing it for a unit-scaled native root is arithmetic, not measurement.
             //
             // THE CONSTRUCTION IS PROVEN, NOT ASSERTED. Run against the HEAVY SHOTGUN's
-            // GripPos (0.0279, -0.0221, -0.0887) / GripEuler (7.4, 169.4, 301.8) at its
-            // VisualLocalScale 1.5523, it reproduces that weapon's shipped, accepted, in-game
-            // mount above to 0.00017 mm and 0.00065 deg — the residual is the rounding in the
-            // shipped 3-decimal euler. Same construction, this weapon's
+            // GripPos (0.0279, -0.0221, -0.0887) / GripEuler (7.4, 169.4, 301.8) at scale 1.5523,
+            // it reproduces the mount ApplyTransform gives that weapon at that scale to 0.00017 mm
+            // and 0.00065 deg — the residual is the rounding in the 3-decimal euler. Same
+            // construction, this weapon's
             // GripPos (0.0321, -0.0113, -0.0826) / GripEuler (0.6, 169.9, 303.4):
             //
             // Migrating WITHOUT these three would ship the world revolver at identity and at
@@ -1064,81 +1064,46 @@ namespace Y4NGZUpgrades.Weapons
             // do not invent either from bounds (#87).
             HasAimPoint = false,
 
-            // Anatomical palm seats, the 40 mm along-fingers / -10 mm into-palm construction every
-            // weapon in this table uses. Standoff to the triangle mesh: dominant 0.79 cm.
-            DominantGripPosition = new Vector3(0.017549f, -0.027088f, -0.047411f),
+            // The right palm seat the one-hand carry pins on hand.R's palm: the anatomical seat
+            // (0.017549, -0.027088, -0.047411), from the 40 mm along-fingers / -10 mm into-palm
+            // construction every weapon in this table uses (standoff to the triangle mesh 0.79 cm),
+            // less the (-0.008386, -0.017164, 0.001227) translation that seats the gun where the
+            // accepted third-person hold carries it.
+            DominantGripPosition = new Vector3(
+                0.02593500167131424f, -0.009923964738845826f,
+                -0.0486379899084568f),
             // Principal axis of the grip submesh, pointing down the backstrap.
             DominantGripAxis = new Vector3(0f, -0.873481f, 0.486858f),
             DominantGripRakeDegrees = 29.1f,
 
-            // A TWO-HANDED FIRST-PERSON GRIP ON A ONE-HANDED WEAPON, and the support hand CUPS the
-            // dominant hand rather than gripping the gun. Measured on the source rig's own
-            // fingertips against the revolver mesh at the base pose: the dominant hand is on the
-            // grip (0.02 .. 1.47 cm) while the support hand's thumb and index reach the weapon
-            // (2.17 / 2.32 cm) and its middle, ring and pinky sit 4.07 .. 4.74 cm off. That is a
-            // cup-and-saddle, and it is why the support finger gate on this weapon is scored
-            // against the SOURCE row rather than against the dominant hand's grip-wrapping numbers.
-            //
-            // The seat is real and it must ship: the carrier reads BOTH seats to solve the
-            // orientation, and HasSupportGrip = false is precisely what left the X18's and the
-            // Heavy Shotgun's world weapons unplaced. Its standoff is 1.67 cm.
-            HasSupportGrip = true,
-            SupportGripPosition = new Vector3(-0.015687f, -0.095114f, -0.042546f),
-
-            // The two hands are stacked on one 7.6 cm grip baseline — the SHORTEST in the whole
-            // set, shorter than the X18's 4.6 cm relative to the weapon's length. The 0.12 m
-            // long-gun default would make the carrier decline forever. Lowered on the X18's terms
-            // and only because this weapon also declares a fixed scale below: the guard exists to
-            // protect the SCALE solve on a short baseline, and there is no scale solve here. The
-            // rifles keep 0.12 m untouched.
-            MinimumGripSeparation = 0.035f,
-
-            // THE SPAN ORIENTS THIS WEAPON AND MUST NOT SIZE IT (§4.6.1, the X18 rule). Measured:
-            // the palm span the authored hold produces on the body is 0.13707 m against a model
-            // span of 0.07587 m, so a span-SOLVED scale would be 1.8065 and would ship a 0.6882 m
-            // revolver — 25 % longer than the size Lawson playtested and accepted on 2026-07-09.
-            //
-            // THE FIXED SCALE IS DERIVED, AND IT PRESERVES THAT ACCEPTED SIZE EXACTLY. This weapon
-            // has never had a landmark row, so its world size comes from WeaponVisuals' legacy
-            // bounds fit, which makes the shipped world longest axis exactly
-            // vanWorldLongest * WorldSizeFraction, independent of the model:
+            // THE FIXED SCALE IS DERIVED, AND IT PRESERVES THE ACCEPTED WORLD SIZE EXACTLY. The
+            // world size comes from WeaponVisuals' legacy bounds fit, which makes the shipped world
+            // longest axis exactly vanWorldLongest * WorldSizeFraction, independent of the model:
             //     accepted world longest = 1.3740 * 0.4    = 0.54960 m
             //     model longest (gun-local bounds z)       = 0.380955 m
             //     FixedVisualScale = 0.54960 / 0.380955    = 1.4427
-            // (1.3740 m is the same vanWorldLongest the Heavy Shotgun's VisualLocalScale 1.5523
-            // was chosen to reproduce when it left this path at WorldSizeFraction 1.0.) Declaring
+            // (1.3740 m is vanWorldLongest, the vanilla shotgun's world length; this path ships at
+            // WorldSizeFraction 0.4.) Declaring
             // it changes no pixel of the shipped weapon; it moves the number from a runtime fit the
-            // carrier cannot see into a landmark the carrier can.
-            //
-            // DIAL, measured (Y4NGZRevolverThirdPersonContactProbe.MeasureAtVisualScale, exact
-            // triangle-mesh distances in cm) if a live verdict wants the weapon larger. Bore yaw is
-            // bit-identical (0.00 deg) at every row, because scale is applied about the pinned
-            // dominant grip:
-            //     scale    world     sup palm   dom palm   sup residual
-            //     1.2000   0.4571 m    6.48       0.95        0.0460
-            //     1.4427   0.5496 m    5.07       1.14        0.0276   SHIPS (accepted size)
-            //     1.7000   0.6476 m    3.60       1.35        0.0081
-            //     2.0000   0.7619 m    2.06       1.58        0.0147
+            // carrier cannot see into a landmark the carrier can. A one-hand carry has no span to
+            // size from, so this is the carrier's only scale.
             UsesFixedVisualScale = true,
             FixedVisualScale = 1.4427f,
 
-            // The right hand holds the grip through fire and reload; the LEFT hand cups it and
-            // leaves to work the reload. Anchor to the hand that never leaves.
+            // The right hand holds the grip throughout; the left hangs free and joins only to work
+            // the reload. Anchor to the hand that never leaves.
             DominantHandCarries = true,
 
-            // THE SOLVE RESIDUAL, MOVED ONTO THE SUPPORT HAND (#474, Lawson's 2026-09-28 decision 1:
-            // keep the two-handed cup, tune it with an offset). The fixed scale above leaves the
-            // model span at 0.075867 * 1.4427 = 0.109453 m against the authored 0.13707 m palm span,
-            // so the support palm sits 0.027616 m past the model's support seat along the grip line
-            // — the logged supportResidual=0.0276m (2026-09-28 playtest) and the "support hand below
-            // the frame" in that video. In this frame that residual is
-            //     unit(SupportGripPosition - DominantGripPosition) = (-0.438081, -0.896645, 0.064125)
-            //     * 0.027616 / 1.4427                               = (-0.008386, -0.017164, 0.001227)
-            // and translating the model by it lands the support seat on the left palm (residual
-            // ~0). The cost is the same 2.76 cm on the dominant seat, mostly up the grip toward the
-            // frame; the calibration line prints both residuals. Any fraction f of this vector
-            // splits it as support (1 - f) * 2.76 cm / dominant f * 2.76 cm.
-            ThirdPersonOffsetPosition = new Vector3(-0.008386f, -0.017164f, 0.001227f),
+            // One-hand carry: the revolver's rotation in hand.R (x, y, z, w), calibrated from the
+            // native ShotgunHold at time zero. The carrier applies it as hand.R.rotation *
+            // OneHandAnchorRotation and seats DominantGripPosition, the right palm seat above, on
+            // hand.R's palm; ThirdPersonOffsetPosition/Euler are not applied on this path. No
+            // support seat: the reload's authored left-arm curves bring the left hand to the gun,
+            // and the carrier never solves it.
+            OneHandedCarry = true,
+            OneHandAnchorRotation = new Quaternion(
+                -0.42381639366111706f, -0.3227610331361679f,
+                -0.5035152345675296f, 0.6802028485791277f),
 
             HasTriggerFace = false,
 
@@ -1299,6 +1264,126 @@ namespace Y4NGZUpgrades.Weapons
                 new Vector3(0.188041f, 0.257809f, 1.114675f)),
         };
 
+        /// <summary>
+        /// MGL-6 Grenade Launcher, measured from the painted <c>BA_GrenadeLauncher_World.fbx</c>
+        /// (+Z bore, +Y up, +X right, origin at the rear pistol grip four-finger center).
+        /// </summary>
+        internal static readonly WeaponLandmarks GrenadeLauncher = new WeaponLandmarks
+        {
+            ConfigId = GrenadeLauncherId,
+            VisualRootName = "BA_GrenadeLauncher_World",
+            VisualLocalPosition = Vector3.zero,
+            VisualLocalEuler = Vector3.zero,
+            VisualLocalScale = 1f,
+
+            MuzzlePosition = new Vector3(0f, 0.106730f, 0.585418f),
+            MuzzleForward = Vector3.forward,
+
+            HasAimPoint = true,
+            AimPointPosition = new Vector3(0f, 0.207340f, 0.173439f),
+
+            DominantGripPosition = Vector3.zero,
+            DominantGripAxis = new Vector3(0f, -0.906308f, -0.422618f),
+            DominantGripRakeDegrees = 25f,
+
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(0f, -0.006443f, 0.409395f),
+            DominantHandCarries = true,
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            HasTriggerFace = true,
+            TriggerFacePosition = new Vector3(0f, 0.043908f, 0.072659f),
+
+            ModelBounds = new Bounds(
+                new Vector3(0f, 0.084121f, 0.273714f),
+                new Vector3(0.176652f, 0.270339f, 0.623407f)),
+        };
+
+        /// <summary>
+        /// Pneumatic Net Gun, measured from the painted <c>BA_NetGun_World.fbx</c> (+Z bore, +Y up,
+        /// +X right, origin at the rear pistol grip four-finger center <c>NG_GripRight</c>). The
+        /// muzzle and support grip are its <c>NG_Muzzle</c> and <c>NG_GripLeft</c> empties; the
+        /// CO2 canister on the left makes the bounds lopsided in X.
+        /// </summary>
+        internal static readonly WeaponLandmarks NetGun = new WeaponLandmarks
+        {
+            ConfigId = NetGunId,
+            VisualRootName = "BA_NetGun_World",
+            VisualLocalPosition = Vector3.zero,
+            VisualLocalEuler = Vector3.zero,
+            VisualLocalScale = 1f,
+
+            MuzzlePosition = new Vector3(0f, 0.105000f, 0.546000f),
+            MuzzleForward = Vector3.forward,
+
+            HasAimPoint = true,
+            AimPointPosition = new Vector3(0f, 0.175000f, 0.150000f),
+
+            DominantGripPosition = Vector3.zero,
+            DominantGripAxis = new Vector3(0f, -0.939693f, -0.342020f),
+            DominantGripRakeDegrees = 20f,
+
+            HasSupportGrip = true,
+            SupportGripPosition = new Vector3(0f, -0.008000f, 0.335000f),
+            DominantHandCarries = true,
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1f,
+
+            HasTriggerFace = true,
+            TriggerFacePosition = new Vector3(0f, 0.032000f, 0.062000f),
+
+            ModelBounds = new Bounds(
+                new Vector3(-0.019102f, 0.052441f, 0.233000f),
+                new Vector3(0.229826f, 0.296739f, 0.636000f)),
+        };
+
+        /// <summary>
+        /// Riot Shield, measured folded from the painted <c>BA_RiotShield_World.fbx</c> (+Z away
+        /// from the bearer, +Y up, +X right, origin at the right-hand grip <c>RS_GripRight</c>). Its
+        /// plates expand to 0.92 x 1.19 m around the same origin while braced; the bounds, and so the
+        /// pickup box, stay folded. The muzzle and aim point sit on the clear pane, 8.5 mm behind the
+        /// front of the viewport bezel. MuzzleForward = +Y
+        /// (top of shield) so face-down resting rotation (90,0,0) aligns with FloorYOffset = 270.
+        /// The world model is drawn at the first-person prop's in-game size, 1.3878: the manifest
+        /// mount 1.237295 on hand.R times the body's hand.R lossy scale 1.12163, the ruler the
+        /// Portal Gun uses. In the world it is 0.76 x 1.11 m folded and 1.28 x 1.65 m expanded,
+        /// the size <c>RiotShieldRules.ModelWorldScale</c> sizes the blocking box from.
+        /// </summary>
+        internal static readonly WeaponLandmarks RiotShield = new WeaponLandmarks
+        {
+            ConfigId = RiotShieldId,
+            VisualRootName = "BA_RiotShield_World",
+            VisualLocalPosition = Vector3.zero,
+            VisualLocalEuler = Vector3.zero,
+            VisualLocalScale = 1.3878f,
+
+            MuzzlePosition = new Vector3(0f, 0.230000f, 0.127000f),
+            MuzzleForward = Vector3.up,
+
+            HasAimPoint = true,
+            AimPointPosition = new Vector3(0f, 0.230000f, 0.124000f),
+
+            DominantGripPosition = Vector3.zero,
+            DominantGripAxis = Vector3.down,
+            DominantGripRakeDegrees = 0f,
+
+            HasSupportGrip = false,
+            DominantHandCarries = true,
+            OneHandedCarry = true,
+            // Hand.R-local orientation from ba-riotshield-livebody.manifest.json Euler (300.37, 347.31, 287.47).
+            OneHandAnchorRotation = new Quaternion(0.341730f, 0.369639f, 0.554370f, -0.662768f),
+            UsesFixedVisualScale = true,
+            FixedVisualScale = 1.3878f,
+            CancelsSpineLook = true,
+
+            HasTriggerFace = false,
+
+            ModelBounds = new Bounds(
+                new Vector3(0f, -0.040000f, 0.060750f),
+                new Vector3(0.550000f, 0.800000f, 0.149500f)),
+        };
+
         internal static WeaponLandmarks ById(string id)
         {
             if (string.Equals(id, RevolverId, StringComparison.Ordinal))
@@ -1323,6 +1408,12 @@ namespace Y4NGZUpgrades.Weapons
                 return Crowbar;
             if (string.Equals(id, MacheteId, StringComparison.Ordinal))
                 return Machete;
+            if (string.Equals(id, GrenadeLauncherId, StringComparison.Ordinal))
+                return GrenadeLauncher;
+            if (string.Equals(id, NetGunId, StringComparison.Ordinal))
+                return NetGun;
+            if (string.Equals(id, RiotShieldId, StringComparison.Ordinal))
+                return RiotShield;
             if (string.Equals(id, HeavyShotgunId, StringComparison.Ordinal))
                 return HeavyShotgun;
             for (int i = 0; i < Externals.Count; i++)

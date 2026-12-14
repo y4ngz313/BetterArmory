@@ -16,13 +16,17 @@ using BetterArmory.Interactive;
 namespace Y4NGZUpgrades.Weapons.Patches
 {
     /// <summary>
-    /// Persistent-reserve throwable input, temporary held-item stow/restore, retargeted throw
-    /// presentation, and server-authoritative projectile synchronization for both throwables.
+    /// Throwable input from the persistent reserve or from a held throwable item, temporary
+    /// held-item stow/restore, retargeted throw presentation, and server-authoritative projectile
+    /// synchronization for every throwable.
     ///
     /// The throw control ("[Y4NGZ] Throw Throwable" in Change Keybinds, default F) throws one of the ACTIVE throwable while
     /// holding anything; <see cref="ThrowableSelector"/> picks that kind and the Switch Throwable
-    /// control cycles it (#543). Every throw message carries the kind. The host's ticket keeps the
-    /// kind of the start request and spawns that kind on release, whatever the release names: a
+    /// control cycles it (#543). While '[Storage] Mode' keeps throwables as inventory items
+    /// (<see cref="AmmoStorage.ThrowablesInInventory"/>) both controls rest, and the item use (left
+    /// click) throws the held throwable item itself (<see cref="TryBeginItemThrow"/>). Every throw
+    /// message carries the kind. The host's ticket keeps the
+    /// kind of the start request and accepts only a matching release for a
     /// <see cref="HandGrenadeProjectile"/> (fuse, then the grenade-only detonation broadcast) or a
     /// <see cref="MolotovProjectile"/> (bursts on contact into a host-owned
     /// <see cref="MolotovFirePools"/> pool). Each kind has its own retargeted throw pack, arm sound
@@ -52,10 +56,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private const int ReleasePayloadSize = StartPayloadSize + sizeof(float) * 6;
 
         private const string StowReason = "grenade-throw";
-        // Timing, the hold and every budget live in ThrowHoldRules. The janitor reaps a throw at its
-        // LocalDeadlineSeconds, which sits above the longest held throw and below the stow's own
-        // StowTimeoutSeconds: a stow reaped before its owner restores the item while the throw still
-        // believes it owns the hands. verification/ThrowHoldRulesChecks holds both bounds.
+        // Vanilla's item use (left click): an item throw's hold reads its bound controls.
+        private const string ItemUseActionName = "ActivateItem";
         private const float MaxReleasePositionError = 3f;
 
         private const string VanillaThrowState = "PullGrenadePin";
@@ -79,6 +81,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
             "DiscardHeldObject",
         };
 
+        private static readonly ThrowReleaseReceipts OwnerReceipts = new ThrowReleaseReceipts();
         private static LocalThrow _activeThrow;
 
         private static bool _keyWasDown;
@@ -112,9 +115,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
             Y4NGZPersistentRunner.Ensure();
             RegisterNetworkHandlers();
             EnsurePacksRegistered();
-            // Late join (#543): the molotov handlers registered just above, so the host's answer
+            // Late join (#543): the throwable handlers registered just above, so the host's answer
             // always lands. A no-op on the host.
             MolotovNet.RequestSnapshotFromHost();
+            FlareNet.RequestSnapshotFromHost();
+            CryoNet.RequestSnapshotFromHost();
         }
 
         // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
@@ -127,9 +132,12 @@ namespace Y4NGZUpgrades.Weapons.Patches
             _localThrowActive = false;
             _nextThrowId = 1u;
             ServerTickets.Clear();
+            OwnerReceipts.Clear();
             ClearRemotePresentations();
             HandGrenadeProjectile.DestroyAllActive();
             MolotovFirePools.ClearAll("round-start");
+            FlareWorldManager.ClearAll("round-start");
+            CryoIcePools.ClearAll("round-start");
             RegisterNetworkHandlers();
             EnsurePacksRegistered();
         }
@@ -138,9 +146,24 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             ForceCleanup("round-end", janitorForced: true);
             ServerTickets.Clear();
+            OwnerReceipts.Clear();
             ClearRemotePresentations();
             HandGrenadeProjectile.DestroyAllActive();
             MolotovFirePools.ClearAll("round-end");
+            FlareWorldManager.ClearAll("round-end");
+            CryoIcePools.ClearAll("round-end");
+        }
+
+        internal static void OnShipLeft()
+        {
+            ForceCleanup("ship-left", janitorForced: true);
+            ServerTickets.Clear();
+            OwnerReceipts.Clear();
+            ClearRemotePresentations();
+            HandGrenadeProjectile.DestroyAllActive();
+            MolotovFirePools.ClearAll("ship-left");
+            FlareWorldManager.ClearAll("ship-left");
+            CryoIcePools.ClearAll("ship-left");
         }
 
         internal static void OnDisconnected()
@@ -148,13 +171,18 @@ namespace Y4NGZUpgrades.Weapons.Patches
             ForceCleanup("disconnect", janitorForced: true);
             Latch.Disarm();
             MolotovNet.Reset();
+            FlareNet.Reset();
+            CryoNet.Reset();
             GrenadePack.Reset();
             MolotovPack.Reset();
             _localThrowActive = false;
             ServerTickets.Clear();
+            OwnerReceipts.Clear();
             ClearRemotePresentations();
             HandGrenadeProjectile.DestroyAllActive();
             MolotovFirePools.ClearAll("disconnect");
+            FlareWorldManager.ClearAll("disconnect");
+            CryoIcePools.ClearAll("disconnect");
             ThrowableSelector.ForgetLastPass();
         }
 
@@ -167,6 +195,12 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 return;
             }
+
+            // Throwables kept as inventory items are thrown from the hand with the item use
+            // (TryBeginItemThrow): the selector, the switch key and the throw key rest, and the
+            // persisted kind, which is the reserve's, is never read.
+            if (AmmoStorage.ThrowablesInInventory)
+                return;
 
             // Before the throw edge: a kind emptied by the last throw has already advanced, and a
             // switch pressed in the same frame as the throw key throws the newly chosen kind.
@@ -182,8 +216,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// The throw action's raw held state, read by the start edge and by the running throw's hold;
-        /// false while the action does not exist, has no binding, or cannot be read.
+        /// The reserve throw's start edge. The running throw tracks the initiating control.
         /// </summary>
         private static bool ReadThrowKeyDown()
         {
@@ -196,6 +229,41 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 return false;
             }
+        }
+
+        /// <summary>
+        /// An item throw's hold: whether a control bound to vanilla's item use is down, rebinds
+        /// included. The throw disables that action from its start to its end, and a disabled action
+        /// never reads as pressed, so the bound controls are read straight off their devices. Nothing
+        /// is enabled for the read, so no end path (cleanup, janitor, round or disconnect reset) has
+        /// anything to give back. False while the action is missing or cannot be read.
+        /// </summary>
+        private static bool ReadItemUseDown(InputAction action)
+        {
+            if (action == null)
+                return false;
+            try
+            {
+                var controls = action.controls;
+                for (int i = 0; i < controls.Count; i++)
+                {
+                    if (controls[i].IsPressed())
+                        return true;
+                }
+                return false;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        /// <summary>Vanilla's item use on the asset its input runs on (PlayerControllerB.OnEnable
+        /// subscribes ActivateItem there), resolved once per item throw; null while it is missing.</summary>
+        private static InputAction FindItemUseAction()
+        {
+            InputActionAsset actions = InputSystem.actions;
+            return actions != null ? actions.FindAction(ItemUseActionName, false) : null;
         }
 
         /// <summary>
@@ -228,9 +296,52 @@ namespace Y4NGZUpgrades.Weapons.Patches
             // Active is normalised, so its reserve is empty only when every throwable's is.
             ThrowableKind kind = ThrowableSelector.Active;
             if (!ThrowableSelector.TryGetAmmoType(kind, out WeaponAmmoType ammo) ||
-                !AmmoReserve.TryConsume(ammo, 1))
+                !AmmoStorage.TryConsume(ammo, 1))
                 return;
 
+            AmmoReserveData source = AmmoReserve.Resolved;
+            BeginLocalThrow(player, kind, WeaponHolderReconciliation.SelectedItem(player), sourceBox: null,
+                refund: () => AmmoReserve.ReturnUnspentTo(source, ammo, 1));
+        }
+
+        /// <summary>
+        /// The item use on a held throwable item while throwables are inventory items
+        /// (<see cref="AmmoStorage.ThrowablesInInventory"/>): throws that item. Nothing is taken at the
+        /// start. Only the host takes the charge as it accepts the
+        /// release (<see cref="AcceptRelease"/>), removing the item with its last one; a throw
+        /// cancelled before its release leaves the item whole. The hold follows the item use
+        /// (<see cref="ReadItemUseDown"/>), and the item leaving the selected slot before the release
+        /// cancels the throw (<see cref="ReasonToCancelBeforeRelease"/>), so a throw never leaves from
+        /// an item the player no longer has.
+        /// </summary>
+        internal static void TryBeginItemThrow(PlayerControllerB player, GrabbableObject item, AmmoPickupItem box)
+        {
+            // One local throw at a time. Every throw turns the item use off, but finishing a key
+            // rebind in the game's settings turns every action back on, and without the stow the
+            // item stays in hand.
+            if (_localThrowActive ||
+                box.RoundsLeft <= 0 ||
+                !ThrowableSelector.TryGetKind(box.Config.AmmoType, out ThrowableKind kind) ||
+                !ThrowableSelector.CanUseThrowableInput(player))
+            {
+                return;
+            }
+
+            BeginLocalThrow(player, kind, item, box);
+        }
+
+        /// <param name="sourceBox">The throwable item's box for an item throw; null for a reserve throw.</param>
+        private static void BeginLocalThrow(
+            PlayerControllerB player,
+            ThrowableKind kind,
+            GrabbableObject slotItem,
+            AmmoPickupItem sourceBox,
+            Action refund = null)
+        {
+            bool fromItem = sourceBox != null;
+            // Capture the initiating control before stow disables the action. Disabled actions
+            // can lose their activeControl, and another binding must not prolong this hold.
+            InputAction useAction = fromItem ? FindItemUseAction() : Plugin.Keybinds?.Throw;
             // Registered before the routine starts: StartCoroutine runs the body up to the first
             // yield synchronously, and the janitor must already own the state by then. The timing is
             // resolved once here, so the routine and the deadline agree on it.
@@ -244,7 +355,12 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 Timing = timing,
                 Machine = ThrowHoldMachine.Start(),
                 ItemSlot = player.currentItemSlot,
-                SlotItem = WeaponHolderReconciliation.SelectedItem(player),
+                SlotItem = slotItem,
+                FromItem = fromItem,
+                SourceBox = sourceBox,
+                Refund = refund,
+                UseAction = useAction,
+                HeldControl = useAction?.activeControl,
                 DeadlineAt = Time.time + ThrowHoldRules.LocalDeadlineSeconds(timing),
             };
             _activeThrow = state;
@@ -254,8 +370,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
             NotifyArmOwner(player, active: true);
 
             Plugin.Log?.LogInfo(
-                $"[Grenade] throw {state.ThrowId} begin ({kind}, ready {timing.Ready:F3} s, release " +
-                $"{timing.Release:F3} s) for {DescribePlayer(player)}; held item '{DescribeHeldItem(player)}'.");
+                $"[Grenade] throw {state.ThrowId} begin ({kind}{(fromItem ? ", from the held item" : string.Empty)}, " +
+                $"ready {timing.Ready:F3} s, release {timing.Release:F3} s) for {DescribePlayer(player)}; " +
+                $"held item '{DescribeHeldItem(player)}'.");
 
             state.Routine = Y4NGZPersistentRunner.Run(LocalThrowRoutine(state));
             if (state.Routine == null && !state.Cleaned)
@@ -269,24 +386,29 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             PlayerControllerB player = state.Player;
 
-            // The stow owns the item-input suppression. Empty hands decline a stow, so the
-            // local fallback still covers scroll-to-equip during the throw.
-            state.Stow = HeldItemStowService.Begin(
-                player,
-                StowReason,
-                ThrowHoldRules.StowTimeoutSeconds,
-                disableItemActions: true,
-                force: true,
-                silent: true);
+            // A hotbar throw starts in the existing grip. Pocketing the pickup here
+            // would lower the glove and leave a gap before the animation acquires it.
+            // Reserve throws still put away whatever unrelated item is selected.
+            if (!state.FromItem)
+            {
+                state.Stow = HeldItemStowService.Begin(
+                    player,
+                    StowReason,
+                    ThrowHoldRules.StowTimeoutSeconds,
+                    disableItemActions: true,
+                    force: true,
+                    silent: true);
+            }
             bool stowed = state.Stow.IsActive;
             state.DisabledActions = stowed ? null : DisableItemActions();
             Plugin.Log?.LogInfo(
                 $"[Grenade] throw {state.ThrowId} input suppression: " +
-                (stowed
+                (state.DisabledActions == null
                     ? (HeldItemStowService.SilentStowSupported
                         ? "silent held-item stow."
                         : "held-item stow (pocket sound: Y4NGZUpgrades predates #608).")
-                    : $"local action disable ({state.DisabledActions.Count} actions)."));
+                    : $"local action disable ({state.DisabledActions.Count} actions)" +
+                      (stowed ? " under the held-item stow." : ".")));
 
             // The finally is the fast path only. Every restoration it performs is idempotent and
             // is also performed by the janitor, because an abandoned iterator never reaches here
@@ -297,21 +419,25 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 state.StartSent = true;
 
                 // One hold-machine tick per frame: the clip starts after the stow, a held key keeps
-                // the ready pose (at most ThrowHoldRules.MaxHoldSeconds) and letting go throws.
+                // the ready pose until key-up. A missing device cancels instead of faking key-up.
                 while (true)
                 {
                     yield return null;
                     if (!TryContinueThrow(state))
                         yield break;
 
-                    ThrowHoldEvents events = state.Machine.Tick(
-                        Time.deltaTime,
-                        ReadThrowKeyDown(),
-                        state.Timing);
+                    if (!state.Machine.KeyReleased && state.HeldControl != null && !state.HeldControl.device.added)
+                    {
+                        state.EndReason = "input device disconnected";
+                        yield break;
+                    }
+                    bool down = !state.Machine.KeyReleased && (state.HeldControl != null
+                        ? state.HeldControl.IsPressed()
+                        : ReadItemUseDown(state.UseAction));
+                    ThrowHoldEvents events = state.Machine.Tick(Time.deltaTime, down, state.Timing);
                     if (!HandleThrowEvents(state, events))
                         yield break;
-                    // Grenade only: the molotov's controller loops its own Hold clip.
-                    if (state.Kind == ThrowableKind.Grenade && state.Machine.Phase == ThrowHoldPhase.Holding)
+                    if (!ThrowableBodyThrowRules.UsesLighter(state.Kind) && state.Machine.Phase == ThrowHoldPhase.Holding)
                         PinArms(state);
                 }
             }
@@ -330,30 +456,47 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             PlayerControllerB player = state.Player;
             if (state.BodyPresentation != null && !state.BodyPresentation.Tick())
+            {
                 state.BodyPresentation = null;
+                if (state.FromItem && !state.ReleaseRequested)
+                    RestorePickup(ref state.HiddenPickup);
+            }
+            state.Draw?.Tick();
             if ((events & ThrowHoldEvents.ClipStart) != 0)
+            {
+                if (state.FromItem)
+                    state.Draw = HeldThrowableDraw.Capture(state.SlotItem);
+                else if (!state.Stow.IsActive)
+                    state.HiddenPickup = HideSelectedPickup(player);
                 StartThrowClip(state);
+            }
             if ((events & ThrowHoldEvents.Lighter) != 0)
                 PlayThrowableSound(player, MolotovContentAssets.LoadLighterSound());
             if ((events & ThrowHoldEvents.Ignite) != 0)
             {
-                PlayThrowableSound(player, ArmSoundFor(state.Kind));
+                PlayArmSound(player, state.Kind);
                 state.BodyPresentation?.Ignite();
+                if (state.HandFlare != null)
+                    FlareContentAssets.IgniteInHand(state.HandFlare);
             }
             if ((events & ThrowHoldEvents.EnterHold) != 0)
             {
                 Plugin.Log?.LogInfo($"[Grenade] throw {state.ThrowId} holding at the ready pose.");
-                if (state.Kind == ThrowableKind.Grenade)
+                if (!ThrowableBodyThrowRules.UsesLighter(state.Kind))
                     CaptureArmsPin(state);
+            }
+            if ((events & ThrowHoldEvents.Renew) != 0)
+            {
+                // Only a host echo extends the owner's deadline, never the send itself.
+                SendStartRequest(state.PlayerNetworkObjectId, state.ThrowId, state.Kind);
             }
             if ((events & ThrowHoldEvents.ExitHold) != 0)
             {
                 state.PinLayer = -1;
                 Plugin.Log?.LogInfo(
-                    $"[Grenade] throw {state.ThrowId} hold ended after {state.Machine.HoldElapsed:F2} s" +
-                    (state.Machine.ReleasedByCap ? " (hold cap)." : "."));
+                    $"[Grenade] throw {state.ThrowId} hold ended after {state.Machine.HoldElapsed:F2} s.");
             }
-            if (state.Kind == ThrowableKind.Molotov &&
+            if (ThrowableBodyThrowRules.UsesLighter(state.Kind) &&
                 !state.ThrowTriggerSent &&
                 ThrowHoldRules.LeavesHoldDecision(events, state.Machine))
             {
@@ -369,12 +512,27 @@ namespace Y4NGZUpgrades.Weapons.Patches
             }
             if ((events & ThrowHoldEvents.Release) != 0)
             {
+                if (!state.StartConfirmed)
+                {
+                    state.EndReason = "no host confirmation for throw start";
+                    return false;
+                }
+                if (state.FromItem && (state.SlotItem == null || state.SourceBox == null || state.SourceBox.RoundsLeft < 1))
+                {
+                    state.EndReason = "the throwable item has no charge left";
+                    return false;
+                }
                 ResolveReleasePose(player, out Vector3 position, out Vector3 direction);
+                state.ReleaseRequested = true;
+                OwnerReceipts.Request(state.ThrowId, state.PlayerNetworkObjectId, (byte)state.Kind, state.Refund);
                 ReleaseLocalThrow(player.NetworkObjectId, state.ThrowId, state.Kind, position, direction);
-                state.Released = true;
+                if (state.Rejected)
+                    return false;
+                if (state.FromItem && state.HiddenPickup == null)
+                    state.HiddenPickup = HideSelectedPickup(player);
                 HideHandProp(state);
                 Plugin.Log?.LogInfo(
-                    $"[Grenade] throw {state.ThrowId} released at {position.ToString("F2")}.");
+                    $"[Grenade] throw {state.ThrowId} release requested at {position.ToString("F2")}.");
                 state.BodyPresentation?.LetGo(position);
                 if (state.BodyGesture)
                 {
@@ -388,6 +546,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 state.FinishPending = true;
             if (state.FinishPending)
             {
+                // Keep ownership until host confirmation. The last acknowledged Start's
+                // deadline still bounds a lost response even when the clip has finished.
+                if (!state.Released)
+                    return true;
+
                 // A body-gesture throw keeps the stow and the throw's ownership until its body throw
                 // has played out, as a remote observer's does: the third-person pack's Throw
                 // (ThrowClipSeconds) or vanilla PullGrenadePin (RemoteRestoreSeconds), measured from
@@ -414,16 +577,39 @@ namespace Y4NGZUpgrades.Weapons.Patches
             // throwable's third-person pack (#675 W8-T), else vanilla PullGrenadePin at the release;
             // with no first-person handle the hold machine alone drives the throw: no trigger,
             // first-person lighter, arms pin or exit fade is attempted (each is handle-gated).
-            if (ArmVisibilityOwner.DecideFor(player).ThrowUsesBodyGesture)
+            bool useBody = ArmVisibilityOwner.DecideFor(player).ThrowUsesBodyGesture;
+            if (!useBody && state.Draw != null)
+                state.Draw.CaptureArm(FindChildRecursive(player.playerModelArmsMetarig, "hand.R",
+                    StringComparison.OrdinalIgnoreCase), player.gameplayCamera?.transform);
+            if (useBody)
             {
                 state.BodyGesture = true;
                 StartBodyPresentation(state, "DebugTools third person");
             }
-            else if (TryPlayRetargetedThrow(player, state.Kind, out InteractionAnimationHandle handle))
+            else if (TryPlayRetargetedThrow(player, state.Kind, state.FromItem, out InteractionAnimationHandle handle))
             {
                 state.InteractionHandle = handle;
-                if (state.Kind == ThrowableKind.Molotov)
+                Transform anchor = FindHandProp(state);
+                Transform visual = anchor;
+                if (ThrowableBodyThrowRules.UsesLighter(state.Kind))
+                {
+                    if (state.Kind == ThrowableKind.Flare)
+                    {
+                        visual = ThrowableThirdPersonPresentation.ReplaceBottleWithFlare(anchor);
+                        state.HandFlare = visual;
+                    }
+                    else
+                        ThrowableThirdPersonPresentation.MatchBottleSize(anchor);
                     state.LighterProp = MountLighter(player);
+                }
+                else if (state.Kind == ThrowableKind.CryoGrenade)
+                    visual = ThrowableThirdPersonPresentation.ReplaceGrenadeWithCryo(anchor);
+                if (state.FromItem && visual != null)
+                {
+                    state.Draw?.Begin(anchor, visual);
+                    state.Draw?.BlendArm(handle);
+                    state.HiddenPickup = HideSelectedPickup(player);
+                }
                 Plugin.Log?.LogInfo(
                     $"[Grenade] throw {state.ThrowId} animation path: retargeted.");
             }
@@ -436,7 +622,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
             // A grenade without an authored ignite beat sounds its pin as the clip starts.
             if (state.Timing.Ignite <= 0f)
-                PlayThrowableSound(player, ArmSoundFor(state.Kind));
+                PlayArmSound(player, state.Kind);
         }
 
         /// <summary>
@@ -447,6 +633,19 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static void StartBodyPresentation(LocalThrow state, string why)
         {
             state.BodyPresentation = ThrowableThirdPersonPresentation.TryStart(state.Player, state.Kind, out string reason);
+            if (state.Kind == ThrowableKind.Flare && state.Machine.IgniteFired)
+                state.BodyPresentation?.Ignite();
+            if (state.FromItem)
+            {
+                Transform prop = state.BodyPresentation?.HandProp;
+                if (prop != null)
+                {
+                    state.Draw?.Begin(prop, prop);
+                    state.HiddenPickup ??= HideSelectedPickup(state.Player);
+                }
+                else
+                    RestorePickup(ref state.HiddenPickup);
+            }
             Plugin.Log?.LogInfo(state.BodyPresentation != null
                 ? $"[Grenade] throw {state.ThrowId} animation path: third-person pack ({why})."
                 : $"[Grenade] throw {state.ThrowId} animation path: vanilla PullGrenadePin ({why}; third-person pack: {reason}).");
@@ -496,9 +695,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static void HandThrowToBodyGesture(LocalThrow state)
         {
             HideHandProp(state);
-            if (state.LighterProp != null)
-                UnityEngine.Object.Destroy(state.LighterProp);
-            state.LighterProp = null;
+            RemoveLighter(state);
 
             LCInteractionAnimationAPI.TryStopInteraction(
                 state.InteractionHandle,
@@ -506,12 +703,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
             state.InteractionHandle = InteractionAnimationHandle.Empty;
             state.PinLayer = -1;
             state.BodyGesture = true;
-            if (state.Released)
+            if (state.ReleaseRequested)
             {
                 Plugin.Log?.LogInfo(
                     $"[Grenade] throw {state.ThrowId} animation path: first-person pack handed to the body after the release (DebugTools third person).");
                 return;
             }
+            state.Draw = null;
             StartBodyPresentation(state, "first-person pack handed over, DebugTools third person");
         }
 
@@ -595,18 +793,53 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         // The pack's manifest is registered with no prop release, so the library keeps the hand
         // prop until the session stops; the throw hides it as the throwable leaves the hand.
-        private static void HideHandProp(LocalThrow state)
+        private static Transform FindHandProp(LocalThrow state)
         {
             string name = PackFor(state.Kind).PropInstanceName;
             if (!state.InteractionHandle.IsValid || string.IsNullOrEmpty(name) || state.Player == null)
-                return;
-            Transform prop = FindChildRecursive(state.Player.playerModelArmsMetarig, name, StringComparison.Ordinal);
+                return null;
+            return FindChildRecursive(state.Player.playerModelArmsMetarig, name, StringComparison.Ordinal);
+        }
+
+        private static void HideHandProp(LocalThrow state)
+        {
+            HideHandFlare(state);
+            Transform prop = FindHandProp(state);
             if (prop != null)
                 prop.gameObject.SetActive(false);
         }
 
-        // The library no longer ends the session at the clip's end (its manifest duration covers a
-        // full hold), so the throw starts the exit fade itself; Cleanup still stops the session.
+        // The actual pickup remains selected while its mounted copy takes over.
+        // Do not pocket it, touch the slot, or write enabled:
+        // vanilla can still switch, drop, or hide the item while a throw is in flight.
+        private static MeshRenderer[] HideSelectedPickup(PlayerControllerB player)
+        {
+            GrabbableObject item = WeaponHolderReconciliation.SelectedItem(player);
+            if (item == null || item.GetComponent<AmmoPickupItem>() == null)
+                return null;
+
+            MeshRenderer[] renderers = item.GetComponentsInChildren<MeshRenderer>(true);
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (renderers[i].forceRenderingOff)
+                    renderers[i] = null;
+                else
+                    renderers[i].forceRenderingOff = true;
+            }
+            return renderers;
+        }
+
+        private static void RestorePickup(ref MeshRenderer[] renderers)
+        {
+            if (renderers == null)
+                return;
+            foreach (MeshRenderer renderer in renderers)
+                if (renderer != null)
+                    renderer.forceRenderingOff = false;
+            renderers = null;
+        }
+
+        // An explicit session has no wall-clock end. Start the exit fade here and stop in Cleanup.
         private static void BeginClipExit(LocalThrow state)
         {
             InteractionAnimationHandle handle = state.InteractionHandle;
@@ -670,15 +903,15 @@ namespace Y4NGZUpgrades.Weapons.Patches
             if (state == null || state.Cleaned)
                 return;
             state.Cleaned = true;
+            HideHandFlare(state);
+            RestorePickup(ref state.HiddenPickup);
             // Idempotent on the owner's side; every end path (routine finally, janitor, round and
             // disconnect hooks) lands here, so the owner never keeps a Throw held after it.
             NotifyArmOwner(state.Player, active: false);
 
             // Outside the handle guard: every end path (natural, aborted, janitor, round/disconnect)
             // takes the lighter off the hand, and ends the body's third-person pack with its props.
-            if (state.LighterProp != null)
-                UnityEngine.Object.Destroy(state.LighterProp);
-            state.LighterProp = null;
+            RemoveLighter(state);
             state.BodyPresentation?.Stop(natural: state.Released);
             state.BodyPresentation = null;
 
@@ -692,13 +925,15 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 state.InteractionHandle = InteractionAnimationHandle.Empty;
             }
 
-            // A cancelled throw gives its grenade back whole, even above the cap: the throw took it
-            // from a reserve the cap does not shrink.
-            if (!state.Released && ThrowableSelector.TryGetAmmoType(state.Kind, out WeaponAmmoType refund))
-                AmmoReserve.ReturnUnspent(refund, 1);
+            // A cancelled reserve throw gives its throwable back whole, even above the cap: the throw
+            // took it from the reserve, which the cap does not shrink, so it goes back there whatever
+            // the storage mode is now. An item throw took nothing at its start.
+            // Once requested, only the receipt can refund the original reservation.
+            if (!state.ReleaseRequested)
+                state.Refund?.Invoke();
             // The start stowed the thrower's item on every peer; the cancel ends that now instead of
             // at the remote timeout (#543).
-            if (state.StartSent && !state.Released)
+            if (state.StartSent && !state.ReleaseRequested && !state.Rejected)
                 SendCancelRequest(state.PlayerNetworkObjectId, state.ThrowId, state.Kind);
 
             state.Stow.Dispose();
@@ -735,7 +970,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// <summary>
         /// Per-frame gate, run before the hold machine ticks. Returns false (cancelling the machine
         /// and logging the abort) once the throw may no longer go on; the routine's finally then
-        /// runs the restoration, which refunds a throw that never left the hand.
+        /// runs the restoration, which refunds a reserve throw that never left the hand.
         /// </summary>
         private static bool TryContinueThrow(LocalThrow state)
         {
@@ -748,7 +983,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 reason = "player dead or gone";
             else if (StartOfRound.Instance == null || StartOfRound.Instance.inShipPhase)
                 reason = "ship phase";
-            else if (!state.Released)
+            else if (state.Rejected)
+                reason = "host declined throw";
+            else if (!state.ReleaseRequested)
                 reason = ReasonToCancelBeforeRelease(state, player);
 
             if (reason == null)
@@ -763,7 +1000,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         // The stow keeps the selected slot and its item, and item switch/drop input is suppressed,
-        // so a changed slot means something else moved the item. The library ends its own session
+        // so a changed slot means something else moved the item. An item throw's slot item is the
+        // throwable itself, so the same check ends it before it could leave from an item the player
+        // no longer carries (a death drop, the host removing it). The library ends its own session
         // on death, a ladder, a special interact or a controller swap; the throw goes with it.
         private static string ReasonToCancelBeforeRelease(LocalThrow state, PlayerControllerB player)
         {
@@ -802,6 +1041,15 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 return "another owner took the body (" + owner + ")";
             }
             return null;
+        }
+
+        // A nested token extends the service's existing deadline without another pocket or
+        // equip. Release just the nested token immediately, keeping the original owner.
+        private static void RenewStow(PlayerControllerB player, HeldItemStowHandle stow)
+        {
+            if (stow.IsActive)
+                HeldItemStowService.Begin(player, StowReason, ThrowHoldRules.StowTimeoutSeconds,
+                    force: true, silent: true).Dispose();
         }
 
         private static List<InputAction> DisableItemActions()
@@ -980,8 +1228,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             NetworkManager network = NetworkManager.Singleton;
             CustomMessagingManager messages = network?.CustomMessagingManager;
-            // Own latch, so it re-arms even when the grenade handlers are already on this instance.
+            // Own latches, so they re-arm even when the grenade handlers are already on this instance.
             MolotovNet.RegisterHandlers(messages);
+            FlareNet.RegisterHandlers(messages);
+            CryoNet.RegisterHandlers(messages);
             if (messages == null || !Latch.TryArm(messages, network.ShutdownInProgress))
                 return;
 
@@ -1064,23 +1314,73 @@ namespace Y4NGZUpgrades.Weapons.Patches
             if (!TryResolveOwnedPlayer(playerNetworkObjectId, senderClientId, out PlayerControllerB player))
                 return;
 
-            // The thrower runs one throw at a time over ReliableSequenced messages, so a new start
-            // means its previous throw is over (cancelled before its release): the new ticket
-            // replaces the old one, which can then spawn nothing.
-            if (ServerTickets.TryGetValue(playerNetworkObjectId, out ServerThrowTicket existing) &&
-                existing.ExpiresAt > Time.time)
+            // A renewal must match an unexpired ticket. Close a declined new ID too:
+            // a later renewal cannot turn an initially refused request into a fresh throw.
+            bool fromItem = AmmoStorage.ThrowablesInInventory;
+            bool known = ServerTickets.TryGetValue(playerNetworkObjectId, out ServerThrowTicket existing)
+                && existing.Owner == senderClientId;
+            uint previous = known ? existing.ThrowId : 0u;
+            bool sameLiveThrow = known && existing.ExpiresAt > Time.time && existing.Kind == kind
+                && existing.FromItem == fromItem;
+            bool valid = ThrowHoldRules.AcceptStartId(throwId, previous, sameLiveThrow)
+                && IsPresentable(player)
+                && (!fromItem || (ThrowableSelector.TryGetAmmoType(kind, out WeaponAmmoType ammo)
+                    && InventoryAmmo.Carries(player, ammo)));
+            var ticket = new ServerThrowTicket(senderClientId, throwId, kind,
+                fromItem, Time.time + ThrowHoldRules.TicketLifetimeSeconds);
+            if (!valid)
             {
-                Plugin.Log?.LogDebug(
-                    $"[Grenade] throw {throwId} for {DescribePlayer(player)} replaces live ticket " +
-                    $"{existing.ThrowId}.");
+                // Leave newer IDs and completed decisions alone.
+                if (ThrowHoldRules.AcceptStartId(throwId, previous, known && existing.ExpiresAt >= 0f))
+                {
+                    ServerTickets[playerNetworkObjectId] = ticket.Closed();
+                    EndThrowOnPeers(playerNetworkObjectId, throwId, kind);
+                }
+                return;
             }
 
-            ServerTickets[playerNetworkObjectId] =
-                new ServerThrowTicket(throwId, kind, Time.time + ThrowHoldRules.TicketLifetimeSeconds);
-
-            if (player != GameNetworkManager.Instance?.localPlayerController)
+            ServerTickets[playerNetworkObjectId] = ticket;
+            if (player == GameNetworkManager.Instance?.localPlayerController)
+                ConfirmLocalStart(playerNetworkObjectId, throwId, kind);
+            else
                 BeginRemotePresentation(playerNetworkObjectId, throwId, kind);
             BroadcastStart(playerNetworkObjectId, throwId, kind);
+        }
+
+        private static LocalThrow MatchingLocalThrow(ulong playerId, uint id, ThrowableKind kind)
+        {
+            LocalThrow state = _activeThrow;
+            return state != null && !state.Cleaned && state.PlayerNetworkObjectId == playerId &&
+                state.ThrowId == id && state.Kind == kind ? state : null;
+        }
+
+        private static void ConfirmLocalStart(ulong playerId, uint id, ThrowableKind kind)
+        {
+            LocalThrow state = MatchingLocalThrow(playerId, id, kind);
+            if (state == null || state.Rejected || state.ReleaseRequested)
+                return;
+            state.StartConfirmed = true;
+            state.DeadlineAt = Time.time + ThrowHoldRules.LocalDeadlineSeconds(state.Timing);
+            if (state.StartSent)
+                RenewStow(state.Player, state.Stow);
+        }
+
+        private static void RejectLocalThrow(ulong playerId, uint id, ThrowableKind kind)
+        {
+            LocalThrow state = MatchingLocalThrow(playerId, id, kind);
+            OwnerReceipts.Resolve(id, playerId, (byte)kind, accepted: false);
+            if (state != null && !state.Released)
+                state.Rejected = true;
+        }
+
+        private static bool ConfirmLocalRelease(ulong playerId, uint id, ThrowableKind kind)
+        {
+            LocalThrow state = MatchingLocalThrow(playerId, id, kind);
+            if (!OwnerReceipts.Resolve(id, playerId, (byte)kind, accepted: true))
+                return false;
+            if (state != null)
+                state.Released = true;
+            return true;
         }
 
         private static void BroadcastStart(ulong playerNetworkObjectId, uint throwId, ThrowableKind kind)
@@ -1106,7 +1406,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         private static void OnStartBroadcast(ulong senderClientId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer)
+            if (senderClientId != NetworkManager.ServerClientId || NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer)
                 return;
             try
             {
@@ -1119,7 +1419,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 }
 
                 PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-                if (local == null || local.NetworkObjectId != playerNetworkObjectId)
+                if (local != null && local.NetworkObjectId == playerNetworkObjectId)
+                    ConfirmLocalStart(playerNetworkObjectId, throwId, kind);
+                else
                     BeginRemotePresentation(playerNetworkObjectId, throwId, kind);
             }
             catch (Exception e)
@@ -1202,17 +1504,26 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             if (!TryResolveOwnedPlayer(playerNetworkObjectId, senderClientId, out PlayerControllerB player) ||
                 !ServerTickets.TryGetValue(playerNetworkObjectId, out ServerThrowTicket ticket) ||
-                ticket.ThrowId != throwId ||
-                ticket.Kind != kind)
+                ticket.Owner != senderClientId || ticket.ThrowId != throwId ||
+                ticket.ExpiresAt < Time.time || ticket.Kind != kind)
             {
                 return;
             }
 
-            ServerTickets.Remove(playerNetworkObjectId);
-            CancelRemotePresentation(playerNetworkObjectId, throwId);
-            BroadcastCancel(playerNetworkObjectId, throwId, kind);
+            ServerTickets[playerNetworkObjectId] = ticket.Closed();
+            EndThrowOnPeers(playerNetworkObjectId, throwId, kind);
             Plugin.Log?.LogInfo(
                 $"[Grenade] throw {throwId} ({kind}) for {DescribePlayer(player)} cancelled before its release.");
+        }
+
+        /// <summary>End the presentation on every peer and reject any pending owner request.</summary>
+        private static void EndThrowOnPeers(ulong playerNetworkObjectId, uint throwId, ThrowableKind kind)
+        {
+            if (GameNetworkManager.Instance?.localPlayerController?.NetworkObjectId == playerNetworkObjectId)
+                RejectLocalThrow(playerNetworkObjectId, throwId, kind);
+            else
+                CancelRemotePresentation(playerNetworkObjectId, throwId);
+            BroadcastCancel(playerNetworkObjectId, throwId, kind);
         }
 
         private static void BroadcastCancel(ulong playerNetworkObjectId, uint throwId, ThrowableKind kind)
@@ -1238,7 +1549,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         private static void OnCancelBroadcast(ulong senderClientId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer)
+            if (senderClientId != NetworkManager.ServerClientId || NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer)
                 return;
             try
             {
@@ -1250,12 +1561,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     return;
                 }
 
-                // The thrower's own echo: its throw already cleaned up.
                 PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
                 if (local != null && local.NetworkObjectId == playerNetworkObjectId)
-                    return;
-
-                CancelRemotePresentation(playerNetworkObjectId, throwId);
+                    RejectLocalThrow(playerNetworkObjectId, throwId, kind);
+                else
+                    CancelRemotePresentation(playerNetworkObjectId, throwId);
             }
             catch (Exception e)
             {
@@ -1270,13 +1580,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
             Vector3 position,
             Vector3 direction)
         {
-            PlayThrowableSound(
-                GameNetworkManager.Instance?.localPlayerController,
-                ThrowSoundFor(kind));
             NetworkManager manager = NetworkManager.Singleton;
             if (manager == null || !manager.IsListening || manager.CustomMessagingManager == null)
             {
-                SpawnProjectile(kind, position, direction, playerNetworkObjectId, throwId, authoritative: true);
+                RejectLocalThrow(playerNetworkObjectId, throwId, kind);
                 return;
             }
 
@@ -1292,11 +1599,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 return;
             }
 
-            SpawnProjectile(kind, position, direction, playerNetworkObjectId, throwId, authoritative: false);
-
-            var writer = new FastBufferWriter(ReleasePayloadSize, Allocator.Temp);
             try
             {
+                using var writer = new FastBufferWriter(ReleasePayloadSize, Allocator.Temp);
                 WriteRelease(writer, playerNetworkObjectId, throwId, kind, position, direction);
                 manager.CustomMessagingManager.SendNamedMessage(
                     ReleaseRequestMessage,
@@ -1304,9 +1609,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     writer,
                     NetworkDelivery.ReliableSequenced);
             }
-            finally
+            catch (Exception e)
             {
-                writer.Dispose();
+                RejectLocalThrow(playerNetworkObjectId, throwId, kind);
+                Plugin.Log?.LogWarning("[Grenade] release request failed: " + e.Message);
             }
         }
 
@@ -1345,30 +1651,45 @@ namespace Y4NGZUpgrades.Weapons.Patches
             Vector3 position,
             Vector3 direction)
         {
-            if (!TryResolveOwnedPlayer(playerNetworkObjectId, senderClientId, out PlayerControllerB player) ||
-                !ServerTickets.TryGetValue(playerNetworkObjectId, out ServerThrowTicket ticket) ||
-                ticket.ThrowId != throwId ||
-                ticket.ExpiresAt < Time.time)
+            if (!TryResolveOwnedPlayer(playerNetworkObjectId, senderClientId, out PlayerControllerB player))
+                return;
+            if (!ServerTickets.TryGetValue(playerNetworkObjectId, out ServerThrowTicket ticket) ||
+                ticket.Owner != senderClientId || ticket.ThrowId != throwId)
             {
+                // No valid Start. Reject only this ID, never a newer active throw.
+                if (IsKnownKind(claimedKind))
+                    EndThrowOnPeers(playerNetworkObjectId, throwId, claimedKind);
+                return;
+            }
+            if (ticket.ExpiresAt < 0f)
+                return; // A reliable Release or Cancel already settled this ID.
+
+            ServerTickets[playerNetworkObjectId] = ticket.Closed();
+            ThrowableKind kind = ticket.Kind;
+            if (ticket.ExpiresAt <= Time.time || !IsPresentable(player) || claimedKind != kind ||
+                ticket.FromItem != AmmoStorage.ThrowablesInInventory)
+            {
+                EndThrowOnPeers(playerNetworkObjectId, throwId, kind);
                 return;
             }
 
-            ServerTickets.Remove(playerNetworkObjectId);
-            // The ticket's kind is the authority; the release only repeats it. A release naming any
-            // other kind spends the ticket and spawns nothing.
-            ThrowableKind kind = ticket.Kind;
-            if (claimedKind != kind)
+            // The host alone spends the selected item's charge and sends the actual count.
+            if (ticket.FromItem &&
+                ThrowableSelector.TryGetAmmoType(kind, out WeaponAmmoType ammo) &&
+                !AmmoPickupNet.TrySpendThrowOnHost(senderClientId, player, ammo))
             {
-                Plugin.Log?.LogWarning(
-                    $"[Grenade] throw {throwId} release for {DescribePlayer(player)} names {claimedKind}, " +
-                    $"but it started as {kind}; dropped.");
+                EndThrowOnPeers(playerNetworkObjectId, throwId, kind);
+                Plugin.Log?.LogInfo(
+                    $"[Grenade] throw {throwId} ({kind}) for {DescribePlayer(player)} has no charge to take from " +
+                    "its item; nothing spawned.");
                 return;
             }
 
             SanitizeReleasePose(player, ref position, ref direction);
             bool remoteThrower = player != GameNetworkManager.Instance?.localPlayerController;
-            if (remoteThrower)
-                PlayThrowableSound(player, ThrowSoundFor(kind));
+            if (!remoteThrower)
+                ConfirmLocalRelease(playerNetworkObjectId, throwId, kind);
+            PlayThrowSound(player, kind);
             SpawnProjectile(kind, position, direction, playerNetworkObjectId, throwId, authoritative: true);
             BroadcastRelease(playerNetworkObjectId, throwId, kind, position, direction);
             if (remoteThrower)
@@ -1403,7 +1724,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         private static void OnReleaseBroadcast(ulong senderClientId, FastBufferReader reader)
         {
-            if (NetworkManager.Singleton != null && NetworkManager.Singleton.IsServer)
+            if (senderClientId != NetworkManager.ServerClientId || NetworkManager.Singleton == null || NetworkManager.Singleton.IsServer)
                 return;
             try
             {
@@ -1422,13 +1743,15 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 }
 
                 PlayerControllerB local = GameNetworkManager.Instance?.localPlayerController;
-                if (local != null && local.NetworkObjectId == playerNetworkObjectId)
+                bool own = local != null && local.NetworkObjectId == playerNetworkObjectId;
+                if (own && !ConfirmLocalRelease(playerNetworkObjectId, throwId, kind))
                     return;
 
                 PlayerControllerB thrower = FindPlayer(playerNetworkObjectId);
-                PlayThrowableSound(thrower, ThrowSoundFor(kind));
+                PlayThrowSound(thrower, kind);
                 SpawnProjectile(kind, position, direction, playerNetworkObjectId, throwId, authoritative: false);
-                OnRemoteRelease(thrower, playerNetworkObjectId, throwId);
+                if (!own)
+                    OnRemoteRelease(thrower, playerNetworkObjectId, throwId);
             }
             catch (Exception e)
             {
@@ -1450,6 +1773,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
         {
             if (kind == ThrowableKind.Molotov)
                 MolotovProjectile.Spawn(position, direction, playerNetworkObjectId, throwId, authoritative);
+            else if (kind == ThrowableKind.Flare)
+                FlareProjectile.Spawn(position, direction, playerNetworkObjectId, throwId, authoritative);
+            else if (kind == ThrowableKind.CryoGrenade)
+                CryoGrenadeProjectile.Spawn(position, direction, playerNetworkObjectId, throwId, authoritative);
             else
                 HandGrenadeProjectile.Spawn(position, direction, playerNetworkObjectId, throwId, authoritative);
         }
@@ -1572,7 +1899,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         private static bool IsKnownKind(ThrowableKind kind) =>
-            kind == ThrowableKind.Grenade || kind == ThrowableKind.Molotov;
+            kind == ThrowableKind.Grenade
+            || kind == ThrowableKind.Molotov
+            || kind == ThrowableKind.Flare
+            || kind == ThrowableKind.CryoGrenade;
 
         private static bool TryResolveOwnedPlayer(
             ulong playerNetworkObjectId,
@@ -1620,8 +1950,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
         }
 
         /// <summary>
-        /// Remote observers see the throw on the thrower's body (D39): the start stows the thrower's
-        /// item, puts the throwable's third-person pack in its Hold with the throwable in the right
+        /// Remote observers see the throw on the thrower's body (D39). A reserve throw stows the
+        /// selected item. A hotbar throw blends from its grip into Hold with the prop in the right
         /// hand (and the molotov's lighter in the left; #675 W8-T) and plays the arm sound on the
         /// thrower's schedule; the presentation then waits for this throw's release, its cancel
         /// (<see cref="CancelRemotePresentation"/>), the thrower's death, a sign the throw was
@@ -1640,10 +1970,20 @@ namespace Y4NGZUpgrades.Weapons.Patches
             if (RemotePresentations.TryGetValue(playerNetworkObjectId, out RemotePresentation running))
             {
                 if (running.ThrowId == throwId)
+                {
+                    // Do not restart the body clip, props or cues for a renewal. A peer
+                    // joining mid-hold takes the normal first Start path below.
+                    if (!running.Released)
+                    {
+                        running.DeadlineAt = Time.time + ThrowHoldRules.RemotePresentationTimeoutSeconds;
+                        RenewStow(FindPlayer(playerNetworkObjectId), running.Stow);
+                    }
                     return;
+                }
                 // One throw at a time over ReliableSequenced messages: a newer start means the
                 // running throw was cancelled before its release.
                 running.Superseded = true;
+                RestorePickup(ref running.HiddenPickup);
                 RemotePresentations.Remove(playerNetworkObjectId);
             }
 
@@ -1670,9 +2010,14 @@ namespace Y4NGZUpgrades.Weapons.Patches
             ThrowTiming timing = TimingFor(kind);
             float lighterSoundAt = ThrowHoldRules.StowSeconds + timing.Lighter;
             float armSoundAt = ThrowHoldRules.StowSeconds + timing.Ignite;
-            // The stow keeps the slot, and the thrower's own throw cancels on a slot change.
+            // No source flag on the wire. Only a matching selected throwable in the
+            // synchronized inventory mode should bypass the normal reserve stow.
             int itemSlot = player.currentItemSlot;
-            HeldItemStowHandle stow = HeldItemStowService.Begin(
+            GrabbableObject item = WeaponHolderReconciliation.SelectedItem(player);
+            AmmoPickupItem pickup = item != null ? item.GetComponent<AmmoPickupItem>() : null;
+            bool fromItem = AmmoStorage.ThrowablesInInventory && pickup != null &&
+                ThrowableSelector.TryGetKind(pickup.Config.AmmoType, out ThrowableKind held) && held == kind;
+            HeldItemStowHandle stow = fromItem ? default : HeldItemStowService.Begin(
                 player,
                 StowReason,
                 ThrowHoldRules.StowTimeoutSeconds,
@@ -1683,6 +2028,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
             ThrowableThirdPersonPresentation body = null;
             try
             {
+                if (!fromItem && !stow.IsActive)
+                    presentation.HiddenPickup = HideSelectedPickup(player);
+                HeldThrowableDraw draw = null;
                 float elapsed = 0f;
                 bool lighterSoundPlayed = false;
                 bool armSoundPlayed = false;
@@ -1693,16 +2041,28 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     if (presentation.Superseded ||
                         !IsPresentable(player) ||
                         LooksCancelled(player, itemSlot) ||
-                        elapsed >= ThrowHoldRules.RemotePresentationTimeoutSeconds)
+                        Time.time >= presentation.DeadlineAt)
                     {
                         yield break;
                     }
                     // The stow frees the body lease, usually in its own frame; a busy body is
                     // retried until ThrowableBodyThrowRules.RemoteStartWindowSeconds, then the release
                     // plays vanilla.
-                    if (body == null && !bodyGivenUp)
+                    if (body == null && !bodyGivenUp && (!fromItem || elapsed >= ThrowHoldRules.StowSeconds))
                     {
+                        // The host may remove a spent pickup before its Release reaches
+                        // this observer. Once mounted, keep the body waiting for that
+                        // message. Only require the same item when taking over its grip.
+                        if (fromItem && (item == null || WeaponHolderReconciliation.SelectedItem(player) != item))
+                            yield break;
+                        if (fromItem)
+                            draw = HeldThrowableDraw.Capture(item);
                         body = ThrowableThirdPersonPresentation.TryStart(player, kind, out bodyReason);
+                        if (fromItem && body?.HandProp != null)
+                        {
+                            draw?.Begin(body.HandProp, body.HandProp);
+                            presentation.HiddenPickup = HideSelectedPickup(player);
+                        }
                         if (body != null && armSoundPlayed)
                             body.Ignite();
                         if (body == null && ThrowableBodyThrowRules.GivesUpStart(elapsed))
@@ -1717,7 +2077,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     {
                         body = null;
                         bodyGivenUp = true;
+                        if (fromItem)
+                            RestorePickup(ref presentation.HiddenPickup);
                     }
+                    draw?.Tick();
                     if (!lighterSoundPlayed && timing.Lighter > 0f && elapsed >= lighterSoundAt)
                     {
                         lighterSoundPlayed = true;
@@ -1726,7 +2089,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                     if (!armSoundPlayed && elapsed >= armSoundAt)
                     {
                         armSoundPlayed = true;
-                        PlayThrowableSound(player, ArmSoundFor(kind));
+                        PlayArmSound(player, kind);
                         body?.Ignite();
                     }
                     presentation.Body = body;
@@ -1735,6 +2098,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 }
 
                 // The item comes back after the body throw, not during its last frames.
+                if (fromItem && presentation.HiddenPickup == null && item != null &&
+                    WeaponHolderReconciliation.SelectedItem(player) == item)
+                    presentation.HiddenPickup = HideSelectedPickup(player);
                 body = PlayBodyRelease(player, body);
                 for (float restore = 0f;
                      restore < BodyThrowSeconds(body);
@@ -1753,6 +2119,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 // The pack goes before the stow, so the restored weapon's own presentation finds
                 // the body free.
                 body?.Stop(natural: presentation.Released && !presentation.Superseded);
+                RestorePickup(ref presentation.HiddenPickup);
                 stow.Dispose();
                 if (RemotePresentations.TryGetValue(playerNetworkObjectId, out RemotePresentation current) &&
                     current == presentation)
@@ -1797,6 +2164,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
             presentation.Superseded = true;
             // The pack goes before the stow, as in the routine's finally (#675 W8-T).
             presentation.Body?.Stop(natural: false);
+            RestorePickup(ref presentation.HiddenPickup);
             presentation.Stow.Dispose();
         }
 
@@ -1804,7 +2172,10 @@ namespace Y4NGZUpgrades.Weapons.Patches
         private static void ClearRemotePresentations()
         {
             foreach (RemotePresentation presentation in RemotePresentations.Values)
+            {
                 presentation.Superseded = true;
+                RestorePickup(ref presentation.HiddenPickup);
+            }
             RemotePresentations.Clear();
         }
 
@@ -1830,23 +2201,57 @@ namespace Y4NGZUpgrades.Weapons.Patches
             return pack.Timing;
         }
 
-        /// <summary>The sound as the throwable is readied: the grenade's pin, the molotov's ignite.</summary>
-        private static AudioClip ArmSoundFor(ThrowableKind kind) =>
-            kind == ThrowableKind.Molotov
-                ? MolotovContentAssets.LoadIgniteSound()
-                : GrenadeContentAssets.LoadPinSound();
+        /// <summary>The sound as the throwable is readied: pin, ignite, or the quieter flare striker.</summary>
+        private static void PlayArmSound(PlayerControllerB player, ThrowableKind kind)
+        {
+            if (kind == ThrowableKind.Molotov)
+                PlayThrowableSound(player, MolotovContentAssets.LoadIgniteSound());
+            else if (kind == ThrowableKind.Flare)
+                PlayThrowableSound(
+                    player,
+                    WeaponSoundRegistry.GetEffectClip("flare_strike_ignite") ?? GrenadeContentAssets.LoadPinSound(),
+                    FlareRules.HandSoundVolume);
+            else
+                PlayThrowableSound(player, GrenadeContentAssets.LoadPinSound());
+        }
 
-        private static AudioClip ThrowSoundFor(ThrowableKind kind) =>
-            kind == ThrowableKind.Molotov
-                ? MolotovContentAssets.LoadThrowSound()
-                : GrenadeContentAssets.LoadThrowSound();
+        private static void PlayThrowSound(PlayerControllerB player, ThrowableKind kind)
+        {
+            if (kind == ThrowableKind.Molotov)
+                PlayThrowableSound(player, MolotovContentAssets.LoadThrowSound());
+            else if (kind == ThrowableKind.Flare)
+                PlayThrowableSound(
+                    player,
+                    WeaponSoundRegistry.GetEffectClip("flare_throw_whoosh") ?? GrenadeContentAssets.LoadThrowSound(),
+                    FlareRules.HandSoundVolume);
+            else
+                PlayThrowableSound(player, GrenadeContentAssets.LoadThrowSound());
+        }
 
         private static ThrowPack PackFor(ThrowableKind kind) =>
-            kind == ThrowableKind.Molotov ? MolotovPack : GrenadePack;
+            ThrowableBodyThrowRules.UsesLighter(kind) ? MolotovPack : GrenadePack;
+
+        private static void HideHandFlare(LocalThrow state)
+        {
+            if (state.HandFlare != null)
+                state.HandFlare.gameObject.SetActive(false);
+            state.HandFlare = null;
+        }
+
+        private static void RemoveLighter(LocalThrow state)
+        {
+            if (state.LighterProp != null)
+            {
+                state.LighterProp.SetActive(false);
+                UnityEngine.Object.Destroy(state.LighterProp);
+            }
+            state.LighterProp = null;
+        }
 
         private static bool TryPlayRetargetedThrow(
             PlayerControllerB player,
             ThrowableKind kind,
+            bool fromItem,
             out InteractionAnimationHandle handle)
         {
             handle = InteractionAnimationHandle.Empty;
@@ -1858,7 +2263,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
             {
                 Player = player,
                 PackId = pack.PackId,
-                InteractionId = pack.InteractionId,
+                InteractionId = fromItem ? ThrowHoldRules.HeldInteractionId(pack.InteractionId) : pack.InteractionId,
             };
             if (LCInteractionAnimationAPI.TryStartInteraction(request, out handle, out string reason))
                 return true;
@@ -1884,6 +2289,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
             if (!TryLoadManifest(pack) || pack.ClipsUnavailable)
                 return false;
 
+            string hold = ThrowHoldRules.RewriteManifestForHold(pack.ManifestJson);
             var definition = new InteractionAnimationPackDefinition
             {
                 PackId = pack.PackId,
@@ -1897,9 +2303,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
                         PresentationKind = InteractionAnimationPresentationKind.BodyWorld,
                         // The library's wall clock would end the session and drop the prop on the
                         // unheld schedule; the rewrite leaves both to the throw.
-                        ManifestJson = ThrowHoldRules.RewriteManifestForHold(
-                            pack.ManifestJson,
-                            pack.Timing.ClipEnd),
+                        ManifestJson = hold,
+                    },
+                    new InteractionAnimationDefinition
+                    {
+                        InteractionId = ThrowHoldRules.HeldInteractionId(pack.InteractionId),
+                        PresentationKind = InteractionAnimationPresentationKind.BodyWorld,
+                        ManifestJson = ThrowHoldRules.RewriteHeldDraw(hold, pack.InteractionId),
                     },
                 },
             };
@@ -2072,13 +2482,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
             }
         }
 
-        private static void PlayThrowableSound(PlayerControllerB player, AudioClip clip)
+        private static void PlayThrowableSound(PlayerControllerB player, AudioClip clip, float volume = 0.85f)
         {
             if (player == null || clip == null)
                 return;
             AudioSource source = player.itemAudio;
             if (source != null)
-                source.PlayOneShot(clip, 0.85f);
+                source.PlayOneShot(clip, volume);
         }
 
         /// <summary>
@@ -2091,17 +2501,30 @@ namespace Y4NGZUpgrades.Weapons.Patches
             internal PlayerControllerB Player;
             // Read once at begin, so the cancel can name the player after it is gone.
             internal ulong PlayerNetworkObjectId;
-            // The kind this throw consumed, so an aborted throw refunds that kind's reserve. Also the
-            // kind every message of this throw names and the local copy spawns.
+            // The kind this throw took, so an aborted reserve throw refunds that kind's reserve. Also
+            // the kind every message of this throw names and the local copy spawns.
             internal ThrowableKind Kind;
             internal uint ThrowId;
             // The kind's clip timing, resolved once at begin (TimingFor).
             internal ThrowTiming Timing;
             // Ticked in place once per frame by the routine; read by LocalThrowReticleActive.
             internal ThrowHoldMachine Machine;
-            // The selected slot and its item at begin. The stow keeps both, so a change cancels.
+            // The selected slot and its item at begin (an item throw's own throwable). The stow keeps
+            // both, so a change cancels.
             internal int ItemSlot;
             internal GrabbableObject SlotItem;
+            // Thrown from SlotItem, a throwable item, not from the reserve: nothing was taken at the
+            // start, the release takes one charge and a cancel refunds nothing.
+            internal bool FromItem;
+            // An item throw's box, read at the release (a charge left?) and at cleanup (was it the
+            // last?); null for a reserve throw.
+            internal AmmoPickupItem SourceBox;
+            internal Action Refund;
+            internal HeldThrowableDraw Draw;
+            // The initiating control survives action suppression. The action supplies a
+            // fallback for bindings that expose no active control on the starting frame.
+            internal InputAction UseAction;
+            internal InputControl HeldControl;
             // Grenade only: the arms layer state replayed while the key holds the ready pose; -1 = no
             // visual pin.
             internal int PinLayer = -1;
@@ -2110,14 +2533,17 @@ namespace Y4NGZUpgrades.Weapons.Patches
             internal float DeadlineAt;
             internal Coroutine Routine;
             internal HeldItemStowHandle Stow;
+            internal MeshRenderer[] HiddenPickup;
             internal List<InputAction> DisabledActions;
             internal InteractionAnimationHandle InteractionHandle;
             // The molotov's off-hand lighter on the local thrower's retargeted throw; Cleanup removes it.
             internal GameObject LighterProp;
+            internal Transform HandFlare;
             // Why the routine ended (an abort reason or "completed"), for its cleanup line.
             internal string EndReason;
             // The start request went out, so the peers stowed the item: a cancel must follow.
             internal bool StartSent;
+            internal bool StartConfirmed;
             // The molotov's Throw trigger went (SendThrowTrigger); once per throw.
             internal bool ThrowTriggerSent;
             // DebugTools third person: the body plays the throw remote observers see, the
@@ -2131,6 +2557,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
             internal float GestureStartedAt;
             // The hold machine emitted Finish; a body-gesture throw may still be waiting out its tail.
             internal bool FinishPending;
+            internal bool ReleaseRequested;
+            internal bool Rejected;
             internal bool Released;
             internal bool Cleaned;
         }
@@ -2140,12 +2568,23 @@ namespace Y4NGZUpgrades.Weapons.Patches
             internal readonly uint ThrowId;
             // From the start request, checked by IsKnownKind; the release spawns this kind.
             internal readonly ThrowableKind Kind;
+            // Started while throwables were inventory items: the release takes its charge from the
+            // thrower's item (AmmoPickupNet.TrySpendThrowOnHost); a reserve throw's never does.
+            internal readonly bool FromItem;
             internal readonly float ExpiresAt;
 
-            internal ServerThrowTicket(uint throwId, ThrowableKind kind, float expiresAt)
+            internal readonly ulong Owner;
+
+            // Remember the last ID through the round, so a delayed Start cannot revive a
+            // consumed or cancelled throw. One entry per player, cleared at every round reset.
+            internal ServerThrowTicket Closed() => new ServerThrowTicket(Owner, ThrowId, Kind, FromItem, -1f);
+
+            internal ServerThrowTicket(ulong owner, uint throwId, ThrowableKind kind, bool fromItem, float expiresAt)
             {
+                Owner = owner;
                 ThrowId = throwId;
                 Kind = kind;
+                FromItem = fromItem;
                 ExpiresAt = expiresAt;
             }
         }
@@ -2161,12 +2600,16 @@ namespace Y4NGZUpgrades.Weapons.Patches
             internal bool Superseded;
             // The routine's stow, so a cancel can hand the item back without waiting for that frame.
             internal HeldItemStowHandle Stow;
+            internal MeshRenderer[] HiddenPickup;
             // The routine's third-person pack as of its last frame (null on the vanilla path), so a
             // cancel ends it before handing the item back.
             internal ThrowableThirdPersonPresentation Body;
 
+            internal float DeadlineAt;
+
             internal RemotePresentation(uint throwId)
             {
+                DeadlineAt = Time.time + ThrowHoldRules.RemotePresentationTimeoutSeconds;
                 ThrowId = throwId;
             }
         }

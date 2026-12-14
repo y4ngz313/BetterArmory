@@ -109,7 +109,23 @@ namespace Y4NGZUpgrades.Weapons
             /// contact bool. A new session starts from the controller's defaults, 0 and false.</summary>
             public float ChainsawLiftParameter;
             public bool ChainsawContactParameter;
+
+            public Vector3 LastSampledPosition;
+            public float LastSampledPositionTime = -1f;
+            public bool TpFingerBindingsResolved;
+            public (Transform bone, WeaponFirstPersonAnimation.StaticFingerPose pose)[] TpFingerBindings;
+            public Quaternion[] TpFingerFinals;
         }
+
+        private sealed class WorldVisualSuppression
+        {
+            public GrabbableObject Item;
+            public Renderer[] Renderers;
+            public bool WaitingForCarrierCalibration;
+            public float CalibrationDeadlineUnscaledTime = -1f;
+        }
+
+        internal const float CalibrationSafetySeconds = 0.35f;
 
         private sealed class ReplicatedContinuousState
         {
@@ -169,17 +185,6 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>The lift parameter is re-written on a change larger than this, or on reaching 0
         /// or 1 (#765 W9-B).</summary>
         private const float ChainsawLiftParameterStep = 1f / 64f;
-
-        /// <summary>A player whose presentation yielded to a foreign body owner (#660), or whose
-        /// start was held back for one.</summary>
-        private sealed class ForeignYield
-        {
-            public string Reason;
-
-            /// <summary>Unscaled time the owner was first seen gone; negative while it holds the
-            /// body.</summary>
-            public float ClearSince = -1f;
-        }
 
         /// <summary>
         /// The local owner's self-view weapon clock for an external weapon's self view (#543 P12). The local player
@@ -467,6 +472,51 @@ namespace Y4NGZUpgrades.Weapons
             ContinuousFiringBool = "Y4NGZ_ExtinguisherTP_Spraying",
         };
 
+        private static readonly TpWeaponProfile GrenadeLauncherProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.GrenadeLauncherId,
+            PackId = "y4ngz.upgrades.grenadelauncher.tp",
+            InteractionId = "y4ngz.grenadelauncher.thirdperson",
+            ManifestFileName = "ba-grenadelauncher-tp.manifest.json",
+            PackDisplayName = "Y4NGZ MGL-6 Grenade Launcher Remote Third Person",
+            ActiveBool = "Y4NGZ_GrenadeLauncherTP_Active",
+            LoweredBool = "Y4NGZ_GrenadeLauncherTP_Lowered",
+            FireTrigger = "Y4NGZ_GrenadeLauncherTP_Fire",
+            ReloadTrigger = "Y4NGZ_GrenadeLauncherTP_Reload",
+            ReloadEmptyTrigger = "Y4NGZ_GrenadeLauncherTP_Reload",
+            ContinuousFiringBool = string.Empty,
+        };
+
+        private static readonly TpWeaponProfile NetGunProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.NetGunId,
+            PackId = "y4ngz.upgrades.netgun.tp",
+            InteractionId = "y4ngz.netgun.thirdperson",
+            ManifestFileName = "ba-netgun-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Net Gun Remote Third Person",
+            ActiveBool = "Y4NGZ_NetGunTP_Active",
+            LoweredBool = "Y4NGZ_NetGunTP_Lowered",
+            FireTrigger = "Y4NGZ_NetGunTP_Fire",
+            ReloadTrigger = "Y4NGZ_NetGunTP_Reload",
+            ReloadEmptyTrigger = "Y4NGZ_NetGunTP_Reload",
+            ContinuousFiringBool = string.Empty,
+        };
+
+        private static readonly TpWeaponProfile RiotShieldProfile = new TpWeaponProfile
+        {
+            ConfigId = WeaponCatalog.RiotShieldId,
+            PackId = "y4ngz.upgrades.riotshield.tp",
+            InteractionId = "y4ngz.riotshield.thirdperson",
+            ManifestFileName = "ba-riotshield-tp.manifest.json",
+            PackDisplayName = "Y4NGZ Riot Shield Remote Third Person",
+            ActiveBool = "Y4NGZ_RiotShieldTP_Active",
+            LoweredBool = "Y4NGZ_RiotShieldTP_Lowered",
+            FireTrigger = "Y4NGZ_RiotShieldTP_Bash",
+            ReloadTrigger = string.Empty,
+            ReloadEmptyTrigger = string.Empty,
+            ContinuousFiringBool = "Y4NGZ_RiotShieldTP_Bracing",
+        };
+
         private static readonly TpWeaponProfile[] Profiles =
         {
             HeavyShotgunProfile,
@@ -481,6 +531,9 @@ namespace Y4NGZUpgrades.Weapons
             CrowbarProfile,
             MacheteProfile,
             ExtinguisherProfile,
+            GrenadeLauncherProfile,
+            NetGunProfile,
+            RiotShieldProfile,
         };
 
         /// <summary>
@@ -595,6 +648,9 @@ namespace Y4NGZUpgrades.Weapons
         /// removed on the re-acquire, when the player stops being eligible, and at stop-all.</summary>
         private static readonly Dictionary<PlayerControllerB, ForeignYield> ForeignYields =
             new Dictionary<PlayerControllerB, ForeignYield>();
+        private static readonly Dictionary<PlayerControllerB, WorldVisualSuppression> SuppressedWorldVisuals =
+            new Dictionary<PlayerControllerB, WorldVisualSuppression>();
+        private static bool TpOnBeforeRenderHooked;
         private static bool LocalThirdPersonModeKnown;
         private static bool LocalThirdPersonModeActive;
         // A chainsaw pull (#531) sent to no third-person session logs one Debug line per game
@@ -896,8 +952,7 @@ namespace Y4NGZUpgrades.Weapons
 
                     session.Reloading = false;
                     MarkActivity(session);
-                    if (InteractionPlaybackSpeed.Available)
-                        InteractionPlaybackSpeed.TrySet(session.Handle, 1f);
+                    InteractionPlaybackSpeed.TrySet(session.Handle, 1f);
                 }
             }
             catch (Exception exception)
@@ -1173,6 +1228,16 @@ namespace Y4NGZUpgrades.Weapons
             }
         }
 
+        internal static void OnWorldEquip(PlayerControllerB player, GrabbableObject item)
+        {
+            if (player == null || !player.isPlayerControlled || player.isPlayerDead)
+                return;
+            TpWeaponProfile profile = ProfileFor(item);
+            if (profile != null && ShouldPresentPlayer(player, profile) &&
+                WeaponLandmarkCatalog.ById(profile.ConfigId)?.CanSeatThirdPersonCarrier == true)
+                ThirdPersonEquip.Begin(item, player);
+        }
+
         private static void TickThirdPersonPlayer(PlayerControllerB player)
         {
             ResolveHeldProfile(
@@ -1207,7 +1272,7 @@ namespace Y4NGZUpgrades.Weapons
                     session.Handle.IsValid &&
                     LCInteractionAnimationAPI.IsInteractionActive(session.Handle);
                 bool isSuspended =
-                    session.Handle.IsValid &&
+                    !stillActive && session.Handle.IsValid &&
                     LCInteractionAnimationAPI.TryGetInteractionInfo(session.Handle, out InteractionAnimationSessionInfo tpInfo) &&
                     tpInfo.IsSuspended;
                 bool stillMatches =
@@ -1218,6 +1283,9 @@ namespace Y4NGZUpgrades.Weapons
 
                 if (stillMatches && isSuspended)
                 {
+                    GrabbableObject current = player.currentlyHeldObjectServer;
+                    if (ForeignBodyOwnership.IsCurrentItem(player, current) && !current.isHeldByEnemy)
+                        SuppressWorldVisuals(player, current, waitForCalibration: true);
                     return;
                 }
 
@@ -1237,8 +1305,10 @@ namespace Y4NGZUpgrades.Weapons
 
                 if (stillActive && stillMatches)
                 {
+                    TickSuppressedWorldVisualsForActiveSession(player, session);
                     UpdateRestPose(session);
                     TickChainsawPose(session);
+                    EnsureTpOnBeforeRenderHook();
                     return;
                 }
 
@@ -1278,6 +1348,20 @@ namespace Y4NGZUpgrades.Weapons
             {
                 NextStartAttempt.Remove(player);
                 ContinuousStates.Remove(player);
+                GrabbableObject currentHeld = player.currentlyHeldObjectServer;
+                if (player.performingEmote &&
+                    currentHeld != null &&
+                    !currentHeld.isPocketed &&
+                    currentHeld.playerHeldBy == player &&
+                    heldProfile != null)
+                {
+                    SuppressWorldVisuals(player, currentHeld, waitForCalibration: false);
+                }
+                else if (SuppressedWorldVisuals.ContainsKey(player))
+                {
+                    ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+                }
+
                 // A yield's settle (#660) outlives a hold with no weapon in it, so a weapon brought
                 // back inside the owner's exit still waits for it. Dropped once settled, or for a
                 // player who died or stopped being controlled.
@@ -1292,7 +1376,10 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             if (!ForeignOwnerAllowsStart(player))
+            {
+                TickForeignYieldWorldVisualSuppression(player);
                 return;
+            }
 
             if (LCInteractionAnimationAPI.TryGetActiveInteraction(
                     player,
@@ -1391,8 +1478,8 @@ namespace Y4NGZUpgrades.Weapons
             // Revolver row at all, so Y4NGZWeaponBase.Landmarks was null and the carrier had
             // nothing to solve with even if it had been asked. Both halves are fixed together — the
             // pack is rebuilt from this weapon's own accepted first-person clips through this
-            // solve, and WeaponLandmarks.Revolver now exists, declaring palm-seat grips, hand.R as
-            // the carrier, the 3.5 cm stacked-grip separation and the authored world scale.
+            // solve, and WeaponLandmarks.Revolver now exists, declaring its right palm seat, hand.R
+            // as the carrier and the authored world scale.
             // The carrier is attached to the HELD ITEM rather than to the weapon component, and the
             // landmarks come from the profile's own config id. For the four native weapons this is
             // the identical object and the identical row — `Y4NGZWeaponBase.Landmarks` IS
@@ -1417,7 +1504,7 @@ namespace Y4NGZUpgrades.Weapons
             // externally registered weapon joins from its first build (#543); the landmark row it
             // registers carries its palm seats and true-size scale. The Fire Axe was missing (its
             // remote model was never hand-seated) and the Crowbar rides hand.R through the one-hand
-            // seat (`OneHandedCarry`); the Machete rides hand.R the same way.
+            // seat (`OneHandedCarry`); the Machete and the Revolver ride hand.R the same way.
             if (heldProfile == Kar98KProfile ||
                 heldProfile == MX16A4Profile ||
                 heldProfile == X18Profile ||
@@ -1430,14 +1517,36 @@ namespace Y4NGZUpgrades.Weapons
                 heldProfile == CrowbarProfile ||
                 heldProfile == MacheteProfile ||
                 heldProfile == ExtinguisherProfile ||
+                heldProfile == GrenadeLauncherProfile ||
+                heldProfile == NetGunProfile ||
+                heldProfile == RiotShieldProfile ||
                 IsExternalProfile(heldProfile))
             {
+                bool fastCalibrate = ForeignYields.ContainsKey(player) ||
+                    (SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression pendingSup) &&
+                     pendingSup.WaitingForCarrierCalibration);
+                PlayerControllerB capturedPlayer = player;
+                GrabbableObject capturedItem = player.currentlyHeldObjectServer;
                 session.VisualCarrier = WeaponThirdPersonVisualCarrier.Attach(
-                    player.currentlyHeldObjectServer,
+                    capturedItem,
                     player,
-                    WeaponLandmarkCatalog.ById(heldProfile.ConfigId));
+                    WeaponLandmarkCatalog.ById(heldProfile.ConfigId),
+                    immediateCalibration: fastCalibrate,
+                    onCalibrated: () =>
+                    {
+                        if (ForeignBodyOwnership.IsCurrentItem(capturedPlayer, capturedItem) &&
+                            Sessions.TryGetValue(capturedPlayer, out RemoteSession current) && current == session)
+                            ReleaseWorldVisualSuppression(capturedPlayer, restoreMeshes: true);
+                    });
+                if (session.VisualCarrier == null || session.VisualCarrier.IsCalibrated)
+                    ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+            }
+            else
+            {
+                ReleaseWorldVisualSuppression(player, restoreMeshes: true);
             }
             Sessions[player] = session;
+            EnsureTpOnBeforeRenderHook();
             NextStartAttempt.Remove(player);
             if (ForeignYields.TryGetValue(player, out ForeignYield foreignYield))
             {
@@ -1547,6 +1656,7 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static void StopForHeldItemStow(PlayerControllerB player)
         {
+            ReleaseWorldVisualSuppression(player, restoreMeshes: false);
             if (!TryStopSessionNow(player))
                 return;
 
@@ -1564,7 +1674,23 @@ namespace Y4NGZUpgrades.Weapons
         /// </summary>
         internal static bool StopForForeignOwner(PlayerControllerB player, string reason)
         {
-            if (!TryStopSessionNow(player))
+            bool stopped = TryStopSessionNow(player);
+            if (player != null)
+            {
+                GrabbableObject held = player.currentlyHeldObjectServer;
+                if (held != null &&
+                    !held.isPocketed &&
+                    held.playerHeldBy == player)
+                {
+                    ResolveHeldProfile(player, out _, out TpWeaponProfile heldProfile);
+                    if (heldProfile != null)
+                    {
+                        SuppressWorldVisuals(player, held, ShouldPresentPlayer(player, heldProfile));
+                    }
+                }
+            }
+
+            if (!stopped)
                 return false;
 
             MarkForeignYield(player, reason);
@@ -1599,8 +1725,7 @@ namespace Y4NGZUpgrades.Weapons
                 ForeignYields[player] = foreignYield;
             }
 
-            foreignYield.Reason = reason;
-            foreignYield.ClearSince = -1f;
+            foreignYield.Observe(reason, player.performingEmote);
             NextStartAttempt.Remove(player);
         }
 
@@ -1624,7 +1749,7 @@ namespace Y4NGZUpgrades.Weapons
                 }
                 else
                 {
-                    foreignYield.ClearSince = -1f;
+                    foreignYield.Observe(reason, player.performingEmote);
                 }
 
                 return false;
@@ -1633,18 +1758,240 @@ namespace Y4NGZUpgrades.Weapons
             if (foreignYield == null)
                 return true;
 
-            float now = UnityEngine.Time.unscaledTime;
-            if (foreignYield.ClearSince < 0f)
-            {
-                foreignYield.ClearSince = now;
-                return false;
-            }
-
-            if (now - foreignYield.ClearSince < ForeignBodyOwnership.ForeignOwnerSettleSeconds)
+            bool settled = foreignYield.Settled(UnityEngine.Time.unscaledTime, out bool clearEmote);
+            if (clearEmote)
+                OnEmoteEndedForThirdPerson(player);
+            if (!settled)
                 return false;
 
             Animator body = player.playerBodyAnimator;
             return body == null || !body.IsInTransition(0);
+        }
+
+        private static void OnEmoteEndedForThirdPerson(PlayerControllerB player)
+        {
+            if (player == null)
+                return;
+
+            Animator body = player.playerBodyAnimator;
+            if (body != null)
+            {
+                try
+                {
+                    if (body.GetInteger("emoteNumber") != 0)
+                        body.SetInteger("emoteNumber", 0);
+                }
+                catch
+                {
+                }
+            }
+
+            // TooManyEmotes resets all ItemSlots' parentObject back to localItemHolder on emote stop
+            // even when viewing the local body in DebugThirdPerson (or on remote slots). Restore
+            // serverItemHolder when the world body owns presentation.
+            GrabbableObject held = player.currentlyHeldObjectServer;
+            if (held != null &&
+                !held.isPocketed &&
+                player.serverItemHolder != null &&
+                held.parentObject == player.localItemHolder &&
+                (IsRemotePlayer(player) || ArmVisibilityOwner.IsDebugThirdPersonActive()))
+            {
+                held.parentObject = player.serverItemHolder;
+            }
+        }
+
+        internal static bool IsSuppressingWorldVisualsFor(PlayerControllerB player, GrabbableObject item)
+        {
+            if (player == null || item == null || item.isPocketed)
+                return false;
+
+            if (!SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression sup))
+                return false;
+
+            if (sup.Item != item || !ForeignBodyOwnership.IsCurrentItem(player, item) || item.isHeldByEnemy)
+                return false;
+
+            if (ForeignBodyOwnership.TryGetOwner(player, out _))
+            {
+                return true;
+            }
+
+            if (sup.WaitingForCarrierCalibration)
+            {
+                if (sup.CalibrationDeadlineUnscaledTime > 0f &&
+                    UnityEngine.Time.unscaledTime >= sup.CalibrationDeadlineUnscaledTime)
+                {
+                    return false;
+                }
+                return true;
+            }
+
+            return false;
+        }
+
+        private static void SuppressWorldVisuals(
+            PlayerControllerB player,
+            GrabbableObject item,
+            bool waitForCalibration)
+        {
+            if (player == null || item == null || item.isPocketed)
+                return;
+
+            if (!SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression sup))
+            {
+                sup = new WorldVisualSuppression();
+                SuppressedWorldVisuals[player] = sup;
+            }
+
+            if (sup.Item != item || sup.Renderers == null || sup.Renderers.Length == 0)
+            {
+                sup.Item = item;
+                sup.Renderers = WeaponVisuals.GetVisualRenderers(item.gameObject);
+                sup.WaitingForCarrierCalibration = false;
+                sup.CalibrationDeadlineUnscaledTime = -1f;
+            }
+
+            if (waitForCalibration)
+            {
+                sup.WaitingForCarrierCalibration = true;
+                sup.CalibrationDeadlineUnscaledTime = -1f;
+            }
+
+            ApplyWorldVisualHidden(sup);
+        }
+
+        private static void ApplyWorldVisualHidden(WorldVisualSuppression sup)
+        {
+            if (sup?.Item == null)
+                return;
+
+            try
+            {
+                sup.Item.EnableItemMeshes(false);
+            }
+            catch
+            {
+            }
+
+            Renderer[] renderers = sup.Renderers;
+            if (renderers == null)
+                return;
+
+            for (int i = 0; i < renderers.Length; i++)
+            {
+                if (renderers[i] != null)
+                    renderers[i].enabled = false;
+            }
+        }
+
+        private static void TickForeignYieldWorldVisualSuppression(PlayerControllerB player)
+        {
+            if (player == null)
+                return;
+
+            GrabbableObject held = player.currentlyHeldObjectServer;
+            if (!ForeignBodyOwnership.IsCurrentItem(player, held))
+            {
+                if (SuppressedWorldVisuals.ContainsKey(player))
+                    ReleaseWorldVisualSuppression(player, restoreMeshes: false);
+                return;
+            }
+
+            // Every full-body owner needs the hands free. A catch can set both enemy
+            // and special-interact flags, and an explicit claim outranks both.
+            if (ForeignBodyOwnership.TryGetOwner(player, out _))
+            {
+                // Only called for a player with an eligible third-person profile.
+                SuppressWorldVisuals(player, held, waitForCalibration: true);
+                return;
+            }
+
+            // An item can be replaced during the exit. Follow the live selection without
+            // restarting the deadline on each change or showing an uncalibrated model.
+            if (!ForeignYields.TryGetValue(player, out ForeignYield pending))
+                return;
+            float deadline = pending.ReadyAt + CalibrationSafetySeconds;
+            if (UnityEngine.Time.unscaledTime >= deadline)
+            {
+                ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+                return;
+            }
+            SuppressWorldVisuals(player, held, waitForCalibration: true);
+            SuppressedWorldVisuals[player].CalibrationDeadlineUnscaledTime = deadline;
+        }
+
+        private static void TickSuppressedWorldVisualsForActiveSession(
+            PlayerControllerB player,
+            RemoteSession session)
+        {
+            if (!SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression sup))
+                return;
+
+            if (!ForeignBodyOwnership.IsCurrentItem(player, sup.Item) || sup.Item.isHeldByEnemy)
+            {
+                ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+                return;
+            }
+            if (sup.CalibrationDeadlineUnscaledTime < 0f)
+                sup.CalibrationDeadlineUnscaledTime = UnityEngine.Time.unscaledTime + CalibrationSafetySeconds;
+
+            if (session.VisualCarrier == null ||
+                session.VisualCarrier.IsCalibrated ||
+                (sup.CalibrationDeadlineUnscaledTime > 0f &&
+                 UnityEngine.Time.unscaledTime >= sup.CalibrationDeadlineUnscaledTime))
+            {
+                ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+                return;
+            }
+
+            ApplyWorldVisualHidden(sup);
+        }
+
+        private static void ReleaseWorldVisualSuppression(PlayerControllerB player, bool restoreMeshes)
+        {
+            if (player == null || !SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression sup))
+                return;
+
+            SuppressedWorldVisuals.Remove(player);
+            if (!restoreMeshes || !ForeignBodyOwnership.CanRestoreWorldVisuals(player, sup.Item))
+                return;
+            if (WeaponFirstPersonAnimation.IsSuppressingWorldVisualsFor(player, sup.Item))
+                return;
+
+            try
+            {
+                sup.Item.EnableItemMeshes(true);
+            }
+            catch
+            {
+            }
+
+            Renderer[] renderers = sup.Renderers;
+            if (renderers != null)
+            {
+                bool hideRocketSeat = sup.Item is Y4NGZWeaponBase wb && wb.Magazine <= 0 && !wb.IsReloading;
+                for (int i = 0; i < renderers.Length; i++)
+                {
+                    Renderer r = renderers[i];
+                    if (r == null)
+                        continue;
+                    if (hideRocketSeat && IsDescendantOfRocketSeat(r.transform, sup.Item.transform))
+                        continue;
+                    r.enabled = true;
+                }
+            }
+        }
+
+        private static bool IsDescendantOfRocketSeat(Transform node, Transform stopAt)
+        {
+            Transform current = node;
+            while (current != null && current != stopAt)
+            {
+                if (current.name.IndexOf("RocketSeat", StringComparison.OrdinalIgnoreCase) >= 0)
+                    return true;
+                current = current.parent;
+            }
+            return false;
         }
 
         /// <summary>
@@ -1754,10 +2101,12 @@ namespace Y4NGZUpgrades.Weapons
 
             if (session.ContinuousFiring != firing)
             {
-                LCInteractionAnimationAPI.TrySetInteractionBool(
+                bool accepted = LCInteractionAnimationAPI.TrySetInteractionBool(
                     session.Handle,
                     session.Profile.ContinuousFiringBool,
                     firing);
+                if (accepted && firing && session.Profile == FlamethrowerProfile)
+                    InterruptIdleLower(session, null);
                 session.ContinuousFiring = firing;
             }
 
@@ -1771,7 +2120,11 @@ namespace Y4NGZUpgrades.Weapons
         private static void FireArmsTrigger(RemoteSession session, string triggerName, string action)
         {
             if (LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, triggerName))
+            {
+                if (session.Profile == FlamethrowerProfile)
+                    InterruptIdleLower(session, triggerName);
                 return;
+            }
 
             if (session.ArmsTriggerRejectionLogged)
                 return;
@@ -1812,6 +2165,7 @@ namespace Y4NGZUpgrades.Weapons
             TpWeaponProfile profile = session.Profile;
             if (LCInteractionAnimationAPI.TryFireInteractionTrigger(session.Handle, trigger))
             {
+                InterruptIdleLower(session, trigger);
                 // An acceptance ends a rejection episode, so a working pack whose session was not
                 // live yet reports its next rejection too. Guarded on Count: no hashing while empty.
                 if (profile != null && profile.RejectedTriggersLogged.Count > 0)
@@ -1828,6 +2182,45 @@ namespace Y4NGZUpgrades.Weapons
                     $"'{trigger}' (its pack lacks it, or the session is not live); further rejections " +
                     "are not logged until it is accepted.");
             return false;
+        }
+
+        // Hold -> Rest is a non-interruptible blend on these controllers.
+        // An accepted action can wait nearly half a second while the model
+        // already moves. Redirect only lowering and fully lowered poses.
+        private static void InterruptIdleLower(RemoteSession session, string trigger)
+        {
+            string id = session.Profile?.ConfigId;
+            string layerName = id == WeaponCatalog.Kar98KId ? "Kar98KThirdPerson" :
+                id == WeaponCatalog.MX16A4Id ? "MX16A4ThirdPerson" :
+                id == WeaponCatalog.X18Id ? "X18ThirdPerson" :
+                id == WeaponCatalog.GrenadeLauncherId ? "GrenadeLauncherThirdPerson" :
+                id == WeaponCatalog.FlameThrowerId ? "FlamethrowerThirdPerson" : null;
+            if (layerName == null || session.Player == null)
+                return;
+
+            Animator body = session.Player.playerBodyAnimator;
+            int layer = body != null ? body.GetLayerIndex(layerName) : -1;
+            if (layer < 0)
+                return;
+
+            int current = body.GetCurrentAnimatorStateInfo(layer).shortNameHash;
+            int rest = Animator.StringToHash("Rest");
+            bool idle = body.IsInTransition(layer)
+                ? current == Animator.StringToHash("Hold") && body.GetNextAnimatorStateInfo(layer).shortNameHash == rest
+                : current == rest;
+            if (!idle)
+                return;
+
+            // The stream enters Fire via a persistent bool. Only discrete
+            // actions have a trigger to consume on this redirect.
+            string action = trigger == null ? "Fire" : trigger.Substring(trigger.LastIndexOf('_') + 1);
+            int state = Animator.StringToHash(layerName + "." + action);
+            if (!body.HasState(layer, state))
+                return;
+
+            if (trigger != null)
+                body.ResetTrigger(trigger);
+            body.CrossFadeInFixedTime(state, 0.04f, layer, 0f);
         }
 
         /// <summary>Restart the idle clock and raise the weapon if it was lowered.</summary>
@@ -1906,6 +2299,51 @@ namespace Y4NGZUpgrades.Weapons
             SelfViewClock.LastFire = now;
         }
 
+        private static bool IsPlayerActivelyMoving(RemoteSession session)
+        {
+            PlayerControllerB player = session?.Player;
+            if (player == null)
+                return false;
+
+            if (player.isSprinting || player.isWalking)
+                return true;
+
+            Animator body = player.playerBodyAnimator;
+            if (body != null)
+            {
+                try
+                {
+                    if (body.GetBool("Walking"))
+                        return true;
+                }
+                catch
+                {
+                }
+            }
+
+            float now = UnityEngine.Time.time;
+            Vector3 currentPos = player.transform.position;
+            if (session.LastSampledPositionTime < 0f)
+            {
+                session.LastSampledPosition = currentPos;
+                session.LastSampledPositionTime = now;
+                return false;
+            }
+
+            float dt = now - session.LastSampledPositionTime;
+            if (dt < 0.005f)
+                return false;
+
+            float dist = Vector3.Distance(currentPos, session.LastSampledPosition);
+            session.LastSampledPosition = currentPos;
+            session.LastSampledPositionTime = now;
+
+            if (dt > 0.5f || dist > 2.0f)
+                return false;
+
+            return (dist / dt) > 0.35f;
+        }
+
         /// <summary>
         /// Lower the weapon once the holder has been idle for the configured delay (#474). Third
         /// person only: this runs for sessions this bridge owns, and the first-person arms are a
@@ -1917,6 +2355,18 @@ namespace Y4NGZUpgrades.Weapons
             TpWeaponProfile profile = session.Profile;
             if (string.IsNullOrWhiteSpace(profile.LoweredBool))
                 return;
+
+            // Suppress Scavenger-tuned chest tuck (-40 deg, 1.75 cm clearance) on custom replacement
+            // suits whose broader human/animatronic chests would clip into the lowered rifle.
+            if (ExternalPlayerModelSyncBridge.HasActiveBodyReplacement(session.Player))
+            {
+                if (session.RestPose.Lowered)
+                    MarkActivity(session);
+                return;
+            }
+
+            if (IsPlayerActivelyMoving(session))
+                MarkActivity(session);
 
             float delay = RestDelaySeconds();
             if (session.RestPose.Lowered)
@@ -2102,6 +2552,9 @@ namespace Y4NGZUpgrades.Weapons
                 string.Equals(configId, WeaponCatalog.CrowbarId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.MacheteId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.ExtinguisherId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.GrenadeLauncherId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.NetGunId, StringComparison.Ordinal) ||
+                string.Equals(configId, WeaponCatalog.RiotShieldId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.MX16A4Id, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.RevolverId, StringComparison.Ordinal) ||
                 string.Equals(configId, WeaponCatalog.FlameThrowerId, StringComparison.Ordinal) ||
@@ -2168,6 +2621,9 @@ namespace Y4NGZUpgrades.Weapons
                    profile == CrowbarProfile ||
                    profile == MacheteProfile ||
                    profile == ExtinguisherProfile ||
+                   profile == GrenadeLauncherProfile ||
+                   profile == NetGunProfile ||
+                   profile == RiotShieldProfile ||
                    profile == MX16A4Profile ||
                    profile == RevolverProfile ||
                    profile == FlamethrowerProfile ||
@@ -2208,8 +2664,165 @@ namespace Y4NGZUpgrades.Weapons
                 $"cameraLocal={cameraLocal} owner={(active ? "TP body/world" : "FP arms")}.");
         }
 
+        internal static void TickPlayerLateUpdate(PlayerControllerB player)
+        {
+            if (player == null)
+                return;
+
+            if (SuppressedWorldVisuals.TryGetValue(player, out WorldVisualSuppression sup))
+            {
+                if (IsSuppressingWorldVisualsFor(player, sup.Item))
+                {
+                    ApplyWorldVisualHidden(sup);
+                }
+                else
+                {
+                    ReleaseWorldVisualSuppression(player, restoreMeshes: true);
+                }
+            }
+
+            if (!Sessions.TryGetValue(player, out RemoteSession session) ||
+                session == null ||
+                !session.Handle.IsValid ||
+                !LCInteractionAnimationAPI.IsInteractionActive(session.Handle))
+            {
+                return;
+            }
+
+            if (!ExternalPlayerModelSyncBridge.HasActiveBodyReplacement(player))
+                return;
+
+            ApplyThirdPersonFingerPosesToMetarig(session, computeFinals: true);
+            ExternalPlayerModelSyncBridge.SyncExternalAvatarFromVanillaBody(player);
+        }
+
+        private static void EnsureTpOnBeforeRenderHook()
+        {
+            if (TpOnBeforeRenderHooked)
+                return;
+
+            TpOnBeforeRenderHooked = true;
+            Application.onBeforeRender += OnBeforeRenderEnforceThirdPersonFingers;
+        }
+
+        private static void OnBeforeRenderEnforceThirdPersonFingers()
+        {
+            if (Sessions.Count == 0)
+                return;
+
+            foreach (KeyValuePair<PlayerControllerB, RemoteSession> pair in Sessions)
+            {
+                PlayerControllerB player = pair.Key;
+                RemoteSession session = pair.Value;
+                if (player == null ||
+                    session == null ||
+                    !session.Handle.IsValid ||
+                    !LCInteractionAnimationAPI.IsInteractionActive(session.Handle) ||
+                    !ExternalPlayerModelSyncBridge.HasActiveBodyReplacement(player))
+                {
+                    continue;
+                }
+
+                ApplyThirdPersonFingerPosesToMetarig(session, computeFinals: false);
+                ExternalPlayerModelSyncBridge.SyncExternalAvatarFromVanillaBody(player);
+            }
+        }
+
+        private static void ApplyThirdPersonFingerPosesToMetarig(RemoteSession session, bool computeFinals)
+        {
+            PlayerControllerB player = session.Player;
+            if (player == null || session.Profile == null)
+                return;
+
+            WeaponFirstPersonAnimation.FpWeaponProfile fpProfile =
+                WeaponFirstPersonAnimation.GetLoadedFingerPoseProfile(session.Profile.ConfigId);
+            if (fpProfile?.FingerPoses == null || fpProfile.FingerPoses.Length == 0)
+                return;
+
+            if (!session.TpFingerBindingsResolved)
+            {
+                session.TpFingerBindingsResolved = true;
+                Transform bodyRoot = player.playerBodyAnimator != null
+                    ? player.playerBodyAnimator.transform
+                    : player.transform;
+                Transform leftHand = bodyRoot.Find("spine/spine.001/spine.002/spine.003/shoulder.L/arm.L_upper/arm.L_lower/hand.L");
+                Transform rightHand = bodyRoot.Find("spine/spine.001/spine.002/spine.003/shoulder.R/arm.R_upper/arm.R_lower/hand.R");
+                var bindings = new List<(Transform, WeaponFirstPersonAnimation.StaticFingerPose)>(fpProfile.FingerPoses.Length);
+                foreach (WeaponFirstPersonAnimation.StaticFingerPose pose in fpProfile.FingerPoses)
+                {
+                    if (pose == null || string.IsNullOrEmpty(pose.relativePath))
+                        continue;
+
+                    Transform hand = string.Equals(pose.hand, "hand.L", StringComparison.Ordinal) ? leftHand : rightHand;
+                    if (hand == null)
+                        continue;
+
+                    Transform bone = hand.Find(pose.relativePath);
+                    if (bone == null)
+                    {
+                        int slash = pose.relativePath.LastIndexOf('/');
+                        string leaf = slash >= 0 ? pose.relativePath.Substring(slash + 1) : pose.relativePath;
+                        bone = FindDescendantByExactName(hand, leaf);
+                    }
+
+                    if (bone != null)
+                        bindings.Add((bone, pose));
+                }
+
+                session.TpFingerBindings = bindings.ToArray();
+                session.TpFingerFinals = new Quaternion[session.TpFingerBindings.Length];
+            }
+
+            if (session.TpFingerBindings == null || session.TpFingerBindings.Length == 0)
+                return;
+
+            for (int i = 0; i < session.TpFingerBindings.Length; i++)
+            {
+                Transform bone = session.TpFingerBindings[i].bone;
+                if (bone == null)
+                    continue;
+
+                if (computeFinals)
+                {
+                    Quaternion rot = WeaponFirstPersonAnimation.ComputeEnforcedFingerRotation(
+                        fpProfile,
+                        session.TpFingerBindings[i].pose,
+                        bone.localRotation);
+                    session.TpFingerFinals[i] = rot;
+                    bone.localRotation = rot;
+                }
+                else
+                {
+                    bone.localRotation = session.TpFingerFinals[i];
+                }
+            }
+        }
+
+        private static Transform FindDescendantByExactName(Transform root, string exactName)
+        {
+            if (root == null || string.IsNullOrEmpty(exactName))
+                return null;
+
+            for (int i = 0; i < root.childCount; i++)
+            {
+                Transform child = root.GetChild(i);
+                if (string.Equals(child.name, exactName, StringComparison.Ordinal))
+                    return child;
+
+                Transform match = FindDescendantByExactName(child, exactName);
+                if (match != null)
+                    return match;
+            }
+            return null;
+        }
+
         private static void StopAll(InteractionAnimationStopReason reason)
         {
+            if (TpOnBeforeRenderHooked)
+            {
+                Application.onBeforeRender -= OnBeforeRenderEnforceThirdPersonFingers;
+                TpOnBeforeRenderHooked = false;
+            }
             foreach (RemoteSession session in Sessions.Values)
             {
                 if (session?.Handle.IsValid == true)
@@ -2221,6 +2834,8 @@ namespace Y4NGZUpgrades.Weapons
             ContinuousStates.Clear();
             ChainsawPoses.Clear();
             ForeignYields.Clear();
+            SuppressedWorldVisuals.Clear();
+            ExternalPlayerModelSyncBridge.ClearCache();
             ForeignBodyOwnership.ClearAll();
             LocalThirdPersonModeKnown = false;
             LocalThirdPersonModeActive = false;

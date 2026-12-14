@@ -34,7 +34,8 @@ namespace Y4NGZUpgrades.Weapons
         /// <summary>The swing's 3D source is audible to this many metres, as the chainsaw's.</summary>
         private const float AudioMaxDistance = 30f;
         /// <summary>The sweep's scratch size: one swing reaches at most this many colliders.</summary>
-        private const int MaxSweepHits = 32;
+        private const int MaxSweepHits = 64;
+        private static int _meleeEnemyLayerMask;
 
         /// <summary>Every initialised, not yet despawned driver, for <see cref="CancelAll"/>.</summary>
         private static readonly List<MeleeSwingDriver> Live = new List<MeleeSwingDriver>();
@@ -82,6 +83,10 @@ namespace Y4NGZUpgrades.Weapons
         private bool _missingProfileLogged;
         /// <summary>Server: refusals log at most once a second per weapon.</summary>
         private float _nextRefusalLog;
+        /// <summary>Server: validated aim direction sent by a remote holder at swing press, kept as a
+        /// fallback when the host's lagged copy of their camera pitch misses at contact time (BetterArmory#11).</summary>
+        private bool _hasRemoteRequestForward;
+        private Vector3 _remoteRequestForward;
 
         private MeleeSwingProfile Profile
         {
@@ -296,11 +301,14 @@ namespace Y4NGZUpgrades.Weapons
             }
 
             MeleeSwingRules.Accept(_server, profile, now, serial, variant, holder.actualClientId);
+            bool isRemoteHolder = holder != LocalPlayerLookup.Resolve();
+            _hasRemoteRequestForward = isRemoteHolder && forward.sqrMagnitude > 1e-6f;
+            _remoteRequestForward = _hasRemoteRequestForward ? forward.normalized : Vector3.forward;
             byte acceptedVariant = _server.PendingVariant;
             float acceptedServerTime = manager.ServerTime.TimeAsFloat;
 
             // The host's own swing already played in LocalPress; a remote holder's plays here.
-            if (holder != LocalPlayerLookup.Resolve())
+            if (isRemoteHolder)
                 PlayRemoteSwing(holder, profile, acceptedVariant, serial);
 
             MeleeSwingNet.PublishSwingState(
@@ -346,6 +354,7 @@ namespace Y4NGZUpgrades.Weapons
             }
             finally
             {
+                _hasRemoteRequestForward = false;
                 MeleeSwingRules.CompleteHit(server);
             }
         }
@@ -356,23 +365,47 @@ namespace Y4NGZUpgrades.Weapons
         /// player are hit, at most one of each; with neither, a world surface straight ahead takes
         /// the impact. Each applied hit is drawn here and announced to everyone else.
         /// </summary>
+        private static int ResolveMeleeTargetMask(StartOfRound round)
+        {
+            if (_meleeEnemyLayerMask == 0)
+            {
+                int enemies = LayerMask.GetMask("Enemies", "EnemiesNotRendered");
+                if (enemies == 0)
+                    enemies = (1 << 19) | (1 << 23);
+                _meleeEnemyLayerMask = enemies;
+            }
+            int players = round != null && round.playersMask != 0 ? round.playersMask : (1 << 3);
+            return _meleeEnemyLayerMask | players;
+        }
+
         private void ServerPerformSweep(PlayerControllerB holder, MeleeSwingProfile profile, ushort serial)
         {
             ResolveView(holder, out Vector3 eye, out Vector3 forward, out Quaternion view);
             int count = 0;
             try
             {
-                count = Physics.SphereCastNonAlloc(
-                    eye, profile.RadiusMetres, forward, SweepHits, profile.ReachMetres,
-                    MeleeSwingRules.WorldMaskFists, QueryTriggerInteraction.Collide);
-                count = Mathf.Min(count, SweepHits.Length);
-
-                Candidates.Clear();
                 StartOfRound round = StartOfRound.Instance;
-                for (int i = 0; i < count; i++)
-                    AddCandidate(SweepHits[i], holder, round, eye, forward, profile.RadiusMetres);
-
+                // Sweep ONLY enemy and player layers here (BetterArmory#11): MeleeSwingRules.WorldMaskFists
+                // also includes Room, Colliders and MapHazards, which can fill the NonAlloc buffer in
+                // cluttered interiors/ship and silently drop enemies. ServerHitWorld runs its own raycast
+                // on collidersAndRoomMaskAndDefault when no creature or player is struck.
+                int targetMask = ResolveMeleeTargetMask(round);
+                count = RunTargetSweep(eye, forward, profile, holder, round, targetMask);
                 MeleeSelection selection = MeleeSwingRules.SelectTargets(Candidates, profile.PlayerDamage > 0);
+
+                // If a remote holder aimed cleanly at press time and the host's lagged camera pitch
+                // missed at contact time (still within 60 degrees), retry along their validated direction.
+                if (selection.EnemyIndex < 0 && selection.PlayerIndex < 0
+                    && _hasRemoteRequestForward
+                    && Vector3.Dot(forward, _remoteRequestForward) >= 0.5f)
+                {
+                    ClearSweepScratch(count);
+                    count = RunTargetSweep(eye, _remoteRequestForward, profile, holder, round, targetMask);
+                    selection = MeleeSwingRules.SelectTargets(Candidates, profile.PlayerDamage > 0);
+                    if (selection.EnemyIndex >= 0 || selection.PlayerIndex >= 0)
+                        forward = _remoteRequestForward;
+                }
+
                 bool hit = false;
                 if (selection.EnemyIndex >= 0)
                 {
@@ -395,17 +428,35 @@ namespace Y4NGZUpgrades.Weapons
             }
             finally
             {
-                if (count > 0)
-                    Array.Clear(SweepHits, 0, count);
-                int candidates = Candidates.Count;
-                if (candidates > 0)
-                {
-                    Array.Clear(CandidateColliders, 0, candidates);
-                    Array.Clear(CandidateEnemies, 0, candidates);
-                    Array.Clear(CandidatePlayers, 0, candidates);
-                }
-                Candidates.Clear();
+                ClearSweepScratch(count);
             }
+        }
+
+        private static int RunTargetSweep(
+            Vector3 eye, Vector3 forward, MeleeSwingProfile profile, PlayerControllerB holder, StartOfRound round, int targetMask)
+        {
+            int count = Physics.SphereCastNonAlloc(
+                eye, profile.RadiusMetres, forward, SweepHits, profile.ReachMetres,
+                targetMask, QueryTriggerInteraction.Collide);
+            count = Mathf.Min(count, SweepHits.Length);
+            Candidates.Clear();
+            for (int i = 0; i < count; i++)
+                AddCandidate(SweepHits[i], holder, round, eye, forward, profile.RadiusMetres);
+            return count;
+        }
+
+        private static void ClearSweepScratch(int count)
+        {
+            if (count > 0)
+                Array.Clear(SweepHits, 0, Mathf.Min(count, SweepHits.Length));
+            int candidates = Candidates.Count;
+            if (candidates > 0)
+            {
+                Array.Clear(CandidateColliders, 0, candidates);
+                Array.Clear(CandidateEnemies, 0, candidates);
+                Array.Clear(CandidatePlayers, 0, candidates);
+            }
+            Candidates.Clear();
         }
 
         /// <summary>
@@ -457,8 +508,10 @@ namespace Y4NGZUpgrades.Weapons
                 candidate.TargetKey = enemy.GetInstanceID();
                 candidate.Eligible = !enemy.isEnemyDead && !groundedOnlyHitbox && !doorBetween
                     && !IsBehindEye(eye, forward, point);
-                // The raycast is the dearest check and decides nothing for an ineligible target.
-                candidate.Occluded = candidate.Eligible && FlamethrowerStreamDriver.IsWorldOccluded(eye, point, enemy);
+                // Skip occlusion linecast when the sphere starts inside the collider, matching
+                // vanilla Shovel.cs:186 (BetterArmory#11).
+                candidate.Occluded = candidate.Eligible && !insideAtStart
+                    && FlamethrowerStreamDriver.IsWorldOccluded(eye, point, enemy);
             }
             else
             {
@@ -470,7 +523,7 @@ namespace Y4NGZUpgrades.Weapons
                 candidate.IsHolder = player == holder;
                 candidate.Eligible = player.isPlayerControlled && !player.isPlayerDead
                     && player.inAnimationWithEnemy == null && !IsBehindEye(eye, forward, point);
-                candidate.Occluded = candidate.Eligible && !candidate.IsHolder
+                candidate.Occluded = candidate.Eligible && !candidate.IsHolder && !insideAtStart
                     && FlamethrowerStreamDriver.IsWorldOccluded(eye, point, null);
             }
 

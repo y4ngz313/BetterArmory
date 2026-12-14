@@ -15,6 +15,8 @@ namespace Y4NGZUpgrades.Weapons
     {
         private const string CloudRootName = "Y4NGZ_ExtinguisherCloud";
         private const string VeilRootName = "Y4NGZ_ExtinguisherVeil";
+        private const string LingeringRootName = "Y4NGZ_ExtinguisherLingeringCloud";
+        private const string MonsterMistRootName = "Y4NGZ_ExtinguisherMonsterMist";
         private const string VanillaCloneName = "Y4NGZ_ExtinguisherSteam";
         private const string FallbackName = "Y4NGZ_ExtinguisherSteamFallback";
         private const string OwnObjectPrefix = "Y4NGZ_";
@@ -23,11 +25,10 @@ namespace Y4NGZUpgrades.Weapons
         // carries valves or steam can load after the first spray).
         private const float FallbackScanRetrySeconds = 30f;
 
-        // Flamethrower geometry: the cone leaves the nozzle at this radius. Mirrors ExtinguisherRules.MuzzleRadius
-        // (kept local so this presentation file does not depend on the pure rules file).
-        private const float MuzzleRadiusMetres = 0.2f;
-        private const float MinLifetimeSeconds = 0.7f;
-        private const float MaxLifetimeSeconds = 0.95f;
+        // Matches ExtinguisherRules.MuzzleRadius.
+        private const float MuzzleRadiusMetres = 0.25f;
+        private const float MinLifetimeSeconds = 0.78f;
+        private const float MaxLifetimeSeconds = 1.15f;
 
         // The generated soft sprite.
         private const int SoftTextureSize = 64;
@@ -50,11 +51,12 @@ namespace Y4NGZUpgrades.Weapons
         private static Texture2D _softTexture;
         private static bool _hdrpMaterialLogged;
         private static bool _instanceLogged;
-        private static readonly Material[] _hdrpMaterials = new Material[2];
+        private static readonly Material[] _hdrpMaterials = new Material[3];
         private static readonly Dictionary<Material, Material> CloudInstances = new Dictionary<Material, Material>();
+        private static readonly Dictionary<Material, Material> MistInstances = new Dictionary<Material, Material>();
         private static readonly Dictionary<Material, Material> VeilInstances = new Dictionary<Material, Material>();
 
-        private enum LookKind { Cloud = 0, Veil = 1 }
+        private enum LookKind { Cloud = 0, Veil = 1, MonsterMist = 2 }
 
         /// <summary>
         /// An inactive cloud root, local pose identity, travelling along local +Z for about
@@ -98,6 +100,54 @@ namespace Y4NGZUpgrades.Weapons
                 if (root != null)
                     UnityEngine.Object.Destroy(root);
                 Plugin.Log?.LogWarning("[Extinguisher] building the blind veil failed: " + e.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// A world-space lingering vanilla-steam puff bank left behind by extinguisher spray for 2.2–3.0 s.
+        /// Inactive on return so the pool caller activates and plays it cleanly.
+        /// </summary>
+        internal static GameObject CreateLingeringCloudObject(Vector3 worldPosition, float density)
+        {
+            GameObject root = null;
+            try
+            {
+                root = CreateInactiveRoot(LingeringRootName, null);
+                root.transform.position = worldPosition;
+                if (!TryBuildVanillaClone(root.transform, "lingering cloud", c => ReshapeLingeringClone(c, density)))
+                    BuildLingeringFallback(root.transform, density);
+                return root;
+            }
+            catch (Exception e)
+            {
+                if (root != null)
+                    UnityEngine.Object.Destroy(root);
+                Plugin.Log?.LogWarning("[Extinguisher] building lingering cloud failed: " + e.Message);
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// Compact swirling vanilla-steam puff attached to a blinded monster's eye/head so players see
+        /// clearly that the creature is blinded. Inactive on return.
+        /// </summary>
+        internal static GameObject CreateMonsterBlindMistObject(Transform parent, Vector3 localOffset)
+        {
+            GameObject root = null;
+            try
+            {
+                root = CreateInactiveRoot(MonsterMistRootName, parent);
+                root.transform.localPosition = localOffset;
+                if (!TryBuildVanillaClone(root.transform, "monster blind mist", ReshapeMonsterMistClone))
+                    BuildMonsterMistFallback(root.transform);
+                return root;
+            }
+            catch (Exception e)
+            {
+                if (root != null)
+                    UnityEngine.Object.Destroy(root);
+                Plugin.Log?.LogWarning("[Extinguisher] building monster blind mist failed: " + e.Message);
                 return null;
             }
         }
@@ -239,13 +289,57 @@ namespace Y4NGZUpgrades.Weapons
                 main.scalingMode = ParticleSystemScalingMode.Local;
                 main.gravityModifier = 0f;
                 main.startLifetime = new ParticleSystem.MinMaxCurve(MinLifetimeSeconds, MaxLifetimeSeconds);
-                main.startSpeed = new ParticleSystem.MinMaxCurve(speed * 0.9f, speed * 1.1f);
+                main.startSpeed = new ParticleSystem.MinMaxCurve(speed * 0.9f, speed * 1.15f);
+                main.startRotation = new ParticleSystem.MinMaxCurve(0f, Mathf.PI * 2f);
 
                 ApplyConeShape(particle, angle);
                 ApplyCloudLook(particle, visualEndRadius, density, systems.Length);
                 DisableMotionModules(particle);
+                ApplyCloudBillowDrag(particle);
             }
             ApplyCloneMaterials(clone, LookKind.Cloud);
+        }
+
+        private static void ApplyCloudBillowDrag(ParticleSystem particle)
+        {
+            ParticleSystem.LimitVelocityOverLifetimeModule limit = particle.limitVelocityOverLifetime;
+            limit.enabled = true;
+            limit.limit = 4.2f;
+            limit.dampen = 0.14f;
+        }
+
+        private static void ReshapeLingeringClone(GameObject clone, float density)
+        {
+            clone.transform.localPosition = Vector3.zero;
+            clone.transform.localRotation = Quaternion.identity;
+            clone.transform.localScale = Vector3.one;
+            DisableAudio(clone);
+
+            ParticleSystem[] systems = clone.GetComponentsInChildren<ParticleSystem>(true);
+            foreach (ParticleSystem particle in systems)
+            {
+                ResetTransform(particle.transform, Vector3.zero);
+                ApplyLingeringShape(particle, density, systems.Length);
+                DisableMotionModules(particle);
+            }
+            ApplyCloneMaterials(clone, LookKind.Cloud);
+        }
+
+        private static void ReshapeMonsterMistClone(GameObject clone)
+        {
+            clone.transform.localPosition = Vector3.zero;
+            clone.transform.localRotation = Quaternion.identity;
+            clone.transform.localScale = Vector3.one;
+            DisableAudio(clone);
+
+            ParticleSystem[] systems = clone.GetComponentsInChildren<ParticleSystem>(true);
+            foreach (ParticleSystem particle in systems)
+            {
+                ResetTransform(particle.transform, Vector3.zero);
+                ApplyMonsterMistShape(particle, systems.Length);
+                DisableMotionModules(particle);
+            }
+            ApplyCloneMaterials(clone, LookKind.MonsterMist);
         }
 
         /// <summary>The veil clone: local space, a sphere ahead of the camera, drifting slowly.</summary>
@@ -437,8 +531,104 @@ namespace Y4NGZUpgrades.Weapons
 
             ApplyConeShape(ps, ConeHalfAngleDegrees(range, visualEndRadius));
             ApplyCloudLook(ps, visualEndRadius, density, 1);
+            ApplyCloudBillowDrag(ps);
             ApplySoftRenderer(ps, LookKind.Cloud);
             LogFallbackUsed();
+        }
+
+        private static void BuildLingeringFallback(Transform root, float density)
+        {
+            ParticleSystem ps = CreateFallbackSystem(root);
+            ApplyLingeringShape(ps, density, 1);
+            ApplySoftRenderer(ps, LookKind.Cloud);
+            LogFallbackUsed();
+        }
+
+        private static void BuildMonsterMistFallback(Transform root)
+        {
+            ParticleSystem ps = CreateFallbackSystem(root);
+            ApplyMonsterMistShape(ps, 1);
+            ApplySoftRenderer(ps, LookKind.MonsterMist);
+            LogFallbackUsed();
+        }
+
+        private static void ApplyLingeringShape(ParticleSystem particle, float density, int systemCount)
+        {
+            float clamped = ExtinguisherRules.ClampSprayDensity(density);
+            ParticleSystem.MainModule main = particle.main;
+            main.loop = true;
+            main.playOnAwake = false;
+            main.prewarm = false;
+            main.startDelay = 0f;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.scalingMode = ParticleSystemScalingMode.Local;
+            main.gravityModifier = -0.03f;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(
+                ExtinguisherRules.LingeringCloudLifetimeMin, ExtinguisherRules.LingeringCloudLifetimeMax);
+            main.startSpeed = new ParticleSystem.MinMaxCurve(0.15f, 0.55f);
+            main.startRotation = new ParticleSystem.MinMaxCurve(0f, Mathf.PI * 2f);
+
+            ParticleSystem.ShapeModule shape = particle.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Sphere;
+            shape.radius = ExtinguisherRules.LingeringCloudRadius;
+            shape.radiusThickness = 1f;
+            shape.position = Vector3.zero;
+            shape.rotation = Vector3.zero;
+            shape.scale = Vector3.one;
+
+            ExtinguisherCurveKey[] sizeKeys =
+            {
+                new ExtinguisherCurveKey(0f, 0.45f),
+                new ExtinguisherCurveKey(0.35f, 1.45f),
+                new ExtinguisherCurveKey(0.78f, 1.65f),
+                new ExtinguisherCurveKey(1f, 0f)
+            };
+            ApplyLook(particle,
+                1.05f, 1.75f,
+                ExtinguisherRules.CloudStartColorA, ExtinguisherRules.CloudStartColorB,
+                ExtinguisherRules.CloudAlphaOverLifetime,
+                sizeKeys,
+                (ExtinguisherRules.LingeringCloudBaseRate * clamped) / Math.Max(1, systemCount),
+                Math.Max(1, (int)Math.Ceiling((ExtinguisherRules.LingeringCloudMaxParticles * clamped) / Math.Max(1, systemCount))));
+        }
+
+        private static void ApplyMonsterMistShape(ParticleSystem particle, int systemCount)
+        {
+            ParticleSystem.MainModule main = particle.main;
+            main.loop = true;
+            main.playOnAwake = false;
+            main.prewarm = false;
+            main.startDelay = 0f;
+            main.simulationSpace = ParticleSystemSimulationSpace.World;
+            main.scalingMode = ParticleSystemScalingMode.Local;
+            main.gravityModifier = -0.04f;
+            main.startLifetime = new ParticleSystem.MinMaxCurve(0.65f, 1.05f);
+            main.startSpeed = new ParticleSystem.MinMaxCurve(0.12f, 0.35f);
+            main.startRotation = new ParticleSystem.MinMaxCurve(0f, Mathf.PI * 2f);
+
+            ParticleSystem.ShapeModule shape = particle.shape;
+            shape.enabled = true;
+            shape.shapeType = ParticleSystemShapeType.Sphere;
+            shape.radius = 0.35f;
+            shape.radiusThickness = 1f;
+            shape.position = Vector3.zero;
+            shape.rotation = Vector3.zero;
+            shape.scale = Vector3.one;
+
+            ExtinguisherCurveKey[] sizeKeys =
+            {
+                new ExtinguisherCurveKey(0f, 0.4f),
+                new ExtinguisherCurveKey(0.45f, 1.1f),
+                new ExtinguisherCurveKey(1f, 0f)
+            };
+            ApplyLook(particle,
+                0.45f, 0.8f,
+                ExtinguisherRules.MistStartColorA, ExtinguisherRules.MistStartColorB,
+                ExtinguisherRules.CloudAlphaOverLifetime,
+                sizeKeys,
+                22f / Math.Max(1, systemCount),
+                Math.Max(1, (int)Math.Ceiling(28.0 / Math.Max(1, systemCount))));
         }
 
         private static void BuildVeilFallback(Transform root, float density)
@@ -492,7 +682,7 @@ namespace Y4NGZUpgrades.Weapons
                 _nextMaterialScanAt = Time.unscaledTime + FallbackScanRetrySeconds;
                 _borrowedMaterial = FindVanillaSoftMaterial();
             }
-            if (_borrowedMaterial != null)
+            if (_borrowedMaterial != null && (kind != LookKind.Cloud || IsTransparentSteam(_borrowedMaterial)))
             {
                 if (!_borrowedMaterialLogged)
                 {
@@ -563,7 +753,7 @@ namespace Y4NGZUpgrades.Weapons
         }
 
         /// <summary>
-        /// Path (b): HDRP/Unlit set up like the vanilla Steam material (transparent, additive, no depth write,
+        /// Path (b): HDRP/Unlit set up like the vanilla Steam material (transparent, no depth write,
         /// fog on transparent, double sided) with the generated soft sprite as its colour map and the spec
         /// tint in <c>_UnlitColor</c>. One cached instance per look. Null when the shader does not resolve.
         /// </summary>
@@ -592,7 +782,8 @@ namespace Y4NGZUpgrades.Weapons
             SetFloatIfPresent(material, "_CullMode", 0f);
             SetFloatIfPresent(material, "_EnableFogOnTransparent", 1f);
             material.EnableKeyword("_SURFACE_TYPE_TRANSPARENT");
-            material.EnableKeyword("_BLENDMODE_ADD");
+            if (kind != LookKind.Cloud)
+                material.EnableKeyword("_BLENDMODE_ADD");
             material.EnableKeyword("_ENABLE_FOG_ON_TRANSPARENT");
             material.renderQueue = 3000;
 
@@ -601,14 +792,13 @@ namespace Y4NGZUpgrades.Weapons
                 material.SetTexture("_UnlitColorMap", soft);
             if (material.HasProperty("_MainTex"))
                 material.SetTexture("_MainTex", soft);
-            if (material.HasProperty("_UnlitColor"))
-                material.SetColor("_UnlitColor", MaterialColor(kind));
+            ApplySteamLook(material, kind);
 
             _hdrpMaterials[index] = material;
             if (!_hdrpMaterialLogged)
             {
                 _hdrpMaterialLogged = true;
-                Plugin.Log?.LogInfo("[Extinguisher] soft puff material: HDRP/Unlit additive with the generated "
+                Plugin.Log?.LogInfo("[Extinguisher] soft puff material: HDRP/Unlit with the generated "
                     + SoftTextureSize + "x" + SoftTextureSize + " soft radial sprite.");
             }
             return material;
@@ -620,13 +810,31 @@ namespace Y4NGZUpgrades.Weapons
                 material.SetFloat(property, value);
         }
 
-        /// <summary>The tint written to <c>_UnlitColor</c>: <see cref="ExtinguisherRules.CloudStartColorA"/>'s rgb at the
-        /// look's material alpha.</summary>
-        private static Color MaterialColor(LookKind kind)
+        private static bool IsTransparentSteam(Material material) =>
+            material.shader != null && material.shader.name == "HDRP/Unlit" &&
+            material.HasProperty("_SurfaceType") && material.GetFloat("_SurfaceType") == 1f;
+
+        // Only private material copies reach here. HDRP/Unlit premultiplies transparent
+        // colour, so keep One on the source and attenuate the background on each puff.
+        // Adding hundreds of overlapping sprites washes out the complete camera view.
+        private static void ApplySteamLook(Material material, LookKind kind)
         {
-            ExtinguisherRgba c = ExtinguisherRules.CloudStartColorA;
-            float alpha = kind == LookKind.Veil ? ExtinguisherRules.VeilMaterialAlpha : ExtinguisherRules.CloudMaterialAlpha;
-            return new Color(c.R, c.G, c.B, alpha);
+            bool cloud = kind == LookKind.Cloud;
+            if (cloud && IsTransparentSteam(material))
+            {
+                const float dst = (float)UnityEngine.Rendering.BlendMode.OneMinusSrcAlpha;
+                SetFloatIfPresent(material, "_BlendMode", 0f);
+                SetFloatIfPresent(material, "_SrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
+                SetFloatIfPresent(material, "_DstBlend", dst);
+                SetFloatIfPresent(material, "_AlphaSrcBlend", (float)UnityEngine.Rendering.BlendMode.One);
+                SetFloatIfPresent(material, "_AlphaDstBlend", dst);
+            }
+            if (!material.HasProperty("_UnlitColor"))
+                return;
+            ExtinguisherRgba c = cloud ? ExtinguisherRules.CloudStartColorA : ExtinguisherRules.MistStartColorA;
+            float alpha = cloud ? ExtinguisherRules.CloudMaterialAlpha :
+                kind == LookKind.Veil ? ExtinguisherRules.VeilMaterialAlpha : ExtinguisherRules.MistMaterialAlpha;
+            material.SetColor("_UnlitColor", new Color(c.R, c.G, c.B, alpha));
         }
 
         /// <summary>
@@ -639,7 +847,8 @@ namespace Y4NGZUpgrades.Weapons
         {
             if (vanilla == null)
                 return null;
-            Dictionary<Material, Material> cache = kind == LookKind.Veil ? VeilInstances : CloudInstances;
+            Dictionary<Material, Material> cache = kind == LookKind.Cloud ? CloudInstances :
+                kind == LookKind.Veil ? VeilInstances : MistInstances;
             if (cache.TryGetValue(vanilla, out Material cached) && cached != null)
                 return cached;
 
@@ -649,8 +858,7 @@ namespace Y4NGZUpgrades.Weapons
                 name = "Y4NGZ_Extinguisher" + kind + "Material_" + vanilla.name,
                 hideFlags = HideFlags.HideAndDontSave
             };
-            if (instance.HasProperty("_UnlitColor"))
-                instance.SetColor("_UnlitColor", MaterialColor(kind));
+            ApplySteamLook(instance, kind);
             cache[vanilla] = instance;
             if (!_instanceLogged)
             {

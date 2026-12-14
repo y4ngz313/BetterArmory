@@ -74,6 +74,7 @@ namespace Y4NGZUpgrades.Weapons
 
             BuildPool(in record, duration, playShatter: true);
             MolotovNet.PublishFirePool(in record, duration);
+            CryoIcePools.HostTryMeltNear(point, MolotovRules.PoolRadius);
         }
 
         /// <summary>Client: the host's FirePool. Removes this throw's local bottle and builds the
@@ -142,6 +143,8 @@ namespace Y4NGZUpgrades.Weapons
                     Vector3 position = player.transform.position;
                     if (!MolotovRules.IsInsidePool(position.x - pool.X, position.y - pool.Y, position.z - pool.Z))
                         continue;
+
+                    CryoIcePools.HostThawPlayer(player);
 
                     bool isThrower = player.NetworkObjectId == pool.ThrowerNetworkObjectId;
                     if (!MolotovRules.IsPlayerDamageable(isThrower, age))

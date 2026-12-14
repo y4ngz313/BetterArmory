@@ -2,6 +2,7 @@ using System;
 using GameNetcodeStuff;
 using HarmonyLib;
 using Y4NGZUpgrades.Interactive.Feedback;
+using Y4NGZUpgrades.Weapons.Control;
 
 namespace Y4NGZUpgrades.Weapons.Patches
 {
@@ -13,6 +14,39 @@ namespace Y4NGZUpgrades.Weapons.Patches
     [HarmonyPatch]
     internal static class WeaponPatches
     {
+        private static bool _passengerProbed;
+
+        // All optional plugins have loaded by StartOfRound.Awake. The possession
+        // lock is configured on observers as well as the local victim.
+        private static void InstallPassengerHook()
+        {
+            if (_passengerProbed)
+                return;
+            _passengerProbed = true;
+            try
+            {
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    if (assembly.GetName().Name != "Y4NGZPoltergeist")
+                        continue;
+                    var configure = PassengerPossession.FindConfigure(
+                        assembly.GetType("Y4NGZPoltergeist.AI.PoltergeistPossessionLock"));
+                    if (configure == null)
+                    {
+                        Plugin.Log?.LogWarning("[BA.BodyOwner] Unrecognized Passenger lock. Skipping compatibility hook.");
+                        return;
+                    }
+                    Plugin.HarmonyInstance.Patch(configure, postfix: new HarmonyMethod(
+                        typeof(PassengerPossession), nameof(PassengerPossession.AfterConfigure)));
+                    return;
+                }
+            }
+            catch (Exception error)
+            {
+                Plugin.Log?.LogWarning("[BA.BodyOwner] Passenger hook unavailable: " + error.Message);
+            }
+        }
+
         /// <summary>
         /// <b>The magazine survives changing hands.</b> Every client initialises a spawned weapon to
         /// a full magazine (<c>Y4NGZWeaponBase.Start</c> / <c>Y4NGZWeaponItem.Awake</c>) and only
@@ -151,9 +185,9 @@ namespace Y4NGZUpgrades.Weapons.Patches
                 int grant = Plugin.WeaponsDevGrantShells != null ? Plugin.WeaponsDevGrantShells.Value : 0;
                 if (weapon.Config.AmmoType == WeaponAmmoType.Fuel && grant > 0)
                     grant = Math.Max(grant, 200);
-                // Once per ammo family per save. Granting on every equip made drop-and-pick-up an
-                // ammunition faucet — see AmmoReserve.TryDevGrantOnce.
-                if (AmmoReserve.TryDevGrantOnce(weapon.Config.AmmoType, grant))
+                // Once per ammo family per save, reserve families only. Granting on every equip made
+                // drop-and-pick-up an ammunition faucet — see AmmoReserve.TryDevGrantOnce.
+                if (AmmoStorage.TryDevGrantOnce(weapon.Config.AmmoType, grant))
                 {
                     Plugin.Log?.LogInfo($"[Y4NGZWeapons] Dev-granted {grant} rounds ({weapon.Config.AmmoType}) on equip (reserve was empty; once per ammo family per save).");
                 }
@@ -217,6 +251,7 @@ namespace Y4NGZUpgrades.Weapons.Patches
         [HarmonyPostfix]
         private static void StartOfRoundAwake_Postfix(StartOfRound __instance)
         {
+            InstallPassengerHook();
             try
             {
                 WeaponRegistry.TryRegisterAll();
@@ -264,6 +299,8 @@ namespace Y4NGZUpgrades.Weapons.Patches
             // Moved off Y4NGZUpgrades' EnemyStatusEffectPatch with the flamethrower (#266); same
             // hook, same moment.
             FlamethrowerStreamDriver.RegisterNetworkHandlers();
+            BetterArmory.Effects.StandaloneBurnNet.RegisterHandlers();
+            FireCharredEnemyNet.RequestSnapshotFromHost();
         }
 
         // Per-round reset, dispatched by RoundLifecycle.RoundStarted. It used to postfix
@@ -271,8 +308,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
         internal static void OnRoundStarted()
         {
             Y4NGZWeaponNet.RegisterHandlers();
+            BetterArmory.Effects.StandaloneBurnNet.RegisterHandlers();
+            BetterArmory.Effects.StandaloneBurnNet.ClearAll();
             FlamethrowerStreamDriver.ResetEnemyTouches();
             FlamethrowerStreamDriver.ResetPlayerBurns();
+            FireCharredEnemy.ResetAll();
+            EnemyControlEffects.ResetAll();
+            PlayerControlEffects.ResetAll();
             Y4NGZWeaponBallistics.ResetEnemyForceCarry();
             FlamethrowerStreamDriver.StopAllAudio();
             WeaponMuzzleFlash.StopAll();
@@ -304,7 +346,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
         /// </summary>
         internal static void OnEndOfGame()
         {
+            BetterArmory.Effects.StandaloneBurnNet.ClearAll();
             FlamethrowerStreamDriver.StopAllAudio();
+            FireCharredEnemy.ResetAll();
+            EnemyControlEffects.ResetAll();
+            PlayerControlEffects.ResetAll();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();
             WeaponBulletHoleDecals.StopAll();
@@ -313,7 +359,11 @@ namespace Y4NGZUpgrades.Weapons.Patches
 
         internal static void OnShipLeft()
         {
+            BetterArmory.Effects.StandaloneBurnNet.ClearAll();
             FlamethrowerStreamDriver.StopAllAudio();
+            FireCharredEnemy.ResetAll();
+            EnemyControlEffects.ResetAll();
+            PlayerControlEffects.ResetAll();
         }
 
         internal static void OnShipReadyToLand()
@@ -327,9 +377,13 @@ namespace Y4NGZUpgrades.Weapons.Patches
         internal static void OnDisconnected()
         {
             Y4NGZWeaponNet.Reset();
+            BetterArmory.Effects.StandaloneBurnNet.Reset();
             FlamethrowerStreamDriver.ResetNetworkHandlers();
             FlamethrowerStreamDriver.ResetEnemyTouches();
             FlamethrowerStreamDriver.ResetPlayerBurns();
+            FireCharredEnemy.ResetAll();
+            EnemyControlEffects.ResetAll();
+            PlayerControlEffects.ResetAll();
             Y4NGZWeaponBallistics.ResetEnemyForceCarry();
             WeaponMuzzleFlash.StopAll();
             WeaponImpactEffects.StopAll();

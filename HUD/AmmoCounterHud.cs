@@ -13,7 +13,9 @@ using Y4NGZUpgrades.Weapons.Patches;
 namespace Y4NGZUpgrades.HUD
 {
     /// <summary>
-    /// Compact loaded/reserve display for the held Y4NGZ weapon. Ammo is persistent
+    /// Compact loaded/spare display for the held Y4NGZ weapon; the spare is the family's
+    /// <see cref="AmmoStorage"/> count (the reserve, or the rounds in its boxes in the slots while
+    /// <c>[Storage] Mode</c> keeps it as inventory items). Ammo is persistent
     /// state rather than a contextual instruction, so it owns a fixed bottom-right
     /// anchor and never participates in prompt fading or the top-right contract stack.
     ///
@@ -34,7 +36,9 @@ namespace Y4NGZUpgrades.HUD
     /// A held throwable underlines its band and dims the last carried weapon's readout.
     /// Both roots share the vanilla clock font and accent, host scale and pause-menu layering.
     /// The row fades over 0.35 s; a manual swap clicks and flashes its badge for half a second.
-    /// "HUD / Throwable Widget" off keeps the row hidden entirely.
+    /// "HUD / Throwable Widget" off keeps the row hidden entirely, and so does a
+    /// <c>[Storage] Mode</c> that keeps throwables as inventory items: a held one is then an
+    /// ordinary item in hand, which neither dims nor remembers the last weapon's readout.
     ///
     /// UNDER Y4NGZUI'S IMMERSIVE HOTBAR. While <c>HotbarAmmoHostBridge.OwnsAmmoReadout</c> is true
     /// (read once per frame), neither the panel nor the row draws; the widget's state, fade and swap
@@ -241,7 +245,9 @@ namespace Y4NGZUpgrades.HUD
                 return;
             }
 
-            bool heldThrowable = GrenadeThrowPatches.TryGetLocalHeldThrowable(out ThrowableKind heldKind);
+            bool throwablesInInventory = AmmoStorage.ThrowablesInInventory;
+            ThrowableKind heldKind = default;
+            bool heldThrowable = !throwablesInInventory && GrenadeThrowPatches.TryGetLocalHeldThrowable(out heldKind);
             GrabbableObject held = player.currentlyHeldObjectServer;
             bool weapon = TryResolveWeaponAmmo(
                 held != null && !held.isPocketed ? held : null,
@@ -260,14 +266,19 @@ namespace Y4NGZUpgrades.HUD
                 _lastWeapon, out magazine, out size, out reserve, out readout, out rev);
             // The weapon whose ammo the row shows: the remembered one while a throwable is in hand.
             GrabbableObject shownWeapon = remembered ? _lastWeapon : held;
-            ThrowableKind kind = heldThrowable ? heldKind : ThrowableSelector.LastActive;
-            // Read the post-consumption reserve while holding: the selector's pre-throw
-            // snapshot can still include the unit now in hand.
-            bool heldCounted = ThrowableSelector.TryGetAmmoType(kind, out WeaponAmmoType ammo) && heldThrowable;
-            int throwables = ThrowableSelectorModel.WidgetCount(
-                heldCounted, heldCounted ? AmmoReserve.Get(ammo) : 0, ThrowableSelector.LastActiveReserve);
+            ThrowableKind kind = default;
+            int throwables = 0;
+            if (!throwablesInInventory)
+            {
+                kind = heldThrowable ? heldKind : ThrowableSelector.LastActive;
+                // Read the post-consumption reserve while holding: the selector's pre-throw
+                // snapshot can still include the unit now in hand.
+                bool heldCounted = ThrowableSelector.TryGetAmmoType(kind, out WeaponAmmoType ammo) && heldThrowable;
+                throwables = ThrowableSelectorModel.WidgetCount(
+                    heldCounted, heldCounted ? AmmoStorage.Get(ammo) : 0, ThrowableSelector.LastActiveReserve);
+            }
             ConfigEntry<bool> widgetConfig = ArmoryContentConfig.ThrowableWidget;
-            bool widget = ThrowableSelectorModel.WidgetShouldRun(
+            bool widget = !throwablesInInventory && ThrowableSelectorModel.WidgetShouldRun(
                 widgetConfig == null || widgetConfig.Value, throwables > 0, Frame.Fade.Visible);
             _layout = AmmoThrowableLayout.Resolve(
                 weapon, widget, heldThrowable, remembered, Frame.VisorOwnsReadout, Frame.Compact);
@@ -402,7 +413,8 @@ namespace Y4NGZUpgrades.HUD
         }
 
         /// <summary>What the row shows for <paramref name="held"/>: the loaded rounds, the magazine size
-        /// (0 when unknown, as for the stock shotgun) and the reserve, or a meter. <paramref name="readout"/>
+        /// (0 when unknown, as for the stock shotgun) and the family's spare rounds
+        /// (<see cref="AmmoStorage.Get"/>), or a meter. <paramref name="readout"/>
         /// is the Core readout kind: magazine, REV or TANK.</summary>
         private static bool TryResolveWeaponAmmo(
             GrabbableObject held,
@@ -437,7 +449,7 @@ namespace Y4NGZUpgrades.HUD
                 case AmmoReadoutKind.FuelTank:
                     magazine = loaded;
                     size = capacity;
-                    reserve = AmmoReserve.Get(ammoType);
+                    reserve = AmmoStorage.Get(ammoType);
                     return true;
                 default:
                     return false;
@@ -676,8 +688,11 @@ namespace Y4NGZUpgrades.HUD
             if (!ThrowIconResolved[index])
             {
                 ThrowIconResolved[index] = true;
-                ThrowIcons[index] = WeaponAssetLoader.LoadIconSprite(
-                    kind == ThrowableKind.Molotov ? AmmoPickupCatalog.MolotovId : AmmoPickupCatalog.GrenadeId);
+                string iconId = AmmoPickupCatalog.GrenadeId;
+                if (kind == ThrowableKind.Molotov) iconId = AmmoPickupCatalog.MolotovId;
+                else if (kind == ThrowableKind.Flare) iconId = AmmoPickupCatalog.FlareId;
+                else if (kind == ThrowableKind.CryoGrenade) iconId = AmmoPickupCatalog.CryoGrenadeId;
+                ThrowIcons[index] = WeaponAssetLoader.LoadIconSprite(iconId);
             }
 
             return ThrowIcons[index];
@@ -689,10 +704,11 @@ namespace Y4NGZUpgrades.HUD
         /// ships), the count the row shows and whether a throwable is in hand. False while the widget
         /// root is missing or destroyed: it lives under vanilla's HUD canvas, which a disconnect
         /// unloads with the scene, so no answer outlives the session (the fade stops with it too).
+        /// False while throwables are inventory items, which have no widget.
         /// </summary>
         internal static bool TryGetThrowable(out Sprite icon, out int count, out bool held)
         {
-            bool running = _throwRunning && _throwRoot != null
+            bool running = _throwRunning && _throwRoot != null && !AmmoStorage.ThrowablesInInventory
                 && ThrowableSelectorModel.WidgetShouldRun(true, _throwHasReserve, Frame.Fade.Visible);
             icon = running ? ThrowableIcon(_feedKind) : null;
             count = running ? _feedCount : 0;
@@ -1148,6 +1164,7 @@ namespace Y4NGZUpgrades.HUD
             if (_root == null || _hostCanvas == null)
                 return;
 
+            GameplayHudBounds.Sync((RectTransform)_canvasObject.transform);
             float ratio = AmmoThrowableLayout.HostScale(Screen.height, _hostCanvas.scaleFactor);
             if (Mathf.Abs(ratio - _scaleRatio) <= 0.0005f)
                 return;

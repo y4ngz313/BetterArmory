@@ -4,6 +4,35 @@ using GameNetcodeStuff;
 
 namespace Y4NGZUpgrades.Weapons
 {
+    // An emote can run straight into a catch, ladder, or another mod's claim without
+    // an owner-free frame. The last owner determines the delay, but we must still
+    // clear the emote once. Never save a held item here: it can change mid-action.
+    internal sealed class ForeignYield
+    {
+        public string Reason { get; private set; }
+        private float _clearSince = -1f;
+        public float ReadyAt => _clearSince + ForeignBodyOwnership.ResolveSettleSeconds(Reason);
+        private bool _emotePending;
+
+        public void Observe(string reason, bool performingEmote)
+        {
+            Reason = reason;
+            _clearSince = -1f;
+            _emotePending |= performingEmote || reason == ForeignBodyOwnership.ReasonEmote;
+        }
+
+        public bool Settled(float now, out bool clearEmote)
+        {
+            clearEmote = _emotePending;
+            _emotePending = false;
+            if (_clearSince < 0f)
+                _clearSince = now;
+            return now >= ReadyAt;
+        }
+
+        public void DelayRetry(float now) => _clearSince = now;
+    }
+
     /// <summary>
     /// <b>Who else is driving this player's body right now</b> (#660).
     ///
@@ -29,11 +58,34 @@ namespace Y4NGZUpgrades.Weapons
         /// leave the base layer, short enough to read as "the gun came back".</summary>
         internal const float ForeignOwnerSettleSeconds = 0.4f;
 
+        /// <summary>Fast re-acquire window for explicit body claims, special interacts, and emotes
+        /// whose exit pose does not require waiting out a 400 ms dismount.</summary>
+        internal const float FastForeignOwnerSettleSeconds = 0.03f;
+
+        /// <summary>Settle duration after <paramref name="reason"/> releases the body, shared by
+        /// both first-person and third-person weapon presentations.</summary>
+        internal static float ResolveSettleSeconds(string reason)
+        {
+            if (string.IsNullOrEmpty(reason))
+                return ForeignOwnerSettleSeconds;
+
+            if (string.Equals(reason, ReasonEmote, StringComparison.Ordinal) ||
+                string.Equals(reason, ReasonSpecialInteract, StringComparison.Ordinal) ||
+                reason.StartsWith("claim:", StringComparison.Ordinal) ||
+                reason.StartsWith("interactions-claim:", StringComparison.Ordinal))
+            {
+                return FastForeignOwnerSettleSeconds;
+            }
+
+            return ForeignOwnerSettleSeconds;
+        }
+
         internal const string KindFirstPerson = "fp";
         internal const string KindThirdPerson = "tp";
 
         internal const string ReasonVehicle = "vehicle";
         internal const string ReasonEnemy = "enemy";
+        internal const string ReasonPossession = "passenger-possession";
         internal const string ReasonLadder = "ladder";
         internal const string ReasonSpecialInteract = "special-interact";
         internal const string ReasonEmote = "emote";
@@ -61,7 +113,26 @@ namespace Y4NGZUpgrades.Weapons
         /// Optional external body-claim probe (wired by BetterArmory to Y4NGZInteractions'
         /// <c>IsPlayerBodyClaimed</c> so this file stays standalone for headless ownership checks).
         /// </summary>
-        internal static Func<PlayerControllerB, string> ExternalBodyClaimProbe;
+        internal static Func<PlayerControllerB, string> ExternalBodyClaimProbe { get; set; }
+
+        internal static bool IsCurrentItem(PlayerControllerB player, GrabbableObject item)
+        {
+            return player != null && !player.isPlayerDead && item != null &&
+                player.currentlyHeldObjectServer == item && item.playerHeldBy == player &&
+                item.isHeld && !item.isPocketed;
+        }
+
+        // A late cleanup may see the old slot after another player already took the item.
+        // Leave the new holder's renderer decisions alone. A real drop still needs its mesh.
+        internal static bool CanRestoreWorldVisuals(PlayerControllerB player, GrabbableObject item)
+        {
+            if (player == null || item == null || item.isPocketed || item.isHeldByEnemy ||
+                player.isPlayerDead || player.performingEmote)
+                return false;
+            if (item.playerHeldBy != null && item.playerHeldBy != player)
+                return false;
+            return !item.isHeld || IsCurrentItem(player, item);
+        }
 
         /// <summary>
         /// True while something other than Better Armory owns <paramref name="player"/>'s body.
@@ -89,6 +160,12 @@ namespace Y4NGZUpgrades.Weapons
                     reason = externalClaim;
                     return true;
                 }
+            }
+
+            if (PassengerPossession.Holds(player))
+            {
+                reason = ReasonPossession;
+                return true;
             }
 
             if (player.inVehicleAnimation)
@@ -193,6 +270,7 @@ namespace Y4NGZUpgrades.Weapons
         /// path, this only stops a missed release outliving the round.</summary>
         internal static void ClearAll()
         {
+            PassengerPossession.Clear();
             if (Claims.Count == 0)
                 return;
 
@@ -204,7 +282,10 @@ namespace Y4NGZUpgrades.Weapons
         /// it would hold that joiner's weapon presentation back.</summary>
         internal static void RemovePlayer(PlayerControllerB player)
         {
-            if (player == null || !Claims.TryGetValue(player, out List<ClaimEntry> claims))
+            if (player == null)
+                return;
+            PassengerPossession.Remove(player);
+            if (!Claims.TryGetValue(player, out List<ClaimEntry> claims))
                 return;
 
             Plugin.Log?.LogInfo(

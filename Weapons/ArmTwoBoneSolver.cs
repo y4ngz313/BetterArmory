@@ -13,21 +13,23 @@ namespace Y4NGZUpgrades.Weapons
     {
         /// <summary>The target is held within this fraction of the chain's full length, so the
         /// elbow never locks straight and the bend plane survives the next frame's solve.</summary>
-        private const float ReachFraction = 0.995f;
+        internal const float ReachFraction = 0.995f;
         /// <summary>A bone or direction shorter than this is degenerate.</summary>
         private const float MinLength = 1e-5f;
 
         /// <summary>
         /// Rotates <paramref name="upper"/> then <paramref name="lower"/> (world rotations) so
-        /// <paramref name="hand"/> reaches <paramref name="target"/>. The elbow stays on the side it is
-        /// now (the pole is the elbow's offset from the root-to-hand line; a straight arm falls back to
+        /// <paramref name="hand"/> reaches <paramref name="target"/>. An optional world-space
+        /// <paramref name="bendHint"/> sets the preferred elbow direction. The default preserves
+        /// the current bend (the elbow's offset from the root-to-hand line; a straight arm falls back to
         /// <paramref name="upper"/>'s current up, then its forward). The target is clamped to
         /// <see cref="ReachFraction"/> of upper+lower length; the elbow angle comes from the law of
         /// cosines. The result is blended from the current rotations by clamp01(<paramref name="weight"/>)
         /// (0 changes nothing). Returns false, changing nothing, on a null bone, a non-finite target or
         /// weight, or a degenerate chain (a zero-length bone, a target on the shoulder, no bend plane).
         /// </summary>
-        internal static bool Solve(Transform upper, Transform lower, Transform hand, Vector3 target, float weight)
+        internal static bool Solve(Transform upper, Transform lower, Transform hand, Vector3 target, float weight,
+            Vector3 bendHint = default)
         {
             if (upper == null || lower == null || hand == null)
                 return false;
@@ -57,7 +59,8 @@ namespace Y4NGZUpgrades.Weapons
             Vector3 pole = reachLength >= MinLength
                 ? upperBone - reach * (Vector3.Dot(upperBone, reach) / (reachLength * reachLength))
                 : Vector3.zero;
-            if (!TryPerpendicular(pole, targetDir, out Vector3 bendDir)
+            if (!TryPerpendicular(bendHint, targetDir, out Vector3 bendDir)
+                && !TryPerpendicular(pole, targetDir, out bendDir)
                 && !TryPerpendicular(upper.up, targetDir, out bendDir)
                 && !TryPerpendicular(upper.forward, targetDir, out bendDir))
                 return false;

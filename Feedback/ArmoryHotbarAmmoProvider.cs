@@ -9,13 +9,16 @@ namespace BetterArmory
     /// without entering BetterArmory in its assembly reference table, and calls them for every hotbar
     /// slot item every frame. <c>TryGetHotbarAmmo</c> answers a slot's loaded rounds out of its size
     /// (the chainsaw in hand: its meter out of 100 while it runs, kept through a top-up pull);
-    /// <c>TryGetHotbarSpare</c> its reserve; <c>TryGetHotbarPull</c> the chainsaw in hand's start pulls
-    /// before it starts; <c>TryGetHotbarThrowable</c> the ammo counter's throwable widget;
-    /// <c>TryGetHotbarKeys</c> the reload and throw key labels, empty while unbound. Every answer is
-    /// the local player's own state (no RPC), and a call allocates nothing in steady state: the spare
-    /// re-resolves the save key at most every 0.1 s (a reflection call under Y4NGZUpgrades,
-    /// <c>ArmorySaveIdentity.TryGetCurrent</c> without it), and a key label is rebuilt only when its
-    /// binding changes.
+    /// <c>TryGetHotbarSpare</c> its spare rounds: the reserve, or the rounds in the family's boxes in
+    /// the slots while <c>[Storage] Mode</c> keeps the family as inventory items;
+    /// <c>TryGetHotbarPull</c> the chainsaw in hand's start pulls before it starts;
+    /// <c>TryGetHotbarThrowable</c> the ammo counter's throwable widget (none while throwables are
+    /// inventory items); <c>TryGetHotbarKeys</c> the reload and throw key labels, empty while unbound
+    /// and the throw key empty while throwables are inventory items (a held one is thrown with left
+    /// click). Every answer is the local player's own state (no RPC), and a call allocates nothing in
+    /// steady state: a reserve spare re-resolves the save key at most every 0.1 s (a reflection call
+    /// under Y4NGZUpgrades, <c>ArmorySaveIdentity.TryGetCurrent</c> without it), an inventory spare
+    /// never resolves it, and a key label is rebuilt only when its binding changes.
     /// </summary>
     internal sealed class ArmoryHotbarAmmoProvider
     {
@@ -40,12 +43,20 @@ namespace BetterArmory
         public bool TryGetHotbarSpare(GrabbableObject item, out int spare)
         {
             AmmoReadoutKind kind = AmmoReadout.Read(item, out _, out _, out WeaponAmmoType ammoType);
-            // Only a kind that answers reads the reserve, so a slot without one never resolves the save key.
+            // Only a kind that answers reads a store, so a slot without one never resolves the save key;
+            // an inventory family counts its boxes and never resolves it either.
             bool answers = AmmoReadoutRules.TryHotbarSpareFamily(
                 kind, kind == AmmoReadoutKind.StockShotgun && AmmoReadout.StockShotgunShown((ShotgunItem)item),
                 ammoType, out WeaponAmmoType family);
-            spare = answers ? AmmoReadoutRules.HotbarSpareCount(Reserve().Get(family)) : 0;
-            return answers;
+            if (!answers)
+            {
+                spare = 0;
+                return false;
+            }
+
+            int rounds = AmmoStorage.UsesInventory(family) ? AmmoStorage.Get(family) : Reserve().Get(family);
+            spare = AmmoReadoutRules.HotbarSpareCount(rounds);
+            return true;
         }
 
         public bool TryGetHotbarPull(GrabbableObject item, out int landed, out int needed)
@@ -64,7 +75,7 @@ namespace BetterArmory
         public bool TryGetHotbarKeys(out string reload, out string throwKey)
         {
             reload = KeyLabels.Of(KeyAction.ReloadWeapon);
-            throwKey = KeyLabels.Of(KeyAction.Throw);
+            throwKey = AmmoStorage.ThrowablesInInventory ? string.Empty : KeyLabels.Of(KeyAction.Throw);
             return true;
         }
 

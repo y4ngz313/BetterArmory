@@ -184,6 +184,8 @@ namespace BetterArmory
             ("Weapon: ", "Rocket Visual Scale"),
             ("Weapon: ", "Explosion Effect Scale"),
             ("Weapon: ", "Explosion Sound Range"),
+            // A netted creature is pinned in place, so the Net Gun has no creature slow to set.
+            ("Weapon: Net Gun", "Enemy Slow Multiplier"),
             // No setting chooses what the grab key does on an ammo box.
             ("Ammo", "Pickup Mode"),
             // The throw is an InputUtils control with its own binding; a saved Grenade Key is not carried over.
@@ -242,11 +244,12 @@ namespace BetterArmory
         internal const string ChainsawCutIntervalStampKey = "Chainsaw Cut Interval Defaults Version";
         internal const string WeaponPriceStampKey = "Weapon Price Defaults Version";
         internal const string ReserveCapStampKey = "Reserve Cap Defaults Version";
+        internal const string FlamethrowerDpsStampKey = "Flamethrower DPS Defaults Version";
 
         /// <summary>The stamps of the one-time default updates still in use. Up to 1.1.1 the first four
         /// sat in the player's file as <c>[Advanced] &lt;key&gt;</c>; <see cref="CaptureSources"/> carries
         /// a stamp found there into <see cref="State"/> once, so an update that already ran never runs
-        /// again. The weapon price and reserve cap stamps only ever live in <see cref="State"/>.</summary>
+        /// again. The weapon price, reserve cap and flamethrower DPS stamps only ever live in <see cref="State"/>.</summary>
         internal static readonly string[] StampKeys =
         {
             RocketAmmoStampKey,
@@ -255,6 +258,7 @@ namespace BetterArmory
             ChainsawCutIntervalStampKey,
             WeaponPriceStampKey,
             ReserveCapStampKey,
+            FlamethrowerDpsStampKey,
         };
 
         /// <summary>The four updates a config file written by 1.1.2 or later has already been
@@ -723,7 +727,8 @@ namespace BetterArmory
             + RetuneFireAxeCadenceDefault(config, state, dueStamps)
             + RetuneChainsawCutIntervalDefault(config, state, dueStamps)
             + RetuneWeaponPriceDefaults(config, state, dueStamps)
-            + RetuneReserveCapDefaults(config, state, dueStamps);
+            + RetuneReserveCapDefaults(config, state, dueStamps)
+            + RetuneFlamethrowerDpsDefault(config, state, dueStamps);
 
         /// <summary>
         /// The end of the config load (#820): one save of <paramref name="config"/>'s file when
@@ -1055,6 +1060,54 @@ namespace BetterArmory
             catch (Exception exception)
             {
                 Plugin.Log?.LogWarning($"{LogPrefix} Chainsaw cut interval default migration failed: {exception.Message}");
+            }
+            return changed;
+        }
+
+        private const string FlamethrowerSection = "Weapon: Flamethrower";
+        private const float OldFlamethrowerDps = 0.5f;
+        private const float FlamethrowerDpsRetuneTolerance = 0.0001f;
+
+        /// <summary>
+        /// The Flamethrower direct DPS moved from 0.5 to 1.0 (paired with the burn for about 1.7 HP/s
+        /// sustained). Move a saved untouched 0.5 default (within 0.0001) to the bound
+        /// default once and keep every other value.
+        /// </summary>
+        internal static int RetuneFlamethrowerDpsDefault(ConfigFile config, ArmoryConfigState state, ICollection<string> dueStamps)
+        {
+            if (config == null || state == null || state.LoadFailed || dueStamps == null)
+                return 0;
+            int changed = 0;
+            try
+            {
+                ConfigEntryBase dps = null;
+                foreach (KeyValuePair<ConfigDefinition, ConfigEntryBase> pair in config)
+                {
+                    if (pair.Key.Section == FlamethrowerSection && pair.Key.Key == "Enemy Damage Per Second"
+                        && pair.Value.SettingType == typeof(float))
+                    {
+                        dps = pair.Value;
+                        break;
+                    }
+                }
+                if (dps == null || state.Get(FlamethrowerDpsStampKey) >= 1)
+                    return 0;
+
+                float previous = (float)dps.BoxedValue;
+                if (Math.Abs(previous - OldFlamethrowerDps) <= FlamethrowerDpsRetuneTolerance
+                    && !Equals(dps.BoxedValue, dps.DefaultValue))
+                {
+                    dps.BoxedValue = dps.DefaultValue;
+                    changed++;
+                }
+                dueStamps.Add(FlamethrowerDpsStampKey);
+                if (changed > 0)
+                    Plugin.Log?.LogMessage(FormattableString.Invariant(
+                        $"{LogPrefix} Updated [{FlamethrowerSection}] Enemy Damage Per Second from {previous} to {dps.BoxedValue}; custom values preserved."));
+            }
+            catch (Exception exception)
+            {
+                Plugin.Log?.LogWarning($"{LogPrefix} Flamethrower DPS default migration failed: {exception.Message}");
             }
             return changed;
         }

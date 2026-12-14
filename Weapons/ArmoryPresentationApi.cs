@@ -95,5 +95,26 @@ namespace Y4NGZUpgrades.Weapons
                     $"[ArmoryPresentationApi] body release failed safely: {ex.Message}");
             }
         }
+
+        /// <summary>
+        /// True while Better Armory is intentionally keeping <paramref name="item"/>'s world mesh
+        /// hidden for <paramref name="player"/> during first-person presentation, a full-body
+        /// interruption, or the return to a calibrated third-person grip.
+        /// </summary>
+        public static bool ShouldSuppressHeldItemWorldMesh(PlayerControllerB player, GrabbableObject item)
+        {
+            if (player == null || item == null)
+                return false;
+
+            try
+            {
+                return WeaponFirstPersonAnimation.IsSuppressingWorldVisualsFor(player, item) ||
+                    WeaponThirdPersonAnimation.IsSuppressingWorldVisualsFor(player, item);
+            }
+            catch
+            {
+                return false;
+            }
+        }
     }
 }

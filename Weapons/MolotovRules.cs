@@ -24,12 +24,12 @@ namespace Y4NGZUpgrades.Weapons
         internal const float MaxFlightSeconds = 8f;
         internal const float DefaultReleaseSeconds = 1.325f;
         internal const float MinReleaseSeconds = 0.2f;
-        /// <summary>Bounds the release so stow + release + the 6 s hold cap stay inside the host's
+        /// <summary>Bounds the release so stow + release + one renewal interval stay inside the host's
         /// throw ticket (<c>ThrowHoldRules.TicketLifetimeSeconds</c>, which is built from it).</summary>
         internal const float MaxReleaseSeconds = 3.2f;
         /// <summary>A burst point is snapped down to the floor within this distance (wall hits).</summary>
         internal const float FloorSnapDistance = 3f;
-        internal const int DefaultRoundsPerPickup = 2;
+        internal const int DefaultRoundsPerPickup = 1;
         internal const int DefaultShopPrice = 60;
         internal const int DefaultMaxReserve = 4;
         /// <summary>The bundle controller's Trigger that takes the first-person arms from Draw or

@@ -198,7 +198,7 @@ namespace Y4NGZUpgrades.Weapons
         {
             new WallMountPoseRow(WeaponCatalog.HeavyShotgunId,
                 SideOn * Quaternion.Inverse(UnityEuler(12.888f, 179.373f, 302.417f)),
-                new Vector3(1.3740f, 0.3511f, 0.0981f), new Vector3(0.7354f, -0.0800f, 0.0423f)),
+                new Vector3(1.1679f, 0.2984f, 0.0834f), new Vector3(0.6457f, -0.0732f, 0.0425f)),
             new WallMountPoseRow(WeaponCatalog.RevolverId,
                 SideOn * Quaternion.Inverse(UnityEuler(8.747f, 185.104f, 303.844f)),
                 new Vector3(0.5496f, 0.3030f, 0.0724f), new Vector3(0.3186f, -0.0510f, 0.0463f)),
@@ -222,6 +222,10 @@ namespace Y4NGZUpgrades.Weapons
                 new Vector3(0.5792f, 0.0642f, 0.0165f), new Vector3(0.2896f, -0.0147f, 0.0000f)),
             new WallMountPoseRow(WeaponCatalog.FlameThrowerId, SideOn,
                 new Vector3(1.3739f, 0.3178f, 0.2318f), new Vector3(0.2784f, -0.0572f, -0.0507f)),
+            new WallMountPoseRow(WeaponCatalog.GrenadeLauncherId, SideOn,
+                new Vector3(0.6234f, 0.2703f, 0.1767f), new Vector3(0.2737f, -0.0841f, 0.0000f)),
+            new WallMountPoseRow(WeaponCatalog.NetGunId, SideOn,
+                new Vector3(0.6360f, 0.2967f, 0.2298f), new Vector3(0.2330f, -0.0524f, 0.0191f)),
         });
 
         /// <summary>Unity's <c>Quaternion.Euler</c>: Z, then X, then Y, in degrees.</summary>

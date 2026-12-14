@@ -23,6 +23,9 @@ namespace BetterArmory
             EndOfGame += GrenadeThrowPatches.OnEndOfGame;
             EndOfGame += MeleeSwingPatches.OnEndOfGame;
             EndOfGame += RocketPatches.OnEndOfGame;
+            EndOfGame += GrenadeLauncherPatches.OnEndOfGame;
+            EndOfGame += NetGunPatches.OnEndOfGame;
+            EndOfGame += RiotShieldBlockPatches.OnEndOfGame;
             EndOfGame += WallMountPatches.OnEndOfGame;
             EndOfGame += WeaponPatches.OnEndOfGame;
             EndOfGame += ArmoryCombatReticlePatch.OnEndOfGame;
@@ -35,6 +38,9 @@ namespace BetterArmory
             Disconnected += ExtinguisherPatches.OnDisconnected;
             Disconnected += GrenadeThrowPatches.OnDisconnected;
             Disconnected += RocketPatches.OnDisconnected;
+            Disconnected += GrenadeLauncherPatches.OnDisconnected;
+            Disconnected += NetGunPatches.OnDisconnected;
+            Disconnected += RiotShieldBlockPatches.OnDisconnected;
             Disconnected += WallMountPatches.OnDisconnected;
             Disconnected += WeaponHolderPatches.OnDisconnected;
             Disconnected += WeaponPatches.OnDisconnected;
@@ -42,8 +48,12 @@ namespace BetterArmory
 
             ShipLeft += ChainsawPatches.OnShipLeft;
             ShipLeft += ExtinguisherPatches.OnShipLeft;
+            ShipLeft += GrenadeThrowPatches.OnShipLeft;
             ShipLeft += MeleeSwingPatches.OnShipLeft;
             ShipLeft += RocketPatches.OnShipLeft;
+            ShipLeft += GrenadeLauncherPatches.OnShipLeft;
+            ShipLeft += NetGunPatches.OnShipLeft;
+            ShipLeft += RiotShieldBlockPatches.OnShipLeft;
             ShipLeft += WallMountPatches.OnShipLeft;
             ShipLeft += WeaponPatches.OnShipLeft;
 
@@ -91,6 +101,9 @@ namespace BetterArmory
             Dispatch(WeaponPatches.OnRoundStarted, nameof(WeaponPatches));
             // RPG-7 rockets left from the last round; removed without a blast.
             Dispatch(RocketPatches.OnRoundStarted, nameof(RocketPatches));
+            Dispatch(GrenadeLauncherPatches.OnRoundStarted, nameof(GrenadeLauncherPatches));
+            Dispatch(NetGunPatches.OnRoundStarted, nameof(NetGunPatches));
+            Dispatch(RiotShieldBlockPatches.OnRoundStarted, nameof(RiotShieldBlockPatches));
             // Chainsaws left revving or mid-pull from the last round; the pull refills nothing.
             Dispatch(ChainsawPatches.OnRoundStarted, nameof(ChainsawPatches));
             // Melee swings pending from the last round; every press gate starts over.

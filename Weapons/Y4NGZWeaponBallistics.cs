@@ -483,6 +483,16 @@ namespace Y4NGZUpgrades.Weapons
             if (Physics.Linecast(origin, closest, WorldMask, QueryTriggerInteraction.Ignore))
                 return false;
 
+            // Braced Riot Shield blocks frontal Better Armory gunfire cleanly with ricochet & knockback.
+            if (RiotShieldDriver.TryIntersectBracedBarrier(
+                origin, direction, toPlayer.magnitude + 0.5f, null,
+                out Vector3 shieldHitPt, out _, out _, out RiotShieldDriver shieldDriver)
+                && shieldDriver != null && shieldDriver.Weapon?.playerHeldBy == localPlayer)
+            {
+                shieldDriver.ApplyLocalBlockResponse(RiotShieldImpactKind.Projectile, shieldHitPt, direction, DamageAtDistance(config, distance));
+                return true;
+            }
+
             int damage = DamageAtDistance(config, distance);
             if (damage <= 0)
                 return false;

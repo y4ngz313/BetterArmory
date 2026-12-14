@@ -306,6 +306,8 @@ namespace Y4NGZUpgrades.Weapons
             if (local == null || !local.isPlayerControlled || local.isPlayerDead)
                 return;
 
+            if (damage >= local.health)
+                BetterArmory.Effects.BloodFxBridge.RequestBurntDeath(local, "BetterArmory.Fire");
             local.DamagePlayer(damage, hasDamageSFX: true, callRPC: true, CauseOfDeath.Burning, DeathAnimationBurning);
             // Cosmetic victim-local exposure only; a throwing/failed damage call cannot renew it.
             PlayerBurnAudio.Refresh(local);

@@ -1,5 +1,6 @@
 using System;
 using System.Reflection;
+using GameNetcodeStuff;
 using UnityEngine;
 using Y4NGZUpgrades;
 using Y4NGZUpgrades.Weapons;
@@ -28,6 +29,7 @@ namespace BetterArmory.Effects
     internal static class BloodFxBridge
     {
         private const string TypeName = "Y4NGZCompany.Experience.BloodFX.BloodFXCreatureBlood";
+        private const string GibApiTypeName = "Y4NGZCompany.Experience.BloodFX.BloodFXGibApi";
 
         private static bool _resolved;
         /// <summary><c>IsAvailable</c>'s getter, bound once by <see cref="BindBleed"/> (#765 W9-D2:
@@ -43,6 +45,10 @@ namespace BetterArmory.Effects
         private static Func<bool> _prewarmCreatureBlood;
         /// <summary><c>IsCreatureBloodPrewarmed()</c>, bound with <see cref="_prewarmCreatureBlood"/>.</summary>
         private static Func<bool> _isCreatureBloodPrewarmed;
+        /// <summary><c>BloodFXGibApi.IsBurntDeathAvailable</c> getter (optional; null on older BloodFX).</summary>
+        private static Func<bool> _isBurntDeathAvailable;
+        /// <summary><c>BloodFXGibApi.RequestBurntDeath(PlayerControllerB, string)</c> (optional; null on older BloodFX).</summary>
+        private static Func<PlayerControllerB, string, bool> _requestBurntDeath;
 
         private const string WoundPoseTypeName = "Y4NGZCompany.Experience.BloodFX.BloodFXWoundPose";
         private const float FaultLogIntervalSeconds = 30f;
@@ -154,6 +160,72 @@ namespace BetterArmory.Effects
             ResolveWounds(type);
             ResolveStreams(type);
             ResolvePrewarm(type);
+            ResolveBurntDeath(type.Assembly);
+        }
+
+        /// <summary>Optional charred player death API on <c>BloodFXGibApi</c> (graceful no-op on older BloodFX).</summary>
+        private static void ResolveBurntDeath(Assembly assembly)
+        {
+            if (assembly == null)
+                return;
+
+            Type gibApi = assembly.GetType(GibApiTypeName, throwOnError: false);
+            if (gibApi == null)
+                return;
+
+            try
+            {
+                PropertyInfo prop = gibApi.GetProperty("IsBurntDeathAvailable", BindingFlags.Public | BindingFlags.Static);
+                MethodInfo getter = prop != null ? prop.GetGetMethod() : null;
+                if (getter != null)
+                    _isBurntDeathAvailable = Delegate.CreateDelegate(typeof(Func<bool>), getter, throwOnBindFailure: false) as Func<bool>;
+            }
+            catch (Exception exception)
+            {
+                _isBurntDeathAvailable = null;
+                LogBindFault("IsBurntDeathAvailable", exception);
+            }
+
+            _requestBurntDeath = BindStatic<Func<PlayerControllerB, string, bool>>(
+                gibApi, "RequestBurntDeath", new[] { typeof(PlayerControllerB), typeof(string) });
+        }
+
+        /// <summary>True when BloodVFX exposes charred player death charring.</summary>
+        internal static bool IsBurntDeathAvailable
+        {
+            get
+            {
+                Resolve();
+                Func<bool> available = _isBurntDeathAvailable;
+                if (available == null || _requestBurntDeath == null)
+                    return false;
+                try { return available(); }
+                catch (Exception exception)
+                {
+                    LogFault("burnt-death", "IsBurntDeathAvailable", exception);
+                    return false;
+                }
+            }
+        }
+
+        /// <summary>Mirrors <c>BloodFXGibApi.RequestBurntDeath(victim, sourceKey)</c>; safe no-op when absent.</summary>
+        internal static bool RequestBurntDeath(PlayerControllerB victim, string sourceKey)
+        {
+            if (victim == null)
+                return false;
+            Resolve();
+            Func<PlayerControllerB, string, bool> call = _requestBurntDeath;
+            if (call == null)
+                return false;
+            try
+            {
+                return call(victim, sourceKey);
+            }
+            catch (Exception exception)
+            {
+                LogFault("burnt-death", "RequestBurntDeath", exception);
+                return false;
+            }
         }
 
         /// <summary>

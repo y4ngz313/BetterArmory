@@ -170,7 +170,8 @@ namespace Y4NGZUpgrades.Weapons
                 {
                     byte[] bytes = File.ReadAllBytes(path);
                     // Sampling follows the authored asset, so HUD and pickup callers share one cached sprite.
-                    bool pixelArt = id == AmmoPickupCatalog.GrenadeId || id == AmmoPickupCatalog.MolotovId || id == "swap";
+                    bool pixelArt = id == AmmoPickupCatalog.GrenadeId || id == AmmoPickupCatalog.MolotovId
+                        || id == AmmoPickupCatalog.FlareId || id == AmmoPickupCatalog.CryoGrenadeId || id == "swap";
                     var texture = new Texture2D(2, 2, TextureFormat.RGBA32, !pixelArt, false)
                     {
                         name = "Y4NGZ_" + SafeAssetName(id) + "_Icon",

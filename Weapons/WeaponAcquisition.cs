@@ -76,8 +76,13 @@ namespace Y4NGZUpgrades.Weapons
         internal static bool AmmoFamilyAvailable(WeaponAmmoType family, bool sharesVanillaShotgunReserve,
             AcquisitionMode mode, IReadOnlyList<WeaponConfig> weapons, Func<WeaponConfig, WeaponAcquisitionInput> facts)
         {
-            if (family == WeaponAmmoType.Grenades || family == WeaponAmmoType.Molotovs)
+            if (family == WeaponAmmoType.Grenades
+                || family == WeaponAmmoType.Molotovs
+                || family == WeaponAmmoType.Flares
+                || family == WeaponAmmoType.CryoGrenades)
+            {
                 return true;
+            }
             if (family == WeaponAmmoType.ShotgunShells && sharesVanillaShotgunReserve)
                 return true;
             if (weapons == null || facts == null)

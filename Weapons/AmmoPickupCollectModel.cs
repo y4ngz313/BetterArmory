@@ -24,6 +24,10 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary>A load for a box that is not in the sender's own hotbar slots on the host.</summary>
         NotHolder = 7,
+
+        /// <summary>A box whose family the host's <c>[Storage] Mode</c> keeps as inventory items: it is
+        /// never banked into a reserve.</summary>
+        KeptAsItem = 8,
     }
 
     /// <summary>What the host saw for one request. <see cref="AmmoPickupNet"/> gathers it from the
@@ -46,6 +50,9 @@ namespace Y4NGZUpgrades.Weapons
         /// promised it to a grab or a collect.</summary>
         internal bool ClaimedOnServer;
 
+        /// <summary>A Better Armory box whose family the host keeps as inventory items.</summary>
+        internal bool KeptAsItem;
+
         /// <summary>Host-side distance from the sender's camera to the pickup root.</summary>
         internal float Distance;
 
@@ -67,6 +74,9 @@ namespace Y4NGZUpgrades.Weapons
 
         /// <summary><c>ConsumptionStarted</c>: a collect or an earlier load already claimed the box.</summary>
         internal bool Consumed;
+
+        /// <summary>The box's family is kept as inventory items under the host's mode.</summary>
+        internal bool KeptAsItem;
 
         /// <summary>The box is in the sender's <c>ItemSlots</c> on the host. Read from the slots, not
         /// <c>playerHeldBy</c>, which goes stale after a disconnect and is never set on a late joiner.</summary>
@@ -105,6 +115,8 @@ namespace Y4NGZUpgrades.Weapons
                 return AmmoCollectVerdict.SenderUnknown;
             if (!facts.SenderAlive || !facts.SenderControlled)
                 return AmmoCollectVerdict.SenderNotPlaying;
+            if (facts.KeptAsItem)
+                return AmmoCollectVerdict.KeptAsItem;
             if (facts.Held || facts.ClaimedOnServer)
                 return AmmoCollectVerdict.AlreadyTaken;
             // Written as !(a <= b) so a NaN distance is refused rather than waved through.
@@ -134,8 +146,9 @@ namespace Y4NGZUpgrades.Weapons
             return scaled >= int.MaxValue ? int.MaxValue : Math.Max(granted, (int)scaled);
         }
 
-        /// <summary>The host's rules for a load: the box must exist, the sender must be playing, nothing
-        /// may have claimed it, and it must sit in the sender's own slots.</summary>
+        /// <summary>The host's rules for a load: the box must exist, the sender must be playing, its
+        /// family must be kept in the reserve, nothing may have claimed it, and it must sit in the
+        /// sender's own slots.</summary>
         internal static AmmoCollectVerdict JudgeLoad(AmmoLoadFacts facts)
         {
             if (!facts.PickupFound)
@@ -144,6 +157,8 @@ namespace Y4NGZUpgrades.Weapons
                 return AmmoCollectVerdict.SenderUnknown;
             if (!facts.SenderAlive || !facts.SenderControlled)
                 return AmmoCollectVerdict.SenderNotPlaying;
+            if (facts.KeptAsItem)
+                return AmmoCollectVerdict.KeptAsItem;
             if (facts.Consumed)
                 return AmmoCollectVerdict.AlreadyTaken;
             if (!facts.InSenderSlots)
@@ -213,6 +228,13 @@ namespace Y4NGZUpgrades.Weapons
             !CanLoad(room) ? ReserveFullText
             : throwable ? $"Stow grenade : [{useKey}]"
             : $"Consume ammo : [{useKey}]";
+
+        /// <summary>The held box's control tip while its family is kept as inventory items: "Throw : [<paramref name="useKey"/>]"
+        /// for a throwable, "Throw (2) : [...]" while it holds more than one, else "Rounds left: 7".</summary>
+        internal static string InventoryHeldTip(int roundsLeft, bool throwable, string useKey) =>
+            !throwable ? $"Rounds left: {roundsLeft}"
+            : roundsLeft > 1 ? $"Throw ({roundsLeft}) : [{useKey}]"
+            : $"Throw : [{useKey}]";
 
         /// <summary>The crosshair label on a vanilla shotgun shell the grab key banks: "Collect
         /// Shotgun Shells (2)", the number being what fits (<see cref="RoundsThatFit"/>), or
